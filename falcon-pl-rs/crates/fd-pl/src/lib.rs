@@ -336,6 +336,7 @@ pub mod catchup_slow;
 pub mod bridge;
 pub mod btc_spv;
 pub mod btc_tx;
+pub mod external_addrs_v2;
 pub mod crypto;
 pub mod defi;
 pub mod orderbook;
@@ -628,6 +629,7 @@ fn account_tx_json(tx: &Tx, led: &Ledger) -> serde_json::Value {
             TxBody::Claim => "claim",
             TxBody::AssetPay { .. } => "asset_pay",
             TxBody::SetExternalAddrs { .. } => "set_external_addrs",
+            TxBody::SetExternalAddrsBatch { .. } => "set_external_addrs_batch",
             TxBody::PlaceLimitOrder { .. } => "place_limit_order",
             TxBody::CancelOrder { .. } => "cancel_order",
             _ => "tx",
@@ -644,6 +646,9 @@ fn account_tx_json(tx: &Tx, led: &Ledger) -> serde_json::Value {
     if let TxBody::SetExternalAddrs { chain, address } = &tx.body {
         v["chain"] = serde_json::json!(chain);
         v["address"] = serde_json::json!(address);
+    }
+    if let TxBody::SetExternalAddrsBatch { addrs } = &tx.body {
+        v["addrs"] = serde_json::json!(addrs);
     }
     v
 }
@@ -1451,6 +1456,17 @@ pub enum TxBody {
     CancelOrder {
         order_id: u64,
     },
+    /// Multi-chain links v2 (`params_v2::external_addrs_v2_from_height`):
+    /// link, update or clear several external chain addresses on the sender's
+    /// account in one signed, atomic tx. Keys are chain ids (same rule as
+    /// `SetExternalAddrs`); an empty address removes that chain. Known chains
+    /// get format checks ([`validate_external_addr_v2`]); unknown chain ids
+    /// keep the generic rule, so a new chain needs no new tx kind. A
+    /// first-seen key binds on it (enroll body), so it can be an account's
+    /// first signed tx. Appended last: earlier serde / bincode indexes stay.
+    SetExternalAddrsBatch {
+        addrs: BTreeMap<String, String>,
+    },
 }
 
 /// Alias for [`TxBody`] used by callers referring to transaction payloads.
@@ -1496,6 +1512,65 @@ pub fn validate_external_addr(chain: &str, address: &str) -> Result<(String, Str
         return Err("external_addrs: address must be printable ASCII without whitespace".into());
     }
     Ok((c, a.to_string()))
+}
+
+/// Multi-chain links v2: [`validate_external_addr`] plus the per-chain format
+/// check for known chain ids ([`external_addrs_v2::check_known_chain_addr`]).
+/// An empty address (remove) skips the format check.
+pub fn validate_external_addr_v2(chain: &str, address: &str) -> Result<(String, String), String> {
+    let (c, a) = validate_external_addr(chain, address)?;
+    if !a.is_empty() {
+        external_addrs_v2::check_known_chain_addr(&c, &a)?;
+    }
+    Ok((c, a))
+}
+
+/// Multi-chain links v2: validate a [`TxBody::SetExternalAddrsBatch`] map.
+/// 1..=[`MAX_EXTERNAL_ADDRS_PER_ACCOUNT`] entries, each valid under
+/// [`validate_external_addr_v2`], no two keys equal after normalization.
+pub fn validate_external_addrs_batch(
+    addrs: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    if addrs.is_empty() {
+        return Err("external_addrs: batch must name at least one chain".into());
+    }
+    if addrs.len() > MAX_EXTERNAL_ADDRS_PER_ACCOUNT {
+        return Err(format!(
+            "external_addrs: batch names more than {MAX_EXTERNAL_ADDRS_PER_ACCOUNT} chains"
+        ));
+    }
+    let mut out: Vec<(String, String)> = Vec::with_capacity(addrs.len());
+    for (chain, address) in addrs {
+        let (c, a) = validate_external_addr_v2(chain, address)?;
+        if out.iter().any(|(k, _)| *k == c) {
+            return Err(format!("external_addrs: chain {c} named twice in batch"));
+        }
+        out.push((c, a));
+    }
+    Ok(out)
+}
+
+/// Multi-chain links v2: the account's `external_addrs` after applying a
+/// validated batch (removals and upserts), or an error if the result would
+/// exceed [`MAX_EXTERNAL_ADDRS_PER_ACCOUNT`]. Never mutates on error.
+pub fn external_addrs_after_batch(
+    current: &BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut next = current.clone();
+    for (c, a) in entries {
+        if a.is_empty() {
+            next.remove(c);
+        } else {
+            next.insert(c.clone(), a.clone());
+        }
+    }
+    if next.len() > MAX_EXTERNAL_ADDRS_PER_ACCOUNT {
+        return Err(format!(
+            "external_addrs: max {MAX_EXTERNAL_ADDRS_PER_ACCOUNT} linked addresses per account"
+        ));
+    }
+    Ok(next)
 }
 
 /// Suffix of the pseudo account that sends seat txs (`SetSeatPayout`,
@@ -1713,6 +1788,9 @@ impl Tx {
                 | TxBody::RevokeApproval { .. }
                 | TxBody::RevokeArchive { .. }
                 | TxBody::SetExternalAddrs { .. }
+                // Multi-chain links v2: may be an account's first signed tx.
+                // Refused before its height ahead of any key enroll.
+                | TxBody::SetExternalAddrsBatch { .. }
         )
     }
 }
@@ -3310,6 +3388,9 @@ pub const SEAT_PAYOUT_NOT_ACTIVE: &str = "seat payout not active yet";
 /// v2.10.0: `SetExternalAddrs` before `external_addrs_from_height` (not kept or
 /// relayed; deliberately not matched by `is_permanent_tx_failure`).
 pub const EXTERNAL_ADDRS_NOT_ACTIVE: &str = "set external addrs not active yet";
+/// Multi-chain links v2: `SetExternalAddrsBatch` before
+/// `external_addrs_v2_from_height` (not kept or relayed; not permanent).
+pub const EXTERNAL_ADDRS_V2_NOT_ACTIVE: &str = "set external addrs batch not active yet";
 /// v2.10.4: order-book tx before the 2.10.4 height (not permanent).
 pub const ORDERBOOK_NOT_ACTIVE: &str = "order book not active yet";
 
@@ -4069,6 +4150,8 @@ pub struct Node {
     pub seat_payout_from_height: u64,
     /// v2.10.0: [`crate::params_v2::external_addrs_from_height`]; runtime only.
     pub external_addrs_from_height: u64,
+    /// Multi-chain links v2: [`crate::params_v2::external_addrs_v2_from_height`]; runtime only.
+    pub external_addrs_v2_from_height: u64,
     /// v2.10.0: [`crate::params_v2::empty_block_from_height`]; runtime only.
     pub empty_block_from_height: u64,
     /// 2.11.13 (f): [`crate::params_v2::redraw_from_height`]; runtime only
@@ -4228,6 +4311,7 @@ impl Node {
         let claim_enroll_from_height = crate::params_v2::claim_enroll_from_height(cfg.network_id);
         let seat_payout_from_height = crate::params_v2::seat_payout_from_height(cfg.network_id);
         let external_addrs_from_height = crate::params_v2::external_addrs_from_height(cfg.network_id);
+        let external_addrs_v2_from_height = crate::params_v2::external_addrs_v2_from_height(cfg.network_id);
         let empty_block_from_height = crate::params_v2::empty_block_from_height(cfg.network_id);
         let redraw_from_height = crate::params_v2::redraw_from_height(cfg.network_id);
         let bridge_slim_from_height = crate::params_v2::bridge_slim_from_height(cfg.network_id);
@@ -4397,6 +4481,7 @@ impl Node {
             claim_enroll_from_height,
             seat_payout_from_height,
             external_addrs_from_height,
+            external_addrs_v2_from_height,
             empty_block_from_height,
             redraw_from_height,
             bridge_slim_from_height,
@@ -4870,6 +4955,34 @@ impl Node {
             && !self.external_addrs_at(self.tip_height.saturating_add(1))
     }
 
+    /// Multi-chain links v2 rules (batch kind, known-chain format checks)
+    /// apply to the ledger at `height`.
+    pub fn external_addrs_v2_at(&self, height: u64) -> bool {
+        height >= self.external_addrs_v2_from_height
+    }
+
+    /// Multi-chain links v2 rules apply to the ledger built now (`tip + 1`).
+    pub fn external_addrs_v2_open(&self) -> bool {
+        self.external_addrs_v2_at(self.tip_height.saturating_add(1))
+    }
+
+    /// Multi-chain links v2: a `SetExternalAddrsBatch` before activation is
+    /// refused at admission, never relayed/exported (2.11.21 cannot decode
+    /// the variant), and rejected at apply before key enroll / fee / sequence.
+    pub fn external_addrs_v2_tx_pre_activation<T: TxView + ?Sized>(&self, tx: &T) -> bool {
+        matches!(tx.tx_body(), TxBody::SetExternalAddrsBatch { .. }) && !self.external_addrs_v2_open()
+    }
+
+    /// Single-link validation for the ledger built now: generic v2.10.0 rule
+    /// before the v2 height, plus known-chain format checks from it.
+    pub fn validate_single_external_addr(&self, chain: &str, address: &str) -> Result<(String, String), String> {
+        if self.external_addrs_v2_open() {
+            validate_external_addr_v2(chain, address)
+        } else {
+            validate_external_addr(chain, address)
+        }
+    }
+
     /// v2.10.0: empty (zero-tx) ledgers are valid at `height` (and carry the
     /// empty-block time-effects / no-proposer-credit rules).
     pub fn empty_block_at(&self, height: u64) -> bool {
@@ -5323,6 +5436,7 @@ impl Node {
             || self.rv2_tx_pre_activation(tx)
             || self.seat_tx_pre_activation(tx)
             || self.external_addrs_tx_pre_activation(tx)
+            || self.external_addrs_v2_tx_pre_activation(tx)
             || self.orderbook_tx_pre_activation(tx)
     }
 
@@ -8591,6 +8705,9 @@ impl Node {
         if self.external_addrs_tx_pre_activation(&tx) {
             return Err(EXTERNAL_ADDRS_NOT_ACTIVE.into());
         }
+        if self.external_addrs_v2_tx_pre_activation(&tx) {
+            return Err(EXTERNAL_ADDRS_V2_NOT_ACTIVE.into());
+        }
         if self.orderbook_tx_pre_activation(&tx) {
             return Err(ORDERBOOK_NOT_ACTIVE.into());
         }
@@ -8649,7 +8766,11 @@ impl Node {
             return Err("admin-only: CreditAsset disabled".into());
         }
         if let TxBody::SetExternalAddrs { chain, address } = &tx.body {
-            validate_external_addr(chain, address)?;
+            self.validate_single_external_addr(chain, address)?;
+        }
+        if let TxBody::SetExternalAddrsBatch { addrs } = &tx.body {
+            let entries = validate_external_addrs_batch(addrs)?;
+            external_addrs_after_batch(&self.state.get(&tx.account).external_addrs, &entries)?;
         }
         // Fee floor: apply only to *new* txs (dupes may re-advertise at old fee).
         if self.cfg.fee_escalate || self.cfg.min_fee > 0 {
@@ -13112,6 +13233,9 @@ impl Node {
         if self.external_addrs_tx_pre_activation(tx) {
             return Err(EXTERNAL_ADDRS_NOT_ACTIVE.into());
         }
+        if self.external_addrs_v2_tx_pre_activation(tx) {
+            return Err(EXTERNAL_ADDRS_V2_NOT_ACTIVE.into());
+        }
         if self.orderbook_tx_pre_activation(tx) {
             return Err(ORDERBOOK_NOT_ACTIVE.into());
         }
@@ -13131,8 +13255,12 @@ impl Node {
                 sender.sequence, tx.sequence
             ));
         }
+        if let TxBody::SetExternalAddrsBatch { addrs } = &tx.body {
+            let entries = validate_external_addrs_batch(addrs)?;
+            external_addrs_after_batch(&sender.external_addrs, &entries)?;
+        }
         if let TxBody::SetExternalAddrs { chain, address } = &tx.body {
-            let (chain_key, addr_val) = validate_external_addr(chain, address)?;
+            let (chain_key, addr_val) = self.validate_single_external_addr(chain, address)?;
             if !addr_val.is_empty()
                 && !sender.external_addrs.contains_key(&chain_key)
                 && sender.external_addrs.len() >= MAX_EXTERNAL_ADDRS_PER_ACCOUNT
@@ -13700,8 +13828,14 @@ impl Node {
                 }
                 v.archive = false;
             }
+            TxBody::SetExternalAddrsBatch { addrs } => {
+                let entries = validate_external_addrs_batch(addrs)?;
+                let mut sender = self.state.get(&tx.account);
+                sender.external_addrs = external_addrs_after_batch(&sender.external_addrs, &entries)?;
+                self.state.accounts.insert(tx.account.clone(), sender);
+            }
             TxBody::SetExternalAddrs { chain, address } => {
-                let (chain_key, addr_val) = validate_external_addr(chain, address)?;
+                let (chain_key, addr_val) = self.validate_single_external_addr(chain, address)?;
                 let mut sender = self.state.get(&tx.account);
                 if addr_val.is_empty() {
                     sender.external_addrs.remove(&chain_key);
@@ -26025,6 +26159,8 @@ mod seat_payout_tests;
 
 #[cfg(test)]
 mod v2_10_activation_tests;
+#[cfg(test)]
+mod external_addrs_v2_tests;
 
 #[cfg(test)]
 mod btc4_fork_fix_tests;

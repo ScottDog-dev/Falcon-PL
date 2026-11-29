@@ -583,6 +583,29 @@ pub fn external_addrs_from_height(network_id: u32) -> u64 {
     env_u64("FPL_EXTERNAL_ADDRS_FROM_HEIGHT").unwrap_or(u64::MAX)
 }
 
+/// Multi-chain links v2 activation on testnet 2300. CONSENSUS.
+///
+/// From this height: `TxBody::SetExternalAddrsBatch` is valid (and may be an
+/// account's first signed tx), and both link tx kinds get per-chain address
+/// format checks for known chain ids ([`crate::external_addrs_v2`]). Before
+/// it a node behaves exactly like 2.11.21: the batch kind is refused at
+/// admission and apply (never kept, relayed or exported) and single links
+/// keep the generic v2.10.0 rule, so the state root is unchanged.
+///
+/// `u64::MAX` (never) until Scott sets the height at a release build. Every
+/// seat and outside operator must run a build carrying the same value before
+/// it, or the network forks at the first link tx after it.
+pub const TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT: u64 = u64::MAX;
+
+/// Multi-chain links v2 activation height (`u64::MAX` = never). Non-2300
+/// networks may set `FPL_EXTERNAL_ADDRS_V2_FROM_HEIGHT` (devnets / tests).
+pub fn external_addrs_v2_from_height(network_id: u32) -> u64 {
+    if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT;
+    }
+    env_u64("FPL_EXTERNAL_ADDRS_V2_FROM_HEIGHT").unwrap_or(u64::MAX)
+}
+
 /// Empty-fallback-block activation height (`u64::MAX` = never). Non-2300
 /// networks may set `FPL_EMPTY_BLOCK_FROM_HEIGHT` (devnets / tests).
 pub fn empty_block_from_height(network_id: u32) -> u64 {
