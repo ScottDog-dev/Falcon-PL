@@ -86,13 +86,21 @@ fn check_b58_testnet(a: &str) -> Result<(), String> {
     }
     match payload[0] {
         0x6f | 0xc4 => Ok(()),
-        0x00 | 0x05 => Err("external_addrs: btc must be a testnet4 address (tb1…, m/n…, 2…)".into()),
+        0x00 | 0x05 => {
+            Err("external_addrs: btc must be a testnet4 address (tb1…, m/n…, 2…)".into())
+        }
         _ => Err("external_addrs: btc base58 version is not P2PKH/P2SH testnet".into()),
     }
 }
 
 fn bech32_polymod(values: &[u8]) -> u32 {
-    const GEN: [u32; 5] = [0x3b6a_57b2, 0x2650_8e6d, 0x1ea1_19fa, 0x3d42_33dd, 0x2a14_62b3];
+    const GEN: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
     let mut chk = 1u32;
     for v in values {
         let b = chk >> 25;
@@ -128,7 +136,11 @@ fn check_tb_bech32(a: &str) -> Result<(), String> {
     if witver > 16 {
         return Err(E.into());
     }
-    let want = if witver == 0 { BECH32_CONST } else { BECH32M_CONST };
+    let want = if witver == 0 {
+        BECH32_CONST
+    } else {
+        BECH32M_CONST
+    };
     if pm != want {
         return Err("external_addrs: btc bech32 checksum mismatch".into());
     }
@@ -200,20 +212,26 @@ mod tests {
             check_known_chain_addr("btc", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
         // Testnet P2PKH / P2SH (base58check, version 0x6f / 0xc4).
-        for ok in ["mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc"] {
+        for ok in [
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+            "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
+        ] {
             check_known_chain_addr("btc", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
         for bad in [
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",     // mainnet
-            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",             // mainnet P2PKH
-            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",             // mainnet P2SH
-            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsy",     // bad checksum
-            "TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX",     // uppercase
-            "tb1pw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",     // v1 with bech32 checksum
-            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfo",             // bad base58 checksum
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", // mainnet
+            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",         // mainnet P2PKH
+            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",         // mainnet P2SH
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsy", // bad checksum
+            "TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX", // uppercase
+            "tb1pw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", // v1 with bech32 checksum
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfo",         // bad base58 checksum
             "not-an-address",
         ] {
-            assert!(check_known_chain_addr("btc", bad).is_err(), "{bad} should be refused");
+            assert!(
+                check_known_chain_addr("btc", bad).is_err(),
+                "{bad} should be refused"
+            );
         }
     }
 
@@ -236,7 +254,10 @@ mod tests {
             "0x0000000000000000000000000000000000000000", // zero
             "0xzzaeb6053f3e94c9b9a09f33669435e7ef1beaed",
         ] {
-            assert!(check_known_chain_addr("eth", bad).is_err(), "{bad} should be refused");
+            assert!(
+                check_known_chain_addr("eth", bad).is_err(),
+                "{bad} should be refused"
+            );
         }
     }
 

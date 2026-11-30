@@ -4311,7 +4311,8 @@ impl Node {
         let claim_enroll_from_height = crate::params_v2::claim_enroll_from_height(cfg.network_id);
         let seat_payout_from_height = crate::params_v2::seat_payout_from_height(cfg.network_id);
         let external_addrs_from_height = crate::params_v2::external_addrs_from_height(cfg.network_id);
-        let external_addrs_v2_from_height = crate::params_v2::external_addrs_v2_from_height(cfg.network_id);
+        let external_addrs_v2_from_height =
+            crate::params_v2::external_addrs_v2_from_height(cfg.network_id);
         let empty_block_from_height = crate::params_v2::empty_block_from_height(cfg.network_id);
         let redraw_from_height = crate::params_v2::redraw_from_height(cfg.network_id);
         let bridge_slim_from_height = crate::params_v2::bridge_slim_from_height(cfg.network_id);
@@ -4970,12 +4971,17 @@ impl Node {
     /// refused at admission, never relayed/exported (2.11.21 cannot decode
     /// the variant), and rejected at apply before key enroll / fee / sequence.
     pub fn external_addrs_v2_tx_pre_activation<T: TxView + ?Sized>(&self, tx: &T) -> bool {
-        matches!(tx.tx_body(), TxBody::SetExternalAddrsBatch { .. }) && !self.external_addrs_v2_open()
+        matches!(tx.tx_body(), TxBody::SetExternalAddrsBatch { .. })
+            && !self.external_addrs_v2_open()
     }
 
     /// Single-link validation for the ledger built now: generic v2.10.0 rule
     /// before the v2 height, plus known-chain format checks from it.
-    pub fn validate_single_external_addr(&self, chain: &str, address: &str) -> Result<(String, String), String> {
+    pub fn validate_single_external_addr(
+        &self,
+        chain: &str,
+        address: &str,
+    ) -> Result<(String, String), String> {
         if self.external_addrs_v2_open() {
             validate_external_addr_v2(chain, address)
         } else {
@@ -13831,7 +13837,8 @@ impl Node {
             TxBody::SetExternalAddrsBatch { addrs } => {
                 let entries = validate_external_addrs_batch(addrs)?;
                 let mut sender = self.state.get(&tx.account);
-                sender.external_addrs = external_addrs_after_batch(&sender.external_addrs, &entries)?;
+                sender.external_addrs =
+                    external_addrs_after_batch(&sender.external_addrs, &entries)?;
                 self.state.accounts.insert(tx.account.clone(), sender);
             }
             TxBody::SetExternalAddrs { chain, address } => {
