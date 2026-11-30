@@ -583,6 +583,35 @@ pub fn external_addrs_from_height(network_id: u32) -> u64 {
     env_u64("FPL_EXTERNAL_ADDRS_FROM_HEIGHT").unwrap_or(u64::MAX)
 }
 
+/// Multi-chain links v2 activation on testnet 2300. CONSENSUS.
+///
+/// From this height: `TxBody::SetExternalAddrsBatch` is valid (and may be an
+/// account's first signed tx), and both link tx kinds get per-chain address
+/// format checks for known chain ids ([`crate::external_addrs_v2`]). Before
+/// it a node behaves exactly like 2.11.21: the batch kind is refused at
+/// admission and apply (never kept, relayed or exported) and single links
+/// keep the generic v2.10.0 rule, so the state root is unchanged.
+///
+/// **H = 1,110,000** (approved by Scott 30 Nov 2026 08:09 GMT: tip 1,075,717
+/// read from beartec-brain's seat at 08:12:15 GMT, + 34,283). Block times from
+/// brain's node log: 24 h / 7 d average 4.55 s, last 6 h 3.60 s, fastest hour
+/// 2.40 s (24 Nov 13:00 GMT, load test). Expected hit: Wed 2 Dec ~03:30 GMT
+/// at 4.55 s, Tue 1 Dec ~18:30 GMT at 3.60 s, Tue 1 Dec ~07:00 GMT at 2.40 s.
+/// Every seat and outside operator must run a build carrying this value
+/// before H, or the network forks at the first link tx after it; stop and cut
+/// a higher H if the tip reaches H - 500 = 1,109,500 before every committee
+/// seat runs it.
+pub const TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT: u64 = 1_110_000;
+
+/// Multi-chain links v2 activation height (`u64::MAX` = never). Non-2300
+/// networks may set `FPL_EXTERNAL_ADDRS_V2_FROM_HEIGHT` (devnets / tests).
+pub fn external_addrs_v2_from_height(network_id: u32) -> u64 {
+    if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT;
+    }
+    env_u64("FPL_EXTERNAL_ADDRS_V2_FROM_HEIGHT").unwrap_or(u64::MAX)
+}
+
 /// Empty-fallback-block activation height (`u64::MAX` = never). Non-2300
 /// networks may set `FPL_EMPTY_BLOCK_FROM_HEIGHT` (devnets / tests).
 pub fn empty_block_from_height(network_id: u32) -> u64 {

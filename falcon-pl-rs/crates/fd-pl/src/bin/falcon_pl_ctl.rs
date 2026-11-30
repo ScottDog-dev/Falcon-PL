@@ -226,6 +226,27 @@ enum Cmd {
     },
     /// v2.10.0: Link or clear an external chain address (e.g. btc, eth, xrp, bnb) on an account.
     /// Pass `--address ""` (or `--clear`) to remove the linked address for `--chain`.
+    /// Multi-chain links v2: link / update / clear several external chain
+    /// addresses in one atomic tx. Repeat `--addr chain=address`; `chain=`
+    /// (empty address) removes that chain. Refused before the v2 height.
+    SetExternalAddrsBatch {
+        #[arg(long)]
+        account: String,
+        /// `chain=address` (e.g. `btc=tb1q…`, `eth=0x…`); repeatable.
+        #[arg(long = "addr", required = true)]
+        addrs: Vec<String>,
+        #[arg(long, default_value_t = 2)]
+        fee: u64,
+        /// 0 = fetch next sequence from node.
+        #[arg(long, default_value_t = 0)]
+        sequence: u64,
+        #[arg(long, default_value = "hmac")]
+        scheme: String,
+        #[arg(long, default_value = "")]
+        keys_dir: String,
+        #[arg(long, default_value_t = NETWORK_ID_PRIVATE_V22)]
+        network_id: u32,
+    },
     #[command(alias = "set-external-addrs")]
     SetExternalAddr {
         #[arg(long)]
@@ -4159,6 +4180,41 @@ async fn run() -> Result<()> {
                 &keys_dir,
                 network_id,
                 TxBody::Claim,
+            )
+            .await?;
+            println!("tx_id={} {}", tx.tx_id, serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::SetExternalAddrsBatch {
+            account,
+            addrs,
+            fee,
+            sequence,
+            scheme,
+            keys_dir,
+            network_id,
+        } => {
+            let mut map = std::collections::BTreeMap::new();
+            for kv in &addrs {
+                let (c, a) = kv
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--addr must be chain=address, got {kv}"))?;
+                let c = c.trim().to_ascii_lowercase();
+                if map.insert(c.clone(), a.trim().to_string()).is_some() {
+                    anyhow::bail!("--addr names chain {c} twice");
+                }
+            }
+            fd_pl::validate_external_addrs_batch(&map).map_err(|e| anyhow::anyhow!(e))?;
+            let (tx, r) = submit_body(
+                &args.addr,
+                &account,
+                "",
+                0,
+                fee,
+                sequence,
+                &scheme,
+                &keys_dir,
+                network_id,
+                TxBody::SetExternalAddrsBatch { addrs: map },
             )
             .await?;
             println!("tx_id={} {}", tx.tx_id, serde_json::to_string_pretty(&r)?);

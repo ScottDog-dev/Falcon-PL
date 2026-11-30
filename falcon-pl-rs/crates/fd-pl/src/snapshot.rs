@@ -559,6 +559,7 @@ impl Node {
         let claim_enroll_from_height = crate::params_v2::claim_enroll_from_height(cfg.network_id);
         let seat_payout_from_height = crate::params_v2::seat_payout_from_height(cfg.network_id);
         let external_addrs_from_height = crate::params_v2::external_addrs_from_height(cfg.network_id);
+        let external_addrs_v2_from_height = crate::params_v2::external_addrs_v2_from_height(cfg.network_id);
         let empty_block_from_height = crate::params_v2::empty_block_from_height(cfg.network_id);
         let redraw_from_height = crate::params_v2::redraw_from_height(cfg.network_id);
         let bridge_slim_from_height = crate::params_v2::bridge_slim_from_height(cfg.network_id);
@@ -737,6 +738,7 @@ impl Node {
             claim_enroll_from_height,
             seat_payout_from_height,
             external_addrs_from_height,
+            external_addrs_v2_from_height,
             empty_block_from_height,
             redraw_from_height,
             bridge_slim_from_height,
