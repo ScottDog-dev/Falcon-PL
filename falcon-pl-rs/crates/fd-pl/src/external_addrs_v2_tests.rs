@@ -39,8 +39,11 @@ fn node(tip: u64) -> (Node, KeyRing) {
         ],
     );
     n.keys.generate_id("faucet");
-    // Production 2300 value: off until Scott sets it.
-    assert_eq!(n.external_addrs_v2_from_height, u64::MAX);
+    // Production 2300 value (activation at 1,110,000).
+    assert_eq!(
+        n.external_addrs_v2_from_height,
+        TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT
+    );
     n.external_addrs_v2_from_height = HV2;
     n.tip_height = tip;
     let mut a = n.state.get("alice");
@@ -76,9 +79,11 @@ fn sign(keys: &KeyRing, n: &Node, body: TxBody) -> Tx {
 }
 
 #[test]
-fn v2_is_off_on_2300_and_elsewhere_unless_env() {
-    assert_eq!(TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT, u64::MAX);
-    assert_eq!(external_addrs_v2_from_height(NID), u64::MAX);
+fn v2_height_on_2300_and_off_elsewhere_unless_env() {
+    assert_eq!(TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT, 1_110_000);
+    assert_eq!(external_addrs_v2_from_height(NID), 1_110_000);
+    // Later than the last armed 2300 activation.
+    assert!(TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT > TESTNET_2300_LEND_LIVE_PRICE_FROM_HEIGHT);
     if std::env::var("FPL_EXTERNAL_ADDRS_V2_FROM_HEIGHT").is_err() {
         assert_eq!(external_addrs_v2_from_height(1), u64::MAX);
     }
@@ -376,4 +381,12 @@ fn batch_json_kind_and_state_bytes_unchanged_while_unused() {
     let (n, _) = node(HV2 - 1);
     let json = serde_json::to_string(&n.state.get("alice")).unwrap();
     assert!(!json.contains("external_addrs"), "{json}");
+}
+
+#[test]
+fn status_reports_the_activation_height_for_the_seat_roll_check() {
+    let (mut n, _) = node(0);
+    n.external_addrs_v2_from_height = TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT;
+    let st = n.status_json();
+    assert_eq!(st["external_addrs_v2_from_height"], 1_110_000);
 }

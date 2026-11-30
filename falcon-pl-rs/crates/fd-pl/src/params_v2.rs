@@ -592,10 +592,16 @@ pub fn external_addrs_from_height(network_id: u32) -> u64 {
 /// admission and apply (never kept, relayed or exported) and single links
 /// keep the generic v2.10.0 rule, so the state root is unchanged.
 ///
-/// `u64::MAX` (never) until Scott sets the height at a release build. Every
-/// seat and outside operator must run a build carrying the same value before
-/// it, or the network forks at the first link tx after it.
-pub const TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT: u64 = u64::MAX;
+/// **H = 1,110,000** (approved by Scott 30 Nov 2026 08:09 GMT: tip 1,075,717
+/// read from beartec-brain's seat at 08:12:15 GMT, + 34,283). Block times from
+/// brain's node log: 24 h / 7 d average 4.55 s, last 6 h 3.60 s, fastest hour
+/// 2.40 s (24 Nov 13:00 GMT, load test). Expected hit: Wed 2 Dec ~03:30 GMT
+/// at 4.55 s, Tue 1 Dec ~18:30 GMT at 3.60 s, Tue 1 Dec ~07:00 GMT at 2.40 s.
+/// Every seat and outside operator must run a build carrying this value
+/// before H, or the network forks at the first link tx after it; stop and cut
+/// a higher H if the tip reaches H - 500 = 1,109,500 before every committee
+/// seat runs it.
+pub const TESTNET_2300_EXTERNAL_ADDRS_V2_FROM_HEIGHT: u64 = 1_110_000;
 
 /// Multi-chain links v2 activation height (`u64::MAX` = never). Non-2300
 /// networks may set `FPL_EXTERNAL_ADDRS_V2_FROM_HEIGHT` (devnets / tests).
