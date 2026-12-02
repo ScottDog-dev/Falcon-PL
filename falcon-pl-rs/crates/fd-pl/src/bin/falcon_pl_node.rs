@@ -315,6 +315,8 @@ const SNAPSHOT_PUSH_MAX: u32 = 48;
 /// seats (archives, then hubs, then seeds). Every seat that answers pushes up
 /// to `SNAPSHOT_PUSH_MAX` chunks, and only the first offer is used.
 const SNAP_ASK_MAX: usize = 2;
+/// Rotation cursor for the joiner's extra seat NeedSnapshot (2.11.24).
+static SNAP_SEAT_ROTATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// v2.9.69 joiner: a NeedLedgers target that moved our tip nowhere in this long
 /// is skipped (same slow-source map as snapshots).
 const LEDGER_SLOW_MS: u64 = 10_000;
@@ -1888,6 +1890,29 @@ impl Shared {
                 }
                 if try_seat(&id, &p.catchq, &mut n_asked, &mut sent) && (!ask_all || n_asked >= SNAP_ASK_MAX) {
                     return;
+                }
+            }
+            // 2.11.24: a joiner also asks one non-archive seat (rotated). Its
+            // join pin is at its tip; the archive's may be minutes old and its
+            // uplink capped. Offers are compared in the SnapshotOffer arm
+            // (`switch_to_newer_offer`); each seat's governor still rate-limits
+            // us (dedupe, push cooldown, global push budget).
+            if self.joiner && ask_all && n_asked < SNAP_ASK_MAX {
+                let seats: Vec<(String, usize)> = fanout
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.peer_id.lock().clone(), i))
+                    .filter(|(id, _)| !id.is_empty() && !archives.contains(id) && !slow.contains(id))
+                    .collect();
+                if !seats.is_empty() {
+                    let start = SNAP_SEAT_ROTATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % seats.len();
+                    for k in 0..seats.len() {
+                        let (id, i) = &seats[(start + k) % seats.len()];
+                        if try_seat(id, &fanout[*i].catchq, &mut n_asked, &mut sent) {
+                            info!("NeedSnapshot → seat {id} (joiner, beside archive)");
+                            return;
+                        }
+                    }
                 }
             }
             if !sent {
@@ -6773,8 +6798,27 @@ fn process_msg(
                     // v2.9.67: a download with chunks keeps its sha (the
                     // serving seat keeps it fetchable by hash); only the
                     // stall abort drops it for a newer pin.
-                    if p.sha256 == sha256 || p.got() > 0 {
+                    if p.sha256 == sha256 {
                         return None;
+                    }
+                    if p.got() > 0 {
+                        if !fd_pl::snap_serve::switch_to_newer_offer(p.tip_height, p.got(), p.total, tip_height) {
+                            return None;
+                        }
+                        // 2.11.24: an early download of a clearly older pin
+                        // (usually the capped archive's) gives way to a seat's
+                        // fresh one; keep its chunks for a resume.
+                        info!(
+                            "snapshot offer tip={tip_height} replaces early download tip={} ({}/{} chunks)",
+                            p.tip_height,
+                            p.got(),
+                            p.total
+                        );
+                        let old = pull.take().unwrap();
+                        let tip = shared.node.lock().tip_height;
+                        let mut st = shared.snap_stash.lock();
+                        st.prune_below(tip);
+                        st.put(old);
                     }
                 }
                 if !want {

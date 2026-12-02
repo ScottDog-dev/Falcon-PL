@@ -81,6 +81,22 @@ pub const OBSERVER_CHUNKS_PER_WINDOW: u32 = 8;
 pub const OBSERVER_CHUNK_DEDUPE_MS: u64 = 45_000;
 /// Chunks pushed with an offer to an observer (seats: `SNAPSHOT_PUSH_MAX`).
 pub const OBSERVER_PUSH_MAX: u32 = 4;
+
+/// A newer pin must be at least this many heights ahead of the download in
+/// progress before a joiner abandons it (2.11.24).
+pub const SNAP_SWITCH_MIN_NEWER: u64 = 16;
+
+/// Joiner side (2.11.24): drop the download in progress for a newer offer?
+///
+/// Only while the download is early (under a quarter of the chunks) and the
+/// new pin is clearly newer. Rehearsal, 2 Dec: the capped archive's first pin
+/// (~20 behind when offered, ~150 s to download) landed the joiner 80-95
+/// behind, past the 64 full blocks a seat holds, so only the archive could
+/// serve its catch-up. A seat's join pin is at its tip.
+pub fn switch_to_newer_offer(cur_tip: u64, cur_got: u32, cur_total: u32, new_tip: u64) -> bool {
+    new_tip >= cur_tip.saturating_add(SNAP_SWITCH_MIN_NEWER)
+        && (cur_total == 0 || (cur_got as u64) * 4 < cur_total as u64)
+}
 /// Bound on remembered (requester, sha, index) entries.
 const MAX_SENT_ENTRIES: usize = 8_192;
 /// Bound on remembered requesters.
@@ -500,3 +516,24 @@ mod tests {
         assert!(OBSERVER_PUSH_MAX <= OBSERVER_CHUNKS_PER_WINDOW);
     }
 }
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn newer_offer_replaces_an_early_download_only() {
+        // Archive pin 125, 4 of 77 chunks pushed; seat offers its tip 167.
+        assert!(switch_to_newer_offer(125, 4, 77, 167));
+        // Not clearly newer.
+        assert!(!switch_to_newer_offer(125, 4, 77, 125 + SNAP_SWITCH_MIN_NEWER - 1));
+        assert!(switch_to_newer_offer(125, 4, 77, 125 + SNAP_SWITCH_MIN_NEWER));
+        // A quarter done or more: finish it.
+        assert!(switch_to_newer_offer(125, 19, 77, 300));
+        assert!(!switch_to_newer_offer(125, 20, 77, 300));
+        assert!(!switch_to_newer_offer(125, 77, 77, 300));
+        // Older or same pin never replaces.
+        assert!(!switch_to_newer_offer(167, 0, 52, 125));
+    }
+}
+
