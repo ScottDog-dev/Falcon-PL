@@ -1965,17 +1965,7 @@ impl Shared {
             // first, repeat-slow peers (v1/v3 on the shared uplink) last.
             let route: Vec<usize> = if self.joiner {
                 let n = plan.order.len().min(cands.len());
-                // 2.11.24: inside the RAM window every seat holds the heights;
-                // the (scarce, capped) archive goes after them.
-                let demote: Vec<String> = {
-                    let node = self.node.lock();
-                    if node.tip_height > 0 && node.tip_lag() < fd_pl::Node::RESIDUAL_BESIDE_SNAP_LAG {
-                        node.archive_seats()
-                    } else {
-                        Vec::new()
-                    }
-                };
-                let mut r = l.route_demoting(&cands[..n], &demote, now);
+                let mut r = l.route(&cands[..n], now);
                 r.extend(n..plan.order.len());
                 r
             } else {

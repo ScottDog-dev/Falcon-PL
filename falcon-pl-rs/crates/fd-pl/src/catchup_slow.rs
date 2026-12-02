@@ -154,38 +154,20 @@ impl LedgerSlowList {
     /// peer first, then the given order, repeat-slow peers last. Nothing is
     /// dropped; benching stays `skip_set`'s job.
     pub fn route(&self, candidates: &[String], now: u64) -> Vec<usize> {
-        self.route_demoting(candidates, &[], now)
-    }
-
-    /// `route`, with `demote` (ids) after every other usable peer but before
-    /// repeat-slow ones, and never first even when it served last.
-    ///
-    /// 2.11.24: a joiner a few dozen heights behind asks the seats that hold
-    /// those heights in RAM before the archive. Rehearsal (2 Dec, fresh
-    /// observer via relay, v1 the only archive at 2000 kbit under a snapshot
-    /// flood): once v1's catch-up lane stopped overflowing, v1 answered every
-    /// NeedLedgers slowly but in time, stayed the "served last" peer, and the
-    /// joiner sat ~80 behind (13 ledgers per ~40 s) while v2..v6 sat idle.
-    pub fn route_demoting(&self, candidates: &[String], demote: &[String], now: u64) -> Vec<usize> {
         let pref = self.preferred(now);
         let mut first = Vec::new();
         let mut mid = Vec::new();
-        let mut late = Vec::new();
         let mut last = Vec::new();
         for (k, c) in candidates.iter().enumerate() {
-            let demoted = !c.is_empty() && demote.iter().any(|d| d == c);
-            if !c.is_empty() && self.repeat_slow(c, now) {
-                last.push(k);
-            } else if demoted {
-                late.push(k);
-            } else if pref.is_some_and(|p| p == c) && first.is_empty() {
+            if pref.is_some_and(|p| p == c) && first.is_empty() {
                 first.push(k);
+            } else if !c.is_empty() && self.repeat_slow(c, now) {
+                last.push(k);
             } else {
                 mid.push(k);
             }
         }
         first.extend(mid);
-        first.extend(late);
         first.extend(last);
         first
     }
@@ -455,27 +437,3 @@ mod tests {
         assert_eq!(l.tick(20_000, 5, 10_000), None);
     }
 }
-
-#[cfg(test)]
-mod demote_tests {
-    use super::*;
-
-    /// 2.11.24 rehearsal regression: the archive served the last batch, but
-    /// inside the RAM window the seats are asked first.
-    #[test]
-    fn archive_demoted_even_when_it_served_last() {
-        let mut l = LedgerSlowList::new();
-        let now = 1_000_000;
-        l.reset(now, 100);
-        l.note_sent("v1", now, 100);
-        assert_eq!(l.tick(now + 500, 113, 10_000), None);
-        assert_eq!(l.preferred(now + 600), Some("v1"));
-        let c: Vec<String> = ["v1", "v2", "v3"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(l.route(&c, now + 600)[0], 0, "without demotion the last server leads");
-        let r = l.route_demoting(&c, &["v1".to_string()], now + 600);
-        assert_eq!(r, vec![1, 2, 0], "archive goes after the seats");
-        // Nothing to demote: same as route.
-        assert_eq!(l.route_demoting(&c, &[], now + 600), l.route(&c, now + 600));
-    }
-}
-
