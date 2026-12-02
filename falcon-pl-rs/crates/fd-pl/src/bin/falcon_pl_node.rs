@@ -311,9 +311,10 @@ const SNAP_PIN_MIN_ROTATE_MS: u64 = 10 * 60 * 1000;
 /// `SNAP_SLOW_SKIP_MS` so a faster seat's offer wins the next round.
 const SNAP_SLOW_JUDGE_MS: u64 = 45_000;
 const SNAPSHOT_PUSH_MAX: u32 = 48;
-/// v2.9.69 server: one push of a sha per requester per this window; a repeat
-/// NeedSnapshot gets the offer only (the joiner pulls by window if it wants it).
-const SNAPSHOT_REPUSH_MS: u64 = 120_000;
+/// 2.11.23 joiner: one `NeedSnapshot` goes to at most this many distinct
+/// seats (archives, then hubs, then seeds). Every seat that answers pushes up
+/// to `SNAPSHOT_PUSH_MAX` chunks, and only the first offer is used.
+const SNAP_ASK_MAX: usize = 2;
 /// v2.9.69 joiner: a NeedLedgers target that moved our tip nowhere in this long
 /// is skipped (same slow-source map as snapshots).
 const LEDGER_SLOW_MS: u64 = 10_000;
@@ -1458,8 +1459,9 @@ struct Shared {
     served_shas: Mutex<std::collections::HashMap<String, u64>>,
     /// Joiner: snapshot source → unix-ms until which its offers are skipped (v2.9.68).
     slow_snap_src: Mutex<std::collections::HashMap<String, u64>>,
-    /// Server: (requester, sha) → unix-ms of the last push (v2.9.69).
-    snap_pushed: Mutex<std::collections::HashMap<String, u64>>,
+    /// 2.11.23: per-requester dedupe/cooldown and global push/chunk budget
+    /// for the snapshots this seat serves (replaces the 2.9.69 sha|peer map).
+    snap_gov: Mutex<fd_pl::snap_serve::SnapServeGovernor>,
     /// Joiner: NeedLedgers target rotation / backoff (v2.9.72).
     ledger_slow: Mutex<fd_pl::catchup_slow::LedgerSlowList>,
     /// `--join` and neither hub nor archive: the only role that marks
@@ -1766,11 +1768,20 @@ impl Shared {
             // Never fall through to a non-archive hub. That was
             // `snapshot rejected: not archive` — v1's catchq was busy so
             // the fallback delivered NeedSnapshot to v2.
+            // 2.11.23: only archives that are ahead of us (a stale archive
+            // offers its own old tip and pushes ~25 MB we then discard).
             let (archives, hubs) = {
                 let n = self.node.lock();
-                (n.archive_seats(), n.hub_snap_seats())
+                (n.archive_snap_sources(), n.hub_snap_seats())
             };
             let ask_all = matches!(m, WireMsg::NeedSnapshot { .. });
+            let live_in: Vec<InboundSink> = self
+                .inbound
+                .lock()
+                .iter()
+                .filter(|s| !s.id.is_empty() && !s.close.load(std::sync::atomic::Ordering::Relaxed))
+                .cloned()
+                .collect();
             // v2.9.67: chunks go to the peer that made the offer. Through the
             // public seed every relay port looks untagged, so a chunk request
             // landed on another seat and came back "snap hash changed".
@@ -1788,9 +1799,46 @@ impl Shared {
                             return;
                         }
                     }
+                    // 2.11.23: the source may only be reachable on its inbound
+                    // session (it dials us).
+                    if let Some(s) = live_in.iter().find(|s| s.id == src) {
+                        if s.tx.try_send(line.clone(), ConsClass::Other) {
+                            return;
+                        }
+                    }
+                    // 2.11.23: source lane full. Drop this request; the 1 s
+                    // retry tick asks again. Falling through sent each chunk
+                    // request to every seed (v1: 91 in one second), each one
+                    // answered "not archive" / "snap hash changed".
+                    debug!("NeedSnapshotChunk to {src} deferred (lane full)");
+                    return;
                 }
             }
             let mut sent = false;
+            // 2.11.23: one copy per seat, at most SNAP_ASK_MAX seats. A seat
+            // reached by several fanout lanes (peers + hubs + seeds) got one
+            // NeedSnapshot per lane: v10 → v1 six times in 0.8 s.
+            let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut n_asked = 0usize;
+            let mut try_seat = |id: &str, lane: &ByteTx, n_asked: &mut usize, sent: &mut bool| -> bool {
+                if !id.is_empty() && asked.contains(id) {
+                    return false;
+                }
+                // Prefer the live inbound session for this seat (2.11.13 rule:
+                // our yielded outbound lane is not drained).
+                let ok = match live_in.iter().find(|s| !id.is_empty() && s.id == id) {
+                    Some(s) => s.tx.try_send(line.clone(), ConsClass::Other),
+                    None => lane.try_send(line.clone(), ConsClass::Other),
+                };
+                if ok {
+                    if !id.is_empty() {
+                        asked.insert(id.to_string());
+                    }
+                    *n_asked += 1;
+                    *sent = true;
+                }
+                ok
+            };
             // v2.9.68: an archive this joiner found too slow is skipped, so
             // the request falls through to the hubs / other seeds.
             let slow: Vec<String> = {
@@ -1822,7 +1870,7 @@ impl Shared {
                             if id.is_empty() || slow.contains(&id) || archives.contains(&id) || hubs.contains(&id) {
                                 continue;
                             }
-                            if p.catchq.try_send(line.clone(), ConsClass::Other) {
+                            if try_seat(&id, &p.catchq, &mut n_asked, &mut sent) {
                                 info!("NeedSnapshot → seat {id} (archives/hubs slow)");
                                 return;
                             }
@@ -1838,11 +1886,8 @@ impl Shared {
                 if !archives.iter().any(|a| a == &id) || slow.contains(&id) {
                     continue;
                 }
-                if p.catchq.try_send(line.clone(), ConsClass::Other) {
-                    sent = true;
-                    if !ask_all {
-                        return;
-                    }
+                if try_seat(&id, &p.catchq, &mut n_asked, &mut sent) && (!ask_all || n_asked >= SNAP_ASK_MAX) {
+                    return;
                 }
             }
             if !sent {
@@ -1851,10 +1896,12 @@ impl Shared {
                     if !hubs.iter().any(|h| h == &id) || slow.contains(&id) {
                         continue;
                     }
-                    if p.catchq.try_send(line.clone(), ConsClass::Other) {
-                        sent = true;
+                    if try_seat(&id, &p.catchq, &mut n_asked, &mut sent) {
                         if !ask_all {
                             info!("NeedSnapshot → hub {id} (no archive seat)");
+                            return;
+                        }
+                        if n_asked >= SNAP_ASK_MAX {
                             return;
                         }
                     }
@@ -1863,15 +1910,19 @@ impl Shared {
             if !sent {
                 // Lite joiners dial the public relay only. That peer is not
                 // tagged archive or hub, so the request used to be dropped
-                // and the seat sat on a stale tip. Ask every connected peer.
+                // and the seat sat on a stale tip. Ask connected peers (one
+                // copy each, at most SNAP_ASK_MAX since 2.11.23).
                 for p in fanout.iter() {
-                    if slow.contains(&*p.peer_id.lock()) {
+                    let id = p.peer_id.lock().clone();
+                    if slow.contains(&id) {
                         continue;
                     }
-                    if p.catchq.try_send(line.clone(), ConsClass::Other) {
-                        sent = true;
+                    if try_seat(&id, &p.catchq, &mut n_asked, &mut sent) {
                         if !ask_all {
                             info!("NeedSnapshot → seed (no archive or hub tag)");
+                            return;
+                        }
+                        if n_asked >= SNAP_ASK_MAX {
                             return;
                         }
                     }
@@ -1932,7 +1983,9 @@ impl Shared {
         // empty once the height has left its RAM window. Ask the archive
         // first.
         {
-            let archives = self.node.lock().archive_seats();
+            // 2.11.23: only an archive ahead of us can serve tip+1. A stale
+            // archive answers nothing, and every miss fed the hole rule.
+            let archives = self.node.lock().archive_snap_sources();
             if !archives.is_empty() {
                 let sinks: Vec<_> = self.inbound.lock().iter().cloned().collect();
                 for s in &sinks {
@@ -2017,7 +2070,7 @@ impl Shared {
             if !ahead.is_empty() {
                 let (archives, hubs) = {
                     let n = self.node.lock();
-                    (n.archive_seats(), n.hub_snap_seats())
+                    (n.archive_snap_sources(), n.hub_snap_seats())
                 };
                 let mut sinks: Vec<_> = self.inbound.lock().iter().cloned().collect();
                 sinks.sort_by_key(|s| {
@@ -3344,7 +3397,7 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
         snap_pin_ms: std::sync::atomic::AtomicU64::new(0),
         served_shas: Mutex::new(std::collections::HashMap::new()),
         slow_snap_src: Mutex::new(std::collections::HashMap::new()),
-        snap_pushed: Mutex::new(std::collections::HashMap::new()),
+        snap_gov: Mutex::new(fd_pl::snap_serve::SnapServeGovernor::new()),
         ledger_slow: Mutex::new(fd_pl::catchup_slow::LedgerSlowList::new()),
         joiner: args.join && !args.hub && !args.archive,
         wire_from: Arc::new(parking_lot::Mutex::new(String::new())),
@@ -4059,8 +4112,10 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                 };
                 if abort_pull {
                     // v2.9.74: keep the chunks; a repeat offer of this sha resumes.
+                    let mut overtaken = false;
                     if let Some(p) = shared_c.snap_pull.lock().take() {
                         let tip = shared_c.node.lock().tip_height;
+                        overtaken = p.tip_height <= tip;
                         if p.tip_height > tip && p.got() > 0 {
                             info!(
                                 "snapshot pull {} kept for resume ({}/{} chunks)",
@@ -4073,8 +4128,14 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                             st.put(p);
                         }
                     }
-                    info!("snapshot pull stalled — retry NeedSnapshot");
-                    shared_c.fan_catchup(&fanout, &WireMsg::NeedSnapshot {});
+                    // 2.11.23: ledger catch-up beside the pull passed the pin.
+                    // Ask again only if we still want one (rate-limited below).
+                    if overtaken && !shared_c.node.lock().wants_snapshot() {
+                        info!("snapshot pull dropped: pin {} overtaken by ledger catch-up", &pull_sha[..pull_sha.len().min(12)]);
+                    } else {
+                        info!("snapshot pull stalled — retry NeedSnapshot");
+                        shared_c.fan_catchup(&fanout, &WireMsg::NeedSnapshot {});
+                    }
                 } else {
                     for index in retry_chunks {
                         shared_c.fan_catchup(
@@ -4095,7 +4156,12 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                             shared_c.fan_catchup(&fanout, &WireMsg::NeedSnapshot {});
                         }
                     }
-                    if !pulling {
+                    // 2.11.23: inside the RAM window (lag < VAL_MAX_CHAIN) the
+                    // ledger lane keeps running while a snapshot downloads. v1
+                    // sat at 1,107,304 for ~35 min with every pull stalled behind
+                    // the same clogged pipes while peers held the heights.
+                    let beside = pulling && shared_c.node.lock().small_lag_residual_allowed();
+                    if !pulling || beside {
                         let mut n = shared_c.node.lock();
                         let tip = n.tip_height;
                         let best = n.best_peer_tip;
@@ -4982,8 +5048,9 @@ async fn peer_session(
                         peer_zstd_r.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                *shared_r.wire_from.lock() = peer_id.lock().clone();
-                for reply in dispatch_wire(&shared_r, msg, Some(&fanout_r), false, false) {
+                let from_id = peer_id.lock().clone();
+                *shared_r.wire_from.lock() = from_id.clone();
+                for reply in dispatch_wire_from(&shared_r, msg, Some(&fanout_r), false, false, &from_id) {
                     // Lean before piecing: a pieced reply is not rewritten later.
                     if let Ok(out) = reply.to_wire_line(lean_r.load(std::sync::atomic::Ordering::Relaxed)) {
                         let is_catchup = matches!(
@@ -5640,7 +5707,9 @@ async fn handle_inbound(
             continue;
         }
         let was_hello = matches!(msg, WireMsg::Hello { .. });
-        let replies = dispatch_wire(&shared, msg, Some(&fanout), true, false);
+        // 2.11.23: attribute the request to this session's Hello id (was the
+        // shared `wire_from`, last written by some outbound session).
+        let replies = dispatch_wire_from(&shared, msg, Some(&fanout), true, false, &seen_id);
         for r in replies {
             // Lean before piecing: a pieced reply is not rewritten later.
             let out = r.to_wire_line(lean_in.load(std::sync::atomic::Ordering::Relaxed))?;
@@ -5741,7 +5810,7 @@ async fn handle_admin(
                 continue;
             }
         };
-        let replies = dispatch_wire(&shared, msg, Some(&fanout), true, true);
+        let replies = dispatch_wire_from(&shared, msg, Some(&fanout), true, true, "");
         for r in replies {
             let out = serde_json::to_string(&r)? + "\n";
             writer.write_all(out.as_bytes()).await?;
@@ -5927,8 +5996,49 @@ fn serve_snap_chunk(shared: &Shared, sha256: &str, index: u32) -> Result<WireMsg
     })
 }
 
+thread_local! {
+    /// 2.11.23: id of the session whose line is being dispatched on this
+    /// thread (`dispatch_wire_from`). `Shared::wire_from` is one slot shared by
+    /// every session task and was only written by outbound sessions, so a
+    /// request on an inbound session was attributed to whichever outbound peer
+    /// spoke last. `dispatch_wire` is synchronous, so a thread-local set for
+    /// the call cannot be overwritten by another session mid-dispatch.
+    static WIRE_PEER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The peer that sent the message being dispatched ("" = anonymous).
+fn wire_requester(shared: &Shared) -> String {
+    WIRE_PEER
+        .with(|p| p.borrow().clone())
+        .unwrap_or_else(|| shared.wire_from.lock().clone())
+}
+
+/// `dispatch_wire` with the sending session's id pinned for the call.
+fn dispatch_wire_from(
+    shared: &Shared,
+    msg: WireMsg,
+    fanout: Option<&Arc<Vec<PeerOut>>>,
+    relay_state: bool,
+    from_admin: bool,
+    peer: &str,
+) -> Vec<WireMsg> {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            WIRE_PEER.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    WIRE_PEER.with(|p| *p.borrow_mut() = Some(peer.to_string()));
+    let _clear = Clear;
+    dispatch_wire(shared, msg, fanout, relay_state, from_admin)
+}
+
 /// Offer + every join-snap chunk on the same session (v2.9.24).
 /// One NeedSnapshot must finish the transfer; stop-and-wait died on WAN.
+///
+/// 2.11.23: `SnapServeGovernor` gates every NeedSnapshot / NeedSnapshotChunk
+/// first (duplicate requests, stale or lagging pins, per-requester cooldown,
+/// global push budget, re-queued chunks). See `fd_pl::snap_serve`.
 fn dispatch_wire(
     shared: &Shared,
     mut msg: WireMsg,
@@ -5950,20 +6060,47 @@ fn dispatch_wire(
         }
     }
     let push = matches!(msg, WireMsg::NeedSnapshot {});
+    let serve_req = push || matches!(msg, WireMsg::NeedSnapshotChunk { .. });
+    let who = if serve_req { wire_requester(shared) } else { String::new() };
+    if push && !shared.snap_gov.lock().admit_request(&who, unix_ms()) {
+        // Same requester asked moments ago (v10: six copies in 0.8 s); the
+        // first answer is already queued.
+        debug!("NeedSnapshot from {who}: duplicate, ignored");
+        return Vec::new();
+    }
+    if let WireMsg::NeedSnapshotChunk { sha256, index } = &msg {
+        let lag = shared.node.lock().tip_lag();
+        if !shared.snap_gov.lock().allow_chunk(&who, sha256, *index, lag, unix_ms()) {
+            // Already queued for this requester, its budget is spent, or we
+            // lag and keep the uplink for our own catch-up. It re-asks.
+            return Vec::new();
+        }
+    }
     let mut out = Vec::new();
     if let Some(r) = process_msg(shared, msg, fanout, relay_state, from_admin) {
         let extra = if push {
-            if let WireMsg::SnapshotOffer { sha256, chunks, .. } = &r {
-                let who = shared.wire_from.lock().clone();
-                let now = unix_ms();
-                let mut m = shared.snap_pushed.lock();
-                m.retain(|_, t| now.saturating_sub(*t) < SNAPSHOT_REPUSH_MS);
-                let key = format!("{who}|{sha256}");
-                if !who.is_empty() && m.contains_key(&key) {
-                    None
-                } else {
-                    m.insert(key, now);
-                    Some((sha256.clone(), *chunks))
+            if let WireMsg::SnapshotOffer { sha256, chunks, tip_height, .. } = &r {
+                let (requester_tip, own_lag) = {
+                    let n = shared.node.lock();
+                    (n.validators.get(&who).and_then(|v| v.last_advertised_tip), n.tip_lag())
+                };
+                let verdict = shared.snap_gov.lock().push_verdict(fd_pl::snap_serve::SnapServeCtx {
+                    requester: &who,
+                    requester_tip,
+                    pin_tip: *tip_height,
+                    own_lag,
+                    now_ms: unix_ms(),
+                });
+                match verdict {
+                    fd_pl::snap_serve::NeedSnapVerdict::OfferAndPush => Some((sha256.clone(), *chunks)),
+                    fd_pl::snap_serve::NeedSnapVerdict::OfferOnly(reason) => {
+                        info!(
+                            "snapshot offer only tip={tip_height} to={who} requester_tip={} own_lag={own_lag} ({reason})",
+                            requester_tip.map(|t| t.to_string()).unwrap_or_else(|| "?".into())
+                        );
+                        None
+                    }
+                    fd_pl::snap_serve::NeedSnapVerdict::Ignore => None,
                 }
             } else {
                 None
@@ -5979,7 +6116,10 @@ fn dispatch_wire(
             // hole-fill requests. The joiner pulls the rest by window.
             for i in 0..n.min(SNAPSHOT_PUSH_MAX) {
                 match serve_snap_chunk(shared, &sha, i) {
-                    Ok(c) => out.push(c),
+                    Ok(c) => {
+                        shared.snap_gov.lock().note_pushed_chunk(&who, &sha, i, unix_ms());
+                        out.push(c)
+                    }
                     Err(reason) => {
                         warn!("snapshot push chunk {i}/{n}: {reason}");
                         out.push(WireMsg::SnapshotNo { reason });
@@ -6395,7 +6535,7 @@ fn process_msg(
             let nserve = batch.len();
             drop(n);
             if nserve > 0 {
-                let asker = shared.wire_from.lock().clone();
+                let asker = wire_requester(shared);
                 let busy = shared.inbound.lock().iter().any(|s| {
                     s.id == asker
                         && s.tx.used.load(std::sync::atomic::Ordering::Relaxed) > PIPE_PAUSE_BYTES
@@ -6446,7 +6586,7 @@ fn process_msg(
                     // Residual only. from=1 is operator-only (never auto-rewind).
                     // note_catchup_batch already cleared inflight; take_catchup_pull
                     // issues the next NeedLedgers (one hub, not a 3-way fan).
-                    if n.still_lagging() && advanced && !pulling {
+                    if n.still_lagging() && advanced && (!pulling || n.small_lag_residual_allowed()) {
                         if let Some(from) = n.take_catchup_pull() {
                             drop(n);
                             fan(WireMsg::NeedLedgers {
@@ -6491,14 +6631,34 @@ fn process_msg(
             }
         }
         WireMsg::NeedSnapshot {} => {
+            // 2.11.23: a requester already at or past our live tip cannot use
+            // anything we could publish. Do not mark the pin busy (that kept a
+            // stale pin from rotating) and do not build a new dump for it.
+            let requester_current = {
+                let who = wire_requester(shared);
+                let n = shared.node.lock();
+                n.validators
+                    .get(&who)
+                    .and_then(|v| v.last_advertised_tip)
+                    .is_some_and(|t| t >= n.tip_height)
+            };
             let meta = if shared.is_archive {
-                // Mark the pin busy before refresh so a second request, and
-                // the 60s saver, keep this file for the whole push.
-                shared
-                    .last_snap_chunk_ms
-                    .store(unix_ms(), std::sync::atomic::Ordering::Relaxed);
-                refresh_archive_serve_snapshot(shared);
+                if !requester_current {
+                    // Mark the pin busy before refresh so a second request, and
+                    // the 60s saver, keep this file for the whole push.
+                    shared
+                        .last_snap_chunk_ms
+                        .store(unix_ms(), std::sync::atomic::Ordering::Relaxed);
+                    refresh_archive_serve_snapshot(shared);
+                }
                 shared.snap_meta.lock().clone()
+            } else if requester_current && (shared.is_hub || seat_serves_join_snap(shared)) {
+                shared
+                    .hub_snap
+                    .lock()
+                    .as_ref()
+                    .map(|h| h.meta.clone())
+                    .or_else(|| shared.snap_meta.lock().clone())
             } else if shared.is_hub || seat_serves_join_snap(shared) {
                 let prev = shared
                     .last_snap_chunk_ms
@@ -6525,7 +6685,7 @@ fn process_msg(
                 "snapshot serving tip={} bytes={} chunks={chunks} to={}",
                 meta.tip,
                 meta.bytes,
-                shared.wire_from.lock().clone()
+                wire_requester(shared)
             );
             Some(WireMsg::SnapshotOffer {
                 tip_height: meta.tip,
@@ -6588,7 +6748,7 @@ fn process_msg(
                     }
                     info!("snapshot offer taken tip={tip_height} lag={lag} (ledger pull stalled)");
                 }
-                let source_peer = shared.wire_from.lock().clone();
+                let source_peer = wire_requester(shared);
                 {
                     let now = unix_ms();
                     let mut slow = shared.slow_snap_src.lock();
@@ -6741,26 +6901,36 @@ fn process_msg(
             None
         }
         WireMsg::SnapshotNo { reason } => {
-            warn!("snapshot rejected: {reason}");
+            let who = wire_requester(shared);
+            warn!("snapshot rejected: {reason} (from {who})");
             // v2.9.74: a seat that does not serve (pre-2.9.74, or not at tip)
             // is skipped like a slow source, so the seat rotation moves on.
             if reason == "not archive" || reason == "not hub" {
-                let who = shared.wire_from.lock().clone();
                 if !who.is_empty() {
                     shared
                         .slow_snap_src
                         .lock()
-                        .insert(who, unix_ms() + SNAP_SLOW_SKIP_MS);
+                        .insert(who.clone(), unix_ms() + SNAP_SLOW_SKIP_MS);
                 }
             }
-            if reason == "no snapshot file yet" {
+            // 2.11.23: only the seat we are downloading from can end that
+            // download. A "no" from any other seat (an ask-all NeedSnapshot,
+            // or a chunk request that used to fall through to every seed when
+            // the source lane was full: 61 "not archive" + 32 "snap hash
+            // changed" in one second on v1) used to drop a good pull.
+            let from_source = shared
+                .snap_pull
+                .lock()
+                .as_ref()
+                .is_none_or(|p| p.source_peer.is_empty() || who.is_empty() || p.source_peer == who);
+            if reason == "no snapshot file yet" && from_source {
                 // Source has nothing to offer yet: let residual NeedLedgers run.
                 shared.node.lock().note_stale_snapshot_offer();
             }
             // Wrong peer / transient: keep the pull so we retry the archive,
             // not wipe and start over. A rotating hub's "snap hash changed"
             // must not throw away a good archive push already in flight.
-            if reason != "not archive" && reason != "snap hash changed" {
+            if from_source && reason != "not archive" && reason != "snap hash changed" {
                 shared.snap_pull.lock().take();
             }
             None
@@ -8258,7 +8428,7 @@ mod inbound_ack_tests {
             snap_pin_ms: std::sync::atomic::AtomicU64::new(0),
             served_shas: parking_lot::Mutex::new(std::collections::HashMap::new()),
             slow_snap_src: parking_lot::Mutex::new(std::collections::HashMap::new()),
-            snap_pushed: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            snap_gov: parking_lot::Mutex::new(fd_pl::snap_serve::SnapServeGovernor::new()),
             ledger_slow: parking_lot::Mutex::new(fd_pl::catchup_slow::LedgerSlowList::default()),
             joiner: false,
             wire_from: Arc::new(parking_lot::Mutex::new(String::new())),
@@ -8333,6 +8503,189 @@ mod inbound_ack_tests {
     fn byte_tx(slots: usize, cap: usize) -> (ByteTx, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel::<String>(slots);
         (ByteTx { tx, used: Arc::new(std::sync::atomic::AtomicUsize::new(0)), cap }, rx)
+    }
+
+    // ---- 2.11.23 snapshot flood (v1 stall at h=1,107,304) ----
+
+    fn snap_lane(id: &str, slots: usize) -> (PeerOut, mpsc::Receiver<String>) {
+        let (cons, _a) = byte_tx(64, 1 << 20);
+        let (txq, _b) = byte_tx(64, 1 << 20);
+        let (bodyq, _c) = byte_tx(64, 1 << 20);
+        let (catchq, rx) = byte_tx(slots, 1 << 20);
+        std::mem::forget((_a, _b, _c));
+        (
+            PeerOut {
+                cons,
+                txq,
+                bodyq,
+                catchq,
+                peer_id: Arc::new(parking_lot::Mutex::new(id.into())),
+                large_out: Arc::new(LargeGate::new()),
+            },
+            rx,
+        )
+    }
+
+    /// v10 at tip 1000 with v1 (archive+hub), v3 (hub), v6, v12; all fresh.
+    fn flood_mesh(v1_tip: u64, v3_tip: u64) -> Arc<Shared> {
+        let sh = test_shared("v10");
+        {
+            let mut n = sh.node.lock();
+            n.now_ms = 5_000_000;
+            n.tip_height = 1_000;
+            n.best_peer_tip = 1_003;
+            for (id, tip) in [("v1", v1_tip), ("v3", v3_tip), ("v6", 1_003), ("v12", 1_003)] {
+                n.register_validator(id, 10_000_000_000);
+                let now = n.now_ms;
+                let v = n.validators.get_mut(id).unwrap();
+                v.last_pong_ms = now;
+                v.last_advertised_tip = Some(tip);
+                v.advertised_archive = id == "v1";
+                v.advertised_hub = id == "v1" || id == "v3";
+            }
+        }
+        sh
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<String>) -> usize {
+        let mut k = 0;
+        while rx.try_recv().is_ok() {
+            k += 1;
+        }
+        k
+    }
+
+    #[test]
+    fn need_snapshot_one_copy_per_seat_and_only_to_sources_ahead() {
+        // v1 reachable on three lanes (peers + hubs + seed addresses).
+        let sh = flood_mesh(1_003, 1_003);
+        let lanes: Vec<_> = ["v1", "v1", "v1", "v3", "v6", "v12"].iter().map(|id| snap_lane(id, 64)).collect();
+        let (outs, mut rxs): (Vec<_>, Vec<_>) = lanes.into_iter().unzip();
+        let fanout = Arc::new(outs);
+        sh.fan_catchup(&fanout, &WireMsg::NeedSnapshot {});
+        let got: Vec<usize> = rxs.iter_mut().map(drain).collect();
+        assert_eq!(got, vec![1, 0, 0, 0, 0, 0], "one copy to the archive, not one per lane");
+        // v1 stuck behind us: not a source. The hub ahead (v3) is asked instead.
+        let sh = flood_mesh(990, 1_003);
+        let lanes: Vec<_> = ["v1", "v1", "v3", "v3", "v6", "v12"].iter().map(|id| snap_lane(id, 64)).collect();
+        let (outs, mut rxs): (Vec<_>, Vec<_>) = lanes.into_iter().unzip();
+        let fanout = Arc::new(outs);
+        sh.fan_catchup(&fanout, &WireMsg::NeedSnapshot {});
+        let got: Vec<usize> = rxs.iter_mut().map(drain).collect();
+        assert_eq!(got, vec![0, 0, 1, 0, 0, 0], "stale archive skipped, hub asked once");
+        // Neither archive nor hub ahead: the v2.9.74 "other seat" path asks
+        // one seat at a time (never more than SNAP_ASK_MAX).
+        let sh = flood_mesh(990, 990);
+        let lanes: Vec<_> = ["v1", "v3", "v6", "v6", "v12", "v9"].iter().map(|id| snap_lane(id, 64)).collect();
+        let (outs, mut rxs): (Vec<_>, Vec<_>) = lanes.into_iter().unzip();
+        let fanout = Arc::new(outs);
+        sh.fan_catchup(&fanout, &WireMsg::NeedSnapshot {});
+        let total: usize = rxs.iter_mut().map(drain).sum();
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn need_ledgers_skip_an_archive_that_is_behind_us() {
+        let sh = flood_mesh(990, 1_003);
+        let (in_tx, mut in_rx) = byte_tx(64, 1 << 20);
+        sh.inbound.lock().push(InboundSink {
+            id: "v1".into(),
+            tx: in_tx,
+            close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            large_out: Arc::new(LargeGate::new()),
+        });
+        let (p3, mut rx3) = snap_lane("v3", 64);
+        let fanout = Arc::new(vec![p3]);
+        sh.fan_catchup(&fanout, &WireMsg::NeedLedgers { from_height: 1_001, max_count: 64 });
+        assert!(in_rx.try_recv().is_err(), "stale archive must not be asked first");
+        assert_eq!(drain(&mut rx3), 1);
+        // Archive ahead again: asked first on its inbound session (unchanged).
+        sh.node.lock().validators.get_mut("v1").unwrap().last_advertised_tip = Some(1_003);
+        *sh.ledger_slow.lock() = fd_pl::catchup_slow::LedgerSlowList::default();
+        sh.fan_catchup(&fanout, &WireMsg::NeedLedgers { from_height: 1_001, max_count: 64 });
+        assert!(in_rx.try_recv().is_ok());
+    }
+
+    fn pull_from(sh: &Shared, src: &str) {
+        let mut a = SnapAssembler::new("s".repeat(64), 1_003, "h".into(), 70, 4, 280, unix_ms());
+        a.source_peer = src.into();
+        *sh.snap_pull.lock() = Some(a);
+    }
+
+    #[test]
+    fn chunk_requests_go_only_to_the_source() {
+        let sh = flood_mesh(1_003, 1_003);
+        pull_from(&sh, "v3");
+        let chunk = WireMsg::NeedSnapshotChunk { sha256: "s".repeat(64), index: 5 };
+        // Source lane full (1 slot, pre-filled): nothing spills to other seats.
+        let (p3, mut rx3) = snap_lane("v3", 1);
+        assert!(p3.catchq.try_send("x\n".into(), ConsClass::Other));
+        let (p1, mut rx1) = snap_lane("v1", 64);
+        let (p6, mut rx6) = snap_lane("v6", 64);
+        let fanout = Arc::new(vec![p1, p3, p6]);
+        for _ in 0..20 {
+            sh.fan_catchup(&fanout, &chunk);
+        }
+        assert_eq!((drain(&mut rx1), drain(&mut rx3), drain(&mut rx6)), (0, 1, 0));
+        // Source only reachable inbound: sent there.
+        let (in_tx, mut in_rx) = byte_tx(64, 1 << 20);
+        sh.inbound.lock().push(InboundSink {
+            id: "v3".into(),
+            tx: in_tx,
+            close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            large_out: Arc::new(LargeGate::new()),
+        });
+        let (p1, mut rx1) = snap_lane("v1", 64);
+        let fanout = Arc::new(vec![p1]);
+        sh.fan_catchup(&fanout, &chunk);
+        assert_eq!((drain(&mut in_rx), drain(&mut rx1)), (1, 0));
+    }
+
+    #[test]
+    fn snapshot_no_from_another_seat_keeps_the_download() {
+        let sh = flood_mesh(1_003, 1_003);
+        pull_from(&sh, "v3");
+        for reason in ["no snapshot file yet", "not hub", "chunk oob", "not archive"] {
+            let _ = dispatch_wire_from(&sh, WireMsg::SnapshotNo { reason: reason.into() }, None, false, false, "v6");
+            assert!(sh.snap_pull.lock().is_some(), "{reason} from v6 must not drop the v3 pull");
+        }
+        let _ = dispatch_wire_from(&sh, WireMsg::SnapshotNo { reason: "chunk oob".into() }, None, false, false, "v3");
+        assert!(sh.snap_pull.lock().is_none(), "the source can still end it");
+    }
+
+    #[test]
+    fn requester_id_is_the_dispatching_session() {
+        let sh = test_shared("v1");
+        *sh.wire_from.lock() = "v3".into();
+        let seen = std::cell::RefCell::new(String::new());
+        // Inside dispatch_wire_from the thread-local wins over the shared slot.
+        WIRE_PEER.with(|p| *p.borrow_mut() = Some("v10".into()));
+        *seen.borrow_mut() = wire_requester(&sh);
+        WIRE_PEER.with(|p| *p.borrow_mut() = None);
+        assert_eq!(seen.borrow().as_str(), "v10");
+        let _ = dispatch_wire_from(&sh, WireMsg::Ok { msg: String::new() }, None, false, false, "v12");
+        assert_eq!(wire_requester(&sh), "v3", "cleared after the call");
+    }
+
+    #[test]
+    fn need_snapshot_burst_and_current_requester_get_offer_only() {
+        // Hub v1 at tip 1000 with a pin at 1000; v10 also at 1000.
+        let sh = test_shared("v1");
+        {
+            let mut n = sh.node.lock();
+            n.tip_height = 1_000;
+            n.best_peer_tip = 1_000;
+            n.register_validator("v10", 10_000_000_000);
+            n.validators.get_mut("v10").unwrap().last_advertised_tip = Some(1_000);
+        }
+        *sh.snap_meta.lock() = Some(SnapMeta { tip: 1_000, tip_hash: "h".into(), sha256: "a".repeat(64), bytes: 20_607_732 });
+        let r = dispatch_wire_from(&sh, WireMsg::NeedSnapshot {}, None, false, false, "v10");
+        assert!(matches!(&r[..], [WireMsg::SnapshotOffer { tip_height: 1_000, .. }]), "offer only, no push: {}", r.len());
+        for _ in 0..5 {
+            assert!(dispatch_wire_from(&sh, WireMsg::NeedSnapshot {}, None, false, false, "v10").is_empty(), "burst copy");
+        }
+        assert_eq!(sh.snap_gov.lock().ignored, 5);
+        assert_eq!(sh.snap_gov.lock().pushed, 0);
     }
 
     #[test]

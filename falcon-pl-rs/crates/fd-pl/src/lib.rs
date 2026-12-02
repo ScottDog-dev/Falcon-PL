@@ -357,6 +357,7 @@ pub mod health_web;
 pub mod metrics;
 pub mod names;
 pub mod snapshot;
+pub mod snap_serve;
 pub mod vault;
 pub mod consensus_rounds;
 pub use consensus_rounds::{AppliedRoundQc, RoundRegossip};
@@ -10807,14 +10808,29 @@ impl Node {
     /// Large lags keep the exclusive snapshot lane (`SNAPSHOT_JOIN_LAG`, the
     /// no-archive hub fallback above `SNAPSHOT_SERVE_STALE_LAG`), and a
     /// fork-poisoned chain or an operator hard-resync never takes this path.
+    ///
+    /// 2.11.23 (1 Dec 2026, h=1,107,304 stall, v1): the bound was
+    /// `SNAPSHOT_SERVE_STALE_LAG` (32). v1, the only archive, drifted from 2
+    /// to 30 behind while its uplink was full of snapshot pushes; past 32 the
+    /// no-archive rule (`RESIDUAL_NO_SERVER_STREAK`) made the lane snapshot-
+    /// only, every pull stalled behind the same clogged pipes, and the seat sat
+    /// at 1,107,304 for ~35 min while every peer still held the missing heights
+    /// in RAM. Under `RESIDUAL_BESIDE_SNAP_LAG` (= `VAL_MAX_CHAIN`, the RAM
+    /// window every validator keeps) NeedLedgers now keeps running beside the
+    /// snapshot pull, including while a download is in flight.
     pub fn small_lag_residual_allowed(&self) -> bool {
         let lag = self.tip_lag();
         self.tip_height > 0
             && !self.need_hard_resync
             && lag > 0
-            && lag < Self::SNAPSHOT_SERVE_STALE_LAG
+            && lag < Self::RESIDUAL_BESIDE_SNAP_LAG
             && !self.catchup_conflict_is_fork_poison()
     }
+
+    /// Lag under which residual NeedLedgers runs beside a snapshot pull
+    /// (2.11.23). Every non-archive seat keeps `VAL_MAX_CHAIN` ledgers in RAM,
+    /// so any connected validator can still serve these heights.
+    pub const RESIDUAL_BESIDE_SNAP_LAG: u64 = NodeRole::VAL_MAX_CHAIN as u64;
 
     /// A downloaded peer snapshot may be adopted while it is still ahead of
     /// our tip. With NeedLedgers running beside a small-lag snapshot pull
@@ -10858,7 +10874,7 @@ impl Node {
         // silence, a hub snapshot is the only way forward.
         lag > 0
             && self.empty_residual_streak >= Self::RESIDUAL_NO_SERVER_STREAK
-            && self.archive_seats().is_empty()
+            && self.archive_snap_sources().is_empty()
     }
 
     /// How long a stale snapshot answer suppresses join-snap in favour of
@@ -10878,7 +10894,7 @@ impl Node {
 
     /// Archive seats, or hub seats ahead when no archive can serve (broken archive hub).
     pub fn snap_sources_available(&self) -> bool {
-        !self.archive_seats().is_empty() || !self.hub_snap_seats().is_empty()
+        !self.archive_snap_sources().is_empty() || !self.hub_snap_seats().is_empty()
     }
 
     /// Rate-limited NeedSnapshot, or None.
@@ -10906,6 +10922,29 @@ impl Node {
                 *id != &self.id
                     && v.advertised_archive
                     && v.pong_fresh(self.now_ms, self.cfg.pong_window_ms)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Archive seats that can still serve us: fresh and strictly ahead of our
+    /// tip (unknown tip stays eligible, as in
+    /// `catchup_peer_usable`). Snapshot and residual catch-up routing only.
+    ///
+    /// 2.11.23 (h=1,107,304): `archive_seats()` also listed an archive that
+    /// had fallen behind. Every seat asked v1 first for NeedLedgers it could
+    /// not serve (no reply), so their empty-residual streaks climbed, the hole
+    /// rule fired, and they asked v1 for a snapshot of its own stale tip
+    /// (v10: offered pin 1,107,304 while at ~1,107,425, every ~30 s). Each ask
+    /// queued another ~25 MB push on v1's uplink and pushed it further behind.
+    pub fn archive_snap_sources(&self) -> Vec<String> {
+        self.validators
+            .iter()
+            .filter(|(id, v)| {
+                *id != &self.id
+                    && v.advertised_archive
+                    && v.pong_fresh(self.now_ms, self.cfg.pong_window_ms)
+                    && v.last_advertised_tip.map_or(true, |t| t > self.tip_height)
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -17908,6 +17947,8 @@ mod compact_relay_tests;
 #[cfg(test)]
 mod lagging_leader_vc_tests;
 #[cfg(test)]
+mod snap_flood_tests;
+#[cfg(test)]
 mod hold_cap_tests;
 #[cfg(test)]
 mod snapshot_chunk_tests;
@@ -20522,9 +20563,9 @@ mod tests {
         n.empty_residual_streak = Node::RESIDUAL_NO_SERVER_STREAK;
         assert!(n.wants_snapshot());
         assert_eq!(n.take_catchup_pull(), None, "lag 200 with no archive stays on the hub snapshot");
-        // Exactly SNAPSHOT_SERVE_STALE_LAG is not "small".
+        // 2.11.23: exactly RESIDUAL_BESIDE_SNAP_LAG (VAL_MAX_CHAIN) is not "small".
         let mut n = small_lag_hole_node();
-        n.best_peer_tip = n.tip_height + Node::SNAPSHOT_SERVE_STALE_LAG;
+        n.best_peer_tip = n.tip_height + Node::RESIDUAL_BESIDE_SNAP_LAG;
         assert!(!n.small_lag_residual_allowed());
         // Fork poison at small lag: the chain diverged, ledgers cannot apply.
         let mut n = small_lag_hole_node();
