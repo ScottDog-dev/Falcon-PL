@@ -760,8 +760,10 @@ fn seat_serves_join_snap(shared: &Shared) -> bool {
         && n.validators.get(&n.id).is_some_and(|v| !v.jailed)
 }
 
-fn prepare_hub_join_snapshot(shared: &Shared, prev_chunk_ms: u64) -> Result<SnapMeta, String> {
-    use fd_pl::disk::hub_snap_reusable;
+fn prepare_hub_join_snapshot(shared: &Shared, prev_chunk_ms: u64, joiner: bool) -> Result<SnapMeta, String> {
+    // 2.11.24: a fresh joiner gets a pin at most JOINER_PIN_FRESH_LAG behind.
+    let fresh_lag = if joiner { fd_pl::disk::JOINER_PIN_FRESH_LAG } else { fd_pl::Node::SNAPSHOT_SERVE_STALE_LAG };
+    let hub_snap_reusable = |live: u64, pin: u64, prev: u64, now: u64| fd_pl::disk::hub_snap_reusable_within(live, pin, prev, now, fresh_lag);
     if !shared.is_hub && !seat_serves_join_snap(shared) {
         return Err("not hub".into());
     }
@@ -6728,7 +6730,11 @@ fn process_msg(
                 let prev = shared
                     .last_snap_chunk_ms
                     .swap(unix_ms(), std::sync::atomic::Ordering::Relaxed);
-                match prepare_hub_join_snapshot(shared, prev) {
+                let joiner = {
+                    let who = wire_requester(shared);
+                    !who.is_empty() && !shared.node.lock().validators.contains_key(&who)
+                };
+                match prepare_hub_join_snapshot(shared, prev, joiner) {
                     Ok(m) => Some(m),
                     Err(reason) => {
                         return Some(WireMsg::SnapshotNo { reason });

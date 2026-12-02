@@ -71,9 +71,11 @@ pub const LAGGING_CHUNKS_PER_WINDOW: u32 = 4;
 /// ledger replies sat behind the chunks. Observers get what their pacing can
 /// carry, and a chunk is not re-queued while the first copy can still be in
 /// the paced queue.
+/// 12 per 10 s (2.11.24, was 8: a 13 MB seat pin took ~110 s, ~120 kB/s);
+/// still under the seat budget, the 256 kB/s pacing is the real cap.
 /// 8 per 10 s: ~2.5 MB of zstd'd hex chunks, what a 256 kB/s session carries
 /// (a rehearsal at 4 / 10 s took 121 s for a 13 MB pin vs 47 s unthrottled).
-pub const OBSERVER_CHUNKS_PER_WINDOW: u32 = 8;
+pub const OBSERVER_CHUNKS_PER_WINDOW: u32 = 12;
 /// Observer chunk re-queue window. The joiner keeps at most a 16-chunk
 /// window outstanding; at 256 kB/s an uncompressed 16-chunk backlog (~8 MB of
 /// hex) drains in ~32 s, so a copy still in the paced queue is never queued

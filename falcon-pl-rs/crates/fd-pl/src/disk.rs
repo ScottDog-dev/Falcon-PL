@@ -404,11 +404,22 @@ pub fn prune_join_serve(
 /// joiner pulled a chunk within `SNAPSHOT_PIN_IDLE_MS` and the pin is still
 /// `< SNAPSHOT_PULL_LAG` behind (do not rotate mid-transfer, 2.9.22).
 pub fn hub_snap_reusable(live_tip: u64, pin_tip: u64, prev_chunk_ms: u64, now_ms: u64) -> bool {
+    hub_snap_reusable_within(live_tip, pin_tip, prev_chunk_ms, now_ms, crate::Node::SNAPSHOT_SERVE_STALE_LAG)
+}
+
+/// Pin age (heights) a seat accepts when a fresh observer/joiner asks
+/// (2.11.24). The joiner spends ~100 s downloading through its 256 kB/s
+/// observer pacing; a pin already 23 behind landed it ~65 behind, past the
+/// 64 full blocks (`max_body_ledgers`) seats can serve NeedLedgers from.
+pub const JOINER_PIN_FRESH_LAG: u64 = 8;
+
+/// `hub_snap_reusable` with the "fresh" bound given (the busy rule unchanged).
+pub fn hub_snap_reusable_within(live_tip: u64, pin_tip: u64, prev_chunk_ms: u64, now_ms: u64, fresh_lag: u64) -> bool {
     if pin_tip == 0 || pin_tip > live_tip {
         return false;
     }
     let lag = live_tip - pin_tip;
-    if lag < crate::Node::SNAPSHOT_SERVE_STALE_LAG {
+    if lag < fresh_lag {
         return true;
     }
     let busy = prev_chunk_ms > 0
@@ -635,3 +646,21 @@ mod tests {
         assert_eq!(join_serve_sha("v1.join.serve.json", "v1"), None);
     }
 }
+
+#[cfg(test)]
+mod joiner_pin_tests {
+    use super::*;
+
+    /// 2.11.24: a seat answering a fresh joiner does not reuse a pin 23
+    /// behind (rehearsal: adoption landed 65 behind); seats keep the old bound.
+    #[test]
+    fn joiner_gets_a_fresher_pin_than_seats() {
+        let now = 10_000_000;
+        assert!(hub_snap_reusable(146, 123, 0, now), "seat bound: 23 < 32 reuses");
+        assert!(!hub_snap_reusable_within(146, 123, 0, now, JOINER_PIN_FRESH_LAG));
+        assert!(hub_snap_reusable_within(146, 140, 0, now, JOINER_PIN_FRESH_LAG));
+        // A pin a joiner is pulling right now is still kept (no mid-transfer rotate).
+        assert!(hub_snap_reusable_within(146, 123, now - 1_000, now, JOINER_PIN_FRESH_LAG));
+    }
+}
+
