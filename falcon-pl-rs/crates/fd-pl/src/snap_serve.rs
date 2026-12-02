@@ -61,6 +61,22 @@ pub const CHUNK_WINDOW_MS: u64 = 10_000;
 pub const CHUNKS_PER_REQUESTER: u32 = 32;
 /// While we lag by more than `SERVER_LAG_LIMIT`: chunks per window, total.
 pub const LAGGING_CHUNKS_PER_WINDOW: u32 = 4;
+/// 2.11.24: observer (non-seat) sessions are paced at 256 kB/s by default
+/// (`OBSERVER_SESSION_KBPS`, and 768 kB/s for all observers together). 2.11.23
+/// granted them the seat budget (32 chunks / 10 s, ~16 MB of hex) and an
+/// 8 s re-queue window, so a fresh joiner's window re-asks queued the same
+/// chunks again while the first copies still waited behind the pacing: v1
+/// sent ~330 MB to observers in 20 min for one ~18 MB pin (2 Dec 2026), the
+/// joiner saw no chunk for 15 s and dropped v1 as stalled every round, and its
+/// ledger replies sat behind the chunks. Observers get what their pacing can
+/// carry, and a chunk is not re-queued while the first copy can still be in
+/// the paced queue.
+pub const OBSERVER_CHUNKS_PER_WINDOW: u32 = 4;
+/// Observer chunk re-queue window (> the joiner's 15 s stall abort, so a
+/// re-ask after a resume does not double the queue).
+pub const OBSERVER_CHUNK_DEDUPE_MS: u64 = 30_000;
+/// Chunks pushed with an offer to an observer (seats: `SNAPSHOT_PUSH_MAX`).
+pub const OBSERVER_PUSH_MAX: u32 = 4;
 /// Bound on remembered (requester, sha, index) entries.
 const MAX_SENT_ENTRIES: usize = 8_192;
 /// Bound on remembered requesters.
@@ -138,7 +154,7 @@ impl SnapServeGovernor {
             self.chunk_budget.clear();
         }
         if self.sent.len() > MAX_SENT_ENTRIES / 2 {
-            self.sent.retain(|_, t| now.saturating_sub(*t) < CHUNK_DEDUPE_MS);
+            self.sent.retain(|_, t| now.saturating_sub(*t) < OBSERVER_CHUNK_DEDUPE_MS);
         }
         if self.sent.len() > MAX_SENT_ENTRIES {
             self.sent.clear();
@@ -201,13 +217,33 @@ impl SnapServeGovernor {
         NeedSnapVerdict::OfferAndPush
     }
 
-    /// One chunk to `requester`: serve it now? Records it when yes.
+    /// One chunk to a seat `requester`: serve it now? Records it when yes.
     pub fn allow_chunk(&mut self, requester: &str, sha256: &str, index: u32, own_lag: u64, now_ms: u64) -> bool {
+        self.allow_chunk_for(requester, sha256, index, own_lag, false, now_ms)
+    }
+
+    /// `allow_chunk` with the requester's session kind: `observer` = a named
+    /// non-seat session (paced), which gets the observer budget and re-queue
+    /// window.
+    pub fn allow_chunk_for(
+        &mut self,
+        requester: &str,
+        sha256: &str,
+        index: u32,
+        own_lag: u64,
+        observer: bool,
+        now_ms: u64,
+    ) -> bool {
         self.prune(now_ms);
+        let (dedupe_ms, per_window) = if observer {
+            (OBSERVER_CHUNK_DEDUPE_MS, OBSERVER_CHUNKS_PER_WINDOW)
+        } else {
+            (CHUNK_DEDUPE_MS, CHUNKS_PER_REQUESTER)
+        };
         let key = (requester.to_string(), sha256.to_string(), index);
         if !requester.is_empty() {
             if let Some(t) = self.sent.get(&key) {
-                if now_ms >= *t && now_ms - *t < CHUNK_DEDUPE_MS {
+                if now_ms >= *t && now_ms - *t < dedupe_ms {
                     self.chunks_deduped += 1;
                     return false;
                 }
@@ -216,7 +252,7 @@ impl SnapServeGovernor {
             if now_ms < b.0 || now_ms - b.0 >= CHUNK_WINDOW_MS {
                 *b = (now_ms, 0);
             }
-            if b.1 >= CHUNKS_PER_REQUESTER {
+            if b.1 >= per_window {
                 self.chunks_throttled += 1;
                 return false;
             }
@@ -392,5 +428,71 @@ mod tests {
         }
         assert!(g.sent.len() <= MAX_SENT_ENTRIES);
         assert!(g.last_request.len() <= MAX_REQUESTERS + 1);
+    }
+
+    /// 2.11.24 regression (2 Dec 2026): a fresh observer joiner against a
+    /// throttled archive. The joiner asks a 16-chunk window and re-asks it
+    /// every second; the archive's observer session drains ~256 kB/s
+    /// (~0.5 chunk/s of hex). The archive must not queue more than the pacing
+    /// can carry, and must never queue the same chunk twice while the first
+    /// copy can still be waiting.
+    #[test]
+    fn fresh_observer_joiner_against_throttled_archive() {
+        let mut g = SnapServeGovernor::new();
+        let total: u32 = 68;
+        let mut queued: Vec<(u32, u64)> = Vec::new(); // (index, queued at)
+        let mut delivered = std::collections::BTreeSet::new();
+        let drain_ms_per_chunk = 2_000u64; // 512 KB hex at 256 kB/s
+        let mut next_free = 0u64;
+        let mut now = 0u64;
+        let mut max_backlog = 0usize;
+        let mut last_progress = 0u64;
+        let mut max_gap = 0u64;
+        while delivered.len() < total as usize && now < 900_000 {
+            // Writer: deliver queued chunks at the paced rate.
+            while let Some(&(i, _)) = queued.first() {
+                let start = next_free.max(now.saturating_sub(1_000));
+                if start + drain_ms_per_chunk > now {
+                    break;
+                }
+                next_free = start + drain_ms_per_chunk;
+                queued.remove(0);
+                if delivered.insert(i) {
+                    max_gap = max_gap.max(now - last_progress);
+                    last_progress = now;
+                }
+            }
+            // Joiner: re-ask the lowest 16 missing chunks every second.
+            let window: Vec<u32> = (0..total).filter(|i| !delivered.contains(i)).take(16).collect();
+            for i in window {
+                if g.allow_chunk_for("obs-x", "sha", i, 0, true, now) {
+                    assert!(
+                        !queued.iter().any(|(q, _)| *q == i),
+                        "chunk {i} queued twice while the first copy waits"
+                    );
+                    queued.push((i, now));
+                }
+            }
+            max_backlog = max_backlog.max(queued.len());
+            now += 1_000;
+        }
+        assert_eq!(delivered.len(), total as usize, "joiner finished");
+        assert!(max_backlog <= 2 * OBSERVER_CHUNKS_PER_WINDOW as usize, "backlog {max_backlog}");
+        assert!(max_gap < 15_000, "no 15 s stall (gap {max_gap} ms)");
+        assert!(now <= 8 * 60 * 1000, "inside the joiner's 8 min slow budget ({now} ms)");
+    }
+
+    #[test]
+    fn seat_budget_unchanged_and_observer_budget_smaller() {
+        let mut g = SnapServeGovernor::new();
+        let seat = (0..64).filter(|i| g.allow_chunk("v10", "s", *i, 0, 0)).count() as u32;
+        assert_eq!(seat, CHUNKS_PER_REQUESTER);
+        let obs = (0..64).filter(|i| g.allow_chunk_for("obs-a", "s", *i, 0, true, 0)).count() as u32;
+        assert_eq!(obs, OBSERVER_CHUNKS_PER_WINDOW);
+        // Observer re-ask inside the longer window: still deduped.
+        assert!(!g.allow_chunk_for("obs-a", "s", 0, 0, true, CHUNK_WINDOW_MS + 9_000));
+        // After it: served again (a really lost chunk is re-sent).
+        assert!(g.allow_chunk_for("obs-a", "s", 0, 0, true, OBSERVER_CHUNK_DEDUPE_MS + 1));
+        assert!(OBSERVER_PUSH_MAX <= OBSERVER_CHUNKS_PER_WINDOW);
     }
 }
