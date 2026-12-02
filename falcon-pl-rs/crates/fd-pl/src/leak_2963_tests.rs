@@ -95,5 +95,7 @@ fn in_sync_seat_never_wants_a_snapshot_from_empty_residuals() {
 fn small_hole_still_join_snaps() {
     let mut n = seat_with_archive_peer(10, 12);
     n.empty_residual_streak = 3;
-    assert!(n.wants_snapshot(), "tip-2 hole after three empties must snap");
+    assert!(!n.wants_snapshot(), "2.11.24: three empties at tip-2 stay on NeedLedgers");
+    n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
+    assert!(n.wants_snapshot(), "tip-2 hole after sustained empties must snap");
 }

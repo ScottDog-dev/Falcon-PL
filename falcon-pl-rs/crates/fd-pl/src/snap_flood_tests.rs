@@ -50,9 +50,9 @@ fn archive_behind_us_is_not_a_snapshot_or_residual_source() {
     set_tip(&mut n, "v3", TIP + 121);
     assert_eq!(n.archive_seats(), vec!["v1".to_string()], "still listed for body pulls");
     assert!(n.archive_snap_sources().is_empty(), "a stale archive cannot serve us");
-    // Hole rule: three empty residuals at lag 2. No source is ahead, so no
-    // NeedSnapshot (before: v1 was asked for its stale pin every ~30 s).
-    n.empty_residual_streak = 3;
+    // Hole rule: sustained empty residuals at lag 2. No source is ahead, so
+    // no NeedSnapshot (before: v1 was asked for its stale pin every ~30 s).
+    n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
     assert!(!n.snap_sources_available());
     assert!(!n.wants_snapshot());
     assert_eq!(n.take_catchup_pull(), Some(TIP + 122), "NeedLedgers keeps running");
