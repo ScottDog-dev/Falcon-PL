@@ -6570,7 +6570,9 @@ fn process_msg(
             let n = shared.node.lock();
             let batch = n.ledgers_from(from_height, max_count as usize);
             let nserve = batch.len();
+            let (lo, hi) = (n.chain.first().map(|l| l.height).unwrap_or(0), n.tip_height);
             drop(n);
+            debug!(target: "catchup_serve", "NeedLedgers from={} from_height={from_height} max={max_count} nserve={nserve} held={lo}..{hi}", wire_requester(shared));
             if nserve > 0 {
                 let asker = wire_requester(shared);
                 let busy = shared.inbound.lock().iter().any(|s| {
@@ -6612,7 +6614,8 @@ fn process_msg(
                     n.note_catchup_batch(advanced);
                     if advanced {
                         info!(
-                            "catch-up batch from={from_height} n={n_batch} tip {before}→{tip} lag={lag}"
+                            "catch-up batch from={from_height} n={n_batch} tip {before}→{tip} lag={lag} src={}",
+                            wire_requester(shared)
                         );
                     } else {
                         debug!(
