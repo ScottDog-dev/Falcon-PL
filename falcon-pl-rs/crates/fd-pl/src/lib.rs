@@ -10853,6 +10853,10 @@ impl Node {
     /// `SNAPSHOT_SERVE_STALE_LAG` (~30 s of silence).
     pub const RESIDUAL_NO_SERVER_STREAK: u32 = 12;
 
+    /// Empty/unanswered residual pulls before a small hole (lag under
+    /// `SNAPSHOT_SERVE_STALE_LAG`) asks for a snapshot (2.11.24; was 3).
+    pub const SMALL_HOLE_SNAP_STREAK: u32 = Self::RESIDUAL_NO_SERVER_STREAK;
+
     /// True when three empty ledger replies are a real hole, not a slow tail.
     ///
     /// Under `SNAPSHOT_SERVE_STALE_LAG` the peers' RAM window should already
@@ -10863,8 +10867,16 @@ impl Node {
         // An in-sync seat collects empty residuals as a matter of course, so
         // with lag 0 every seat sent NeedSnapshot every 5 s and the hubs built
         // a ~100 MB snapshot reply for each one. A hole means we are behind.
+        //
+        // 2.11.24 (2 Dec 2026, v1 at 13:05:27Z "snapshot pull local_tip=1123426
+        // lag=2"): three empties (~8 s) were usually our own LedgersBatch
+        // replies dropped on a full catch-up lane, not a missing tail, and
+        // every seat that hit it asked the archive for a full snapshot. Peers
+        // keep `VAL_MAX_CHAIN` heights in RAM and NeedLedgers keeps running
+        // beside the ask (`small_lag_residual_allowed`), so a small hole now
+        // needs the same ~30 s of sustained silence as the no-archive rule.
         let lag = self.tip_lag();
-        if self.empty_residual_streak >= 3 && lag > 0 && lag < Self::SNAPSHOT_SERVE_STALE_LAG {
+        if self.empty_residual_streak >= Self::SMALL_HOLE_SNAP_STREAK && lag > 0 && lag < Self::SNAPSHOT_SERVE_STALE_LAG {
             return true;
         }
         // 2.9.79 upgrade stall: above the RAM window only an archive serves
@@ -20477,8 +20489,8 @@ mod tests {
             v.last_pong_ms = n.now_ms;
         }
         assert!(!n.wants_snapshot());
-        n.empty_residual_streak = 3;
-        assert!(n.wants_snapshot(), "hole after empty residual must snap");
+        n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
+        assert!(n.wants_snapshot(), "hole after sustained empty residuals must snap");
         n.tip_height = 400;
         n.best_peer_tip = 500;
         n.empty_residual_streak = 3;
@@ -20513,7 +20525,7 @@ mod tests {
             v.last_advertised_tip = Some(869_559);
             v.last_pong_ms = n.now_ms;
         }
-        n.empty_residual_streak = 3;
+        n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
         n.last_catchup_conflict = "round 0→1 at h=869557 proposer=Some(\"v10\") target=None".into();
         n
     }
@@ -20530,7 +20542,7 @@ mod tests {
         for k in 0..20u32 {
             n.now_ms += Node::CATCHUP_INFLIGHT_MS + 1;
             assert_eq!(n.take_catchup_pull(), Some(869_557), "pull {k} after an empty residual");
-            assert!(n.empty_residual_streak >= 3);
+            assert!(n.empty_residual_streak >= Node::SMALL_HOLE_SNAP_STREAK);
         }
         // A served batch resets the streak, and the hole rule turns off.
         n.note_catchup_batch(true);
@@ -20540,10 +20552,34 @@ mod tests {
         for lag in 1..Node::SNAPSHOT_SERVE_STALE_LAG {
             let mut n = small_lag_hole_node();
             n.best_peer_tip = n.tip_height + lag;
-            n.empty_residual_streak = 9;
+            n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
             assert!(n.wants_snapshot(), "lag={lag}");
             assert_eq!(n.take_catchup_pull(), Some(n.tip_height + 1), "lag={lag}");
         }
+    }
+
+    /// 2.11.24 (2 Dec 2026, v1 13:05:27Z `snapshot pull local_tip=1123426
+    /// lag=2`, again 13:05:37Z lag=3 and 13:07:04Z lag=2): three residual
+    /// replies lost on a full catch-up lane flipped the small-hole rule and the
+    /// seat asked the archive for a full snapshot two heights behind. A short
+    /// run of empties must stay on NeedLedgers; only sustained silence asks.
+    #[test]
+    fn small_hole_needs_sustained_silence_before_snapshot() {
+        for lag in 1..Node::SNAPSHOT_SERVE_STALE_LAG {
+            let mut n = small_lag_hole_node();
+            n.last_catchup_conflict.clear();
+            n.best_peer_tip = n.tip_height + lag;
+            for streak in 0..Node::SMALL_HOLE_SNAP_STREAK {
+                n.empty_residual_streak = streak;
+                assert!(!n.wants_snapshot(), "lag={lag} streak={streak}: too early to snap");
+                assert!(!n.take_snapshot_pull(), "lag={lag} streak={streak}");
+                assert_eq!(n.take_catchup_pull().is_some() || n.catchup_inflight, true);
+            }
+            n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
+            assert!(n.wants_snapshot(), "lag={lag}: ~30 s of silence is a real hole");
+        }
+        // The old trigger (3) is well inside the window now.
+        assert!(Node::SMALL_HOLE_SNAP_STREAK > 3);
     }
 
     #[test]
@@ -20685,7 +20721,7 @@ mod tests {
         assert_eq!(n.take_catchup_pull(), Some(678_631));
         // A future snapshot stamp must not block the snapshot rate limit.
         let mut n = upgrade_stall_node();
-        n.empty_residual_streak = 3;
+        n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
         n.best_peer_tip = 678_640;
         n.last_snap_req_ms = n.now_ms + 60_000;
         assert!(n.wants_snapshot());
@@ -20803,8 +20839,13 @@ mod tests {
         );
         n.empty_residual_streak = 3;
         assert!(
+            !n.wants_snapshot(),
+            "2.11.24: three empties at lag 12 stay on NeedLedgers (v1 lag=2 pulls, 2 Dec)"
+        );
+        n.empty_residual_streak = Node::SMALL_HOLE_SNAP_STREAK;
+        assert!(
             n.wants_snapshot(),
-            "lagging archive with 3 empty residuals must join-snap"
+            "lagging archive with sustained empty residuals must join-snap"
         );
     }
 

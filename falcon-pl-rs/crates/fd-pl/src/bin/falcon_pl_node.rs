@@ -315,6 +315,8 @@ const SNAPSHOT_PUSH_MAX: u32 = 48;
 /// seats (archives, then hubs, then seeds). Every seat that answers pushes up
 /// to `SNAPSHOT_PUSH_MAX` chunks, and only the first offer is used.
 const SNAP_ASK_MAX: usize = 2;
+/// Rotation cursor for the joiner's extra seat NeedSnapshot (2.11.24).
+static SNAP_SEAT_ROTATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// v2.9.69 joiner: a NeedLedgers target that moved our tip nowhere in this long
 /// is skipped (same slow-source map as snapshots).
 const LEDGER_SLOW_MS: u64 = 10_000;
@@ -758,8 +760,10 @@ fn seat_serves_join_snap(shared: &Shared) -> bool {
         && n.validators.get(&n.id).is_some_and(|v| !v.jailed)
 }
 
-fn prepare_hub_join_snapshot(shared: &Shared, prev_chunk_ms: u64) -> Result<SnapMeta, String> {
-    use fd_pl::disk::hub_snap_reusable;
+fn prepare_hub_join_snapshot(shared: &Shared, prev_chunk_ms: u64, joiner: bool) -> Result<SnapMeta, String> {
+    // 2.11.24: a fresh joiner gets a pin at most JOINER_PIN_FRESH_LAG behind.
+    let fresh_lag = if joiner { fd_pl::disk::JOINER_PIN_FRESH_LAG } else { fd_pl::Node::SNAPSHOT_SERVE_STALE_LAG };
+    let hub_snap_reusable = |live: u64, pin: u64, prev: u64, now: u64| fd_pl::disk::hub_snap_reusable_within(live, pin, prev, now, fresh_lag);
     if !shared.is_hub && !seat_serves_join_snap(shared) {
         return Err("not hub".into());
     }
@@ -1888,6 +1892,29 @@ impl Shared {
                 }
                 if try_seat(&id, &p.catchq, &mut n_asked, &mut sent) && (!ask_all || n_asked >= SNAP_ASK_MAX) {
                     return;
+                }
+            }
+            // 2.11.24: a joiner also asks one non-archive seat (rotated). Its
+            // join pin is at its tip; the archive's may be minutes old and its
+            // uplink capped. Offers are compared in the SnapshotOffer arm
+            // (`switch_to_newer_offer`); each seat's governor still rate-limits
+            // us (dedupe, push cooldown, global push budget).
+            if self.joiner && ask_all && n_asked < SNAP_ASK_MAX {
+                let seats: Vec<(String, usize)> = fanout
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.peer_id.lock().clone(), i))
+                    .filter(|(id, _)| !id.is_empty() && !archives.contains(id) && !slow.contains(id))
+                    .collect();
+                if !seats.is_empty() {
+                    let start = SNAP_SEAT_ROTATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % seats.len();
+                    for k in 0..seats.len() {
+                        let (id, i) = &seats[(start + k) % seats.len()];
+                        if try_seat(id, &fanout[*i].catchq, &mut n_asked, &mut sent) {
+                            info!("NeedSnapshot → seat {id} (joiner, beside archive)");
+                            return;
+                        }
+                    }
                 }
             }
             if !sent {
@@ -5341,15 +5368,28 @@ impl Drop for SockCount {
 /// Inbound-session catch-up reply lane depth (matches the outbound session).
 const INBOUND_CATCHUP_REPLY_CAP: usize = 512;
 
+/// 2.11.24: inbound-session lane for snapshot chunk replies only.
+const INBOUND_SNAP_CHUNK_CAP: usize = 64;
+
 /// Directed catch-up replies that must not share the general reply queue.
+///
+/// 2.11.24: snapshot chunks left this lane. On 2 Dec 2026 (fresh 2.11.23
+/// observer, 12:52-13:11 GMT) v1 queued pushed and re-asked chunks for the
+/// observer on this lane behind its 256 kB/s observer pacing, so the
+/// observer's `LedgersBatch` replies sat behind megabytes of chunks
+/// ("v1 gave no ledgers in 10s") and v1 logged 3,934 "inbound catch-up reply
+/// dropped (catch-up lane full)" in 20 min. Chunks now use their own lane
+/// (`is_snapshot_chunk_reply`), drained after catch-up and query replies.
 fn is_catchup_reply(m: &WireMsg) -> bool {
     matches!(
         m,
-        WireMsg::LedgersBatch { .. }
-            | WireMsg::SnapshotOffer { .. }
-            | WireMsg::SnapshotChunk { .. }
-            | WireMsg::SnapshotNo { .. }
+        WireMsg::LedgersBatch { .. } | WireMsg::SnapshotOffer { .. } | WireMsg::SnapshotNo { .. }
     )
+}
+
+/// Snapshot chunk replies (bulk; own inbound lane, lowest reply priority).
+fn is_snapshot_chunk_reply(m: &WireMsg) -> bool {
+    matches!(m, WireMsg::SnapshotChunk { .. })
 }
 
 /// Ok/Err acks a mesh peer never reads (its process_msg returns None for them).
@@ -5489,6 +5529,7 @@ async fn handle_inbound(
     // "inbound reply dropped"/s), so a restarted seat that dials the hub
     // never got a ledger back and stalled until a second restart.
     let (catch_reply_tx, mut catch_reply_rx) = mpsc::channel::<String>(INBOUND_CATCHUP_REPLY_CAP);
+    let (snap_reply_tx, mut snap_reply_rx) = mpsc::channel::<String>(INBOUND_SNAP_CHUNK_CAP);
     let close_w = close_me.clone();
     let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shed_w = shed.clone();
@@ -5558,6 +5599,18 @@ async fn handle_inbound(
                     }
                 }
                 line = reply_rx.recv() => {
+                    match line {
+                        Some(line) => {
+                            if pace_line_then(&obs_budget, &observer_w, line.as_bytes()).await && emit_or_shed(&mut writer, probe, line.as_bytes(), &remote_w, "inbound", lean_w.load(std::sync::atomic::Ordering::Relaxed)).await.is_err() {
+                                shed_w.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                line = snap_reply_rx.recv() => {
+                    // 2.11.24: chunks after catch-up/query replies.
                     match line {
                         Some(line) => {
                             if pace_line_then(&obs_budget, &observer_w, line.as_bytes()).await && emit_or_shed(&mut writer, probe, line.as_bytes(), &remote_w, "inbound", lean_w.load(std::sync::atomic::Ordering::Relaxed)).await.is_err() {
@@ -5714,7 +5767,13 @@ async fn handle_inbound(
             // Lean before piecing: a pieced reply is not rewritten later.
             let out = r.to_wire_line(lean_in.load(std::sync::atomic::Ordering::Relaxed))?;
             let pieces = shared.pieces_for(&seen_id, &out);
-            if is_catchup_reply(&r) {
+            if is_snapshot_chunk_reply(&r) {
+                if !reply_send_pieced(&snap_reply_tx, out, pieces) {
+                    // The joiner re-asks the window; the governor already
+                    // counted it, so this stays bounded.
+                    debug!("inbound snapshot chunk dropped (chunk lane full)");
+                }
+            } else if is_catchup_reply(&r) {
                 if !reply_send_pieced(&catch_reply_tx, out, pieces) {
                     warn!("inbound catch-up reply dropped (catch-up lane full)");
                 }
@@ -5738,6 +5797,7 @@ async fn handle_inbound(
     close_me.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(reply_tx);
     drop(catch_reply_tx);
+    drop(snap_reply_tx);
     let _ = writer_task.await;
     if shed.load(std::sync::atomic::Ordering::Relaxed) && !seen_id.is_empty() {
         shared.blackhole_peer(&seen_id);
@@ -6062,6 +6122,9 @@ fn dispatch_wire(
     let push = matches!(msg, WireMsg::NeedSnapshot {});
     let serve_req = push || matches!(msg, WireMsg::NeedSnapshotChunk { .. });
     let who = if serve_req { wire_requester(shared) } else { String::new() };
+    // 2.11.24: a named requester that is not a seat is an observer/joiner
+    // session, paced at `OBSERVER_SESSION_KBPS` (256 kB/s) by default.
+    let observer_req = serve_req && !who.is_empty() && !shared.node.lock().validators.contains_key(&who);
     if push && !shared.snap_gov.lock().admit_request(&who, unix_ms()) {
         // Same requester asked moments ago (v10: six copies in 0.8 s); the
         // first answer is already queued.
@@ -6070,7 +6133,7 @@ fn dispatch_wire(
     }
     if let WireMsg::NeedSnapshotChunk { sha256, index } = &msg {
         let lag = shared.node.lock().tip_lag();
-        if !shared.snap_gov.lock().allow_chunk(&who, sha256, *index, lag, unix_ms()) {
+        if !shared.snap_gov.lock().allow_chunk_for(&who, sha256, *index, lag, observer_req, unix_ms()) {
             // Already queued for this requester, its budget is spent, or we
             // lag and keep the uplink for our own catch-up. It re-asks.
             return Vec::new();
@@ -6114,7 +6177,8 @@ fn dispatch_wire(
             // lines). Pushing all ~385 chunks dropped ~330 of them per request
             // (42k "inbound reply dropped" on v3) and starved the joiner's
             // hole-fill requests. The joiner pulls the rest by window.
-            for i in 0..n.min(SNAPSHOT_PUSH_MAX) {
+            let cap = if observer_req { fd_pl::snap_serve::OBSERVER_PUSH_MAX } else { SNAPSHOT_PUSH_MAX };
+            for i in 0..n.min(cap) {
                 match serve_snap_chunk(shared, &sha, i) {
                     Ok(c) => {
                         shared.snap_gov.lock().note_pushed_chunk(&who, &sha, i, unix_ms());
@@ -6533,7 +6597,9 @@ fn process_msg(
             let n = shared.node.lock();
             let batch = n.ledgers_from(from_height, max_count as usize);
             let nserve = batch.len();
+            let (lo, hi) = (n.chain.first().map(|l| l.height).unwrap_or(0), n.tip_height);
             drop(n);
+            debug!(target: "catchup_serve", "NeedLedgers from={} from_height={from_height} max={max_count} nserve={nserve} held={lo}..{hi}", wire_requester(shared));
             if nserve > 0 {
                 let asker = wire_requester(shared);
                 let busy = shared.inbound.lock().iter().any(|s| {
@@ -6575,7 +6641,8 @@ fn process_msg(
                     n.note_catchup_batch(advanced);
                     if advanced {
                         info!(
-                            "catch-up batch from={from_height} n={n_batch} tip {before}→{tip} lag={lag}"
+                            "catch-up batch from={from_height} n={n_batch} tip {before}→{tip} lag={lag} src={}",
+                            wire_requester(shared)
                         );
                     } else {
                         debug!(
@@ -6663,7 +6730,11 @@ fn process_msg(
                 let prev = shared
                     .last_snap_chunk_ms
                     .swap(unix_ms(), std::sync::atomic::Ordering::Relaxed);
-                match prepare_hub_join_snapshot(shared, prev) {
+                let joiner = {
+                    let who = wire_requester(shared);
+                    !who.is_empty() && !shared.node.lock().validators.contains_key(&who)
+                };
+                match prepare_hub_join_snapshot(shared, prev, joiner) {
                     Ok(m) => Some(m),
                     Err(reason) => {
                         return Some(WireMsg::SnapshotNo { reason });
@@ -6733,8 +6804,27 @@ fn process_msg(
                     // v2.9.67: a download with chunks keeps its sha (the
                     // serving seat keeps it fetchable by hash); only the
                     // stall abort drops it for a newer pin.
-                    if p.sha256 == sha256 || p.got() > 0 {
+                    if p.sha256 == sha256 {
                         return None;
+                    }
+                    if p.got() > 0 {
+                        if !fd_pl::snap_serve::switch_to_newer_offer(p.tip_height, p.got(), p.total, tip_height) {
+                            return None;
+                        }
+                        // 2.11.24: an early download of a clearly older pin
+                        // (usually the capped archive's) gives way to a seat's
+                        // fresh one; keep its chunks for a resume.
+                        info!(
+                            "snapshot offer tip={tip_height} replaces early download tip={} ({}/{} chunks)",
+                            p.tip_height,
+                            p.got(),
+                            p.total
+                        );
+                        let old = pull.take().unwrap();
+                        let tip = shared.node.lock().tip_height;
+                        let mut st = shared.snap_stash.lock();
+                        st.prune_below(tip);
+                        st.put(old);
                     }
                 }
                 if !want {
@@ -9727,6 +9817,21 @@ mod send_budget_tests {
         assert!(is_observer_serve_request(&WireMsg::NeedLedgers { from_height: 1, max_count: 8 }));
         assert!(is_observer_serve_request(&WireMsg::NeedSnapshot {}));
         assert!(!is_observer_serve_request(&WireMsg::Ok { msg: String::new() }));
+    }
+
+    /// 2.11.24: ledger replies never queue behind snapshot chunks on an
+    /// inbound session (2 Dec 2026: v1 "gave no ledgers in 10s" to a fresh
+    /// observer whose catch-up lane was full of paced chunks).
+    #[test]
+    fn snapshot_chunks_do_not_share_the_catchup_lane() {
+        let chunk = WireMsg::SnapshotChunk { sha256: "s".into(), index: 0, total: 1, data: String::new() };
+        assert!(is_snapshot_chunk_reply(&chunk));
+        assert!(!is_catchup_reply(&chunk));
+        let batch = WireMsg::LedgersBatch { from_height: 1, ledgers: Vec::new() };
+        assert!(is_catchup_reply(&batch));
+        assert!(!is_snapshot_chunk_reply(&batch));
+        assert!(is_catchup_reply(&WireMsg::SnapshotNo { reason: "x".into() }));
+        assert!(INBOUND_SNAP_CHUNK_CAP < INBOUND_CATCHUP_REPLY_CAP);
     }
 
     #[tokio::test]
