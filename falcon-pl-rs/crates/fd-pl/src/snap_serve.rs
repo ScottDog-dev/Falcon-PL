@@ -451,11 +451,10 @@ mod tests {
         while delivered.len() < total as usize && now < 900_000 {
             // Writer: deliver queued chunks at the paced rate.
             while let Some(&(i, _)) = queued.first() {
-                let start = next_free.max(now.saturating_sub(1_000));
-                if start + drain_ms_per_chunk > now {
+                if next_free > now {
                     break;
                 }
-                next_free = start + drain_ms_per_chunk;
+                next_free = next_free.max(now.saturating_sub(drain_ms_per_chunk)) + drain_ms_per_chunk;
                 queued.remove(0);
                 if delivered.insert(i) {
                     max_gap = max_gap.max(now - last_progress);
