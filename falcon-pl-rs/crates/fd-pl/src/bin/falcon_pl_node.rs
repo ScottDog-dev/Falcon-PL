@@ -2987,7 +2987,7 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
     cfg.sanitize(); // v2.3.1 P1: never allow max_chain_ledgers=0
     if args.archive {
         cfg.archive = true;
-        // RAM window stays at max_body_ledgers (64). Disk holds the rest.
+        // RAM window stays at max_body_ledgers (128). Disk holds the rest.
     }
     if args.epoch_ms > 0 {
         cfg.epoch_ms = args.epoch_ms;

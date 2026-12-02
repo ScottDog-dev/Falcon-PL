@@ -3579,7 +3579,7 @@ pub struct ChainConfig {
     /// still scales over all bonded. 0 = all ONLINE/bonded (legacy). Default 6.
     pub committee_size: usize,
     /// Keep full tx bodies for this many recent committed heights (v2.8.0).
-    /// Older chain entries keep `tx_ids` + header only. Default 64.
+    /// Older chain entries keep `tx_ids` + header only. Default 128 (64 before 2.11.24).
     pub max_body_ledgers: usize,
     /// Archive node: persist full bodies to disk (when a `BodyStore` is open)
     /// so tip-0 catch-up still works. RAM still strips after `max_body_ledgers`.
@@ -3619,13 +3619,24 @@ impl ChainConfig {
         }
     }
 
+    /// Full tx bodies kept in RAM (node-local, not consensus).
+    ///
+    /// 2.11.24: was 64. NeedLedgers is served only for heights whose body is
+    /// still held, so a fresh joiner that adopted a pin 65..127 behind could
+    /// only be served by the archive, although every seat still held those
+    /// headers (`VAL_MAX_CHAIN` = 128). Rehearsal, 2 Dec: seats answered
+    /// `nserve=0 held=1..224` for from_height=136; the observer sat ~80
+    /// behind on the egress-capped archive. 128 makes the RAM window that
+    /// `RESIDUAL_BESIDE_SNAP_LAG` assumes real.
+    pub const DEFAULT_MAX_BODY_LEDGERS: usize = 128;
+
     /// Clamp unsafe / zero chain retention (v2.3.1 P1 — prevent unbounded RAM).
     pub fn sanitize(&mut self) {
         if self.max_chain_ledgers == 0 {
             self.max_chain_ledgers = Self::DEFAULT_MAX_CHAIN_LEDGERS;
         }
         if self.max_body_ledgers == 0 {
-            self.max_body_ledgers = 64;
+            self.max_body_ledgers = Self::DEFAULT_MAX_BODY_LEDGERS;
         }
         if self.max_body_ledgers > self.max_chain_ledgers {
             self.max_body_ledgers = self.max_chain_ledgers;
@@ -3666,7 +3677,7 @@ impl Default for ChainConfig {
             require_vote_sigs: false,
             allow_admin_wire: true,
             committee_size: 6,
-            max_body_ledgers: 64,
+            max_body_ledgers: Self::DEFAULT_MAX_BODY_LEDGERS,
             archive: false,
             first_claim_epoch: FIRST_CLAIM_EPOCH,
             vote_rounds_from_height: 0,
@@ -20563,6 +20574,23 @@ mod tests {
     /// replies lost on a full catch-up lane flipped the small-hole rule and the
     /// seat asked the archive for a full snapshot two heights behind. A short
     /// run of empties must stay on NeedLedgers; only sustained silence asks.
+    /// 2.11.24 rehearsal regression (2 Dec, fresh observer 80 behind after
+    /// adoption): every seat must be able to serve NeedLedgers across the
+    /// whole window in which residual catch-up runs beside a snapshot.
+    #[test]
+    fn seat_body_window_covers_residual_window() {
+        let cfg = ChainConfig::default();
+        assert!(cfg.max_body_ledgers as u64 >= Node::RESIDUAL_BESIDE_SNAP_LAG);
+        assert!(cfg.max_body_ledgers >= NodeRole::VAL_MAX_CHAIN as usize);
+        let mut c = ChainConfig { max_body_ledgers: 0, ..ChainConfig::default() };
+        c.sanitize();
+        assert_eq!(c.max_body_ledgers, ChainConfig::DEFAULT_MAX_BODY_LEDGERS);
+        // Still clamped by the chain cap.
+        let mut c = ChainConfig { max_body_ledgers: 0, max_chain_ledgers: 50, ..ChainConfig::default() };
+        c.sanitize();
+        assert_eq!(c.max_body_ledgers, 50);
+    }
+
     #[test]
     fn small_hole_needs_sustained_silence_before_snapshot() {
         for lag in 1..Node::SNAPSHOT_SERVE_STALE_LAG {
