@@ -71,10 +71,14 @@ pub const LAGGING_CHUNKS_PER_WINDOW: u32 = 4;
 /// ledger replies sat behind the chunks. Observers get what their pacing can
 /// carry, and a chunk is not re-queued while the first copy can still be in
 /// the paced queue.
-pub const OBSERVER_CHUNKS_PER_WINDOW: u32 = 4;
-/// Observer chunk re-queue window (> the joiner's 15 s stall abort, so a
-/// re-ask after a resume does not double the queue).
-pub const OBSERVER_CHUNK_DEDUPE_MS: u64 = 30_000;
+/// 8 per 10 s: ~2.5 MB of zstd'd hex chunks, what a 256 kB/s session carries
+/// (a rehearsal at 4 / 10 s took 121 s for a 13 MB pin vs 47 s unthrottled).
+pub const OBSERVER_CHUNKS_PER_WINDOW: u32 = 8;
+/// Observer chunk re-queue window. The joiner keeps at most a 16-chunk
+/// window outstanding; at 256 kB/s an uncompressed 16-chunk backlog (~8 MB of
+/// hex) drains in ~32 s, so a copy still in the paced queue is never queued
+/// again. Also > the joiner's 15 s stall abort.
+pub const OBSERVER_CHUNK_DEDUPE_MS: u64 = 45_000;
 /// Chunks pushed with an offer to an observer (seats: `SNAPSHOT_PUSH_MAX`).
 pub const OBSERVER_PUSH_MAX: u32 = 4;
 /// Bound on remembered (requester, sha, index) entries.
@@ -442,7 +446,8 @@ mod tests {
         let total: u32 = 68;
         let mut queued: Vec<(u32, u64)> = Vec::new(); // (index, queued at)
         let mut delivered = std::collections::BTreeSet::new();
-        let drain_ms_per_chunk = 2_000u64; // 512 KB hex at 256 kB/s
+        // Uncompressed worst case: 512 KB of hex at 256 kB/s.
+        let drain_ms_per_chunk = 2_000u64;
         let mut next_free = 0u64;
         let mut now = 0u64;
         let mut max_backlog = 0usize;
@@ -476,7 +481,7 @@ mod tests {
             now += 1_000;
         }
         assert_eq!(delivered.len(), total as usize, "joiner finished");
-        assert!(max_backlog <= 2 * OBSERVER_CHUNKS_PER_WINDOW as usize, "backlog {max_backlog}");
+        assert!(max_backlog <= 16, "backlog bounded by the joiner window ({max_backlog})");
         assert!(max_gap < 15_000, "no 15 s stall (gap {max_gap} ms)");
         assert!(now <= 8 * 60 * 1000, "inside the joiner's 8 min slow budget ({now} ms)");
     }
