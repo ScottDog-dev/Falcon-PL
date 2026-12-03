@@ -57,6 +57,35 @@ struct InboundSink {
     tx: ByteTx,
     close: Arc<std::sync::atomic::AtomicBool>,
     large_out: Arc<LargeGate>,
+    /// 2.11.26: a non-seat session (joiner / observer), set at Hello.
+    observer: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl InboundSink {
+    fn is_observer(&self) -> bool {
+        self.observer.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// 2.11.26: fan lines an observer sink had no room for. Before, a full
+/// observer queue closed (or unlisted) the session with no log line: a hub
+/// serving a paced 1.5 MB LedgersBatch to a joiner filled that queue with
+/// consensus and tx fan in ~4 s and dropped the joiner, so the batch never
+/// finished. An observer catches up on NeedLedgers; a dropped fan line
+/// costs it nothing.
+static OBSERVER_FAN_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// After a fan send to an inbound sink: keep it listed? `sent` = the line
+/// was queued. An observer is always kept (the line is dropped instead).
+fn inbound_keep_after_fan(s: &InboundSink, sent: bool) -> bool {
+    if sent {
+        return true;
+    }
+    if s.is_observer() {
+        OBSERVER_FAN_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 /// v2.10.3: a large send whose completion is never observed (writer
@@ -1550,6 +1579,20 @@ struct Shared {
 }
 
 /// v2.10.3: send pieces (all fit) or the legacy line on a plain reply channel.
+/// 2.11.26: in-process marker on the inbound catch-up lane (never written to
+/// the socket): "the LedgersBatch queued before me has been written".
+const LEDGERS_WRITTEN_MARK: &str = "\u{0}ledgers-written\t";
+
+fn ledgers_written_mark(requester: &str, from_height: u64) -> String {
+    format!("{LEDGERS_WRITTEN_MARK}{requester}\t{from_height}")
+}
+
+fn parse_ledgers_written_mark(line: &str) -> Option<(String, u64)> {
+    let rest = line.strip_prefix(LEDGERS_WRITTEN_MARK)?;
+    let (who, from) = rest.rsplit_once('\t')?;
+    Some((who.to_string(), from.parse().ok()?))
+}
+
 fn reply_send_pieced(tx: &mpsc::Sender<String>, line: String, pieces: Option<Vec<String>>) -> bool {
     if let Some(ps) = pieces {
         if tx.capacity() >= ps.len() {
@@ -1692,7 +1735,7 @@ impl Shared {
             if s.close.load(std::sync::atomic::Ordering::Relaxed) {
                 return false;
             }
-            s.tx.try_send(line.clone(), ConsClass::Other)
+            inbound_keep_after_fan(s, s.tx.try_send(line.clone(), ConsClass::Other))
         });
     }
 
@@ -1705,6 +1748,11 @@ impl Shared {
                 return false;
             }
             if s.tx.try_send(line.clone(), class) {
+                return true;
+            }
+            // 2.11.26: an observer behind a paced catch-up batch is not a
+            // wedged dial. Drop the line, keep the session.
+            if inbound_keep_after_fan(s, false) {
                 return true;
             }
             // A full sink is a wedged dial. Stop writing and let it close.
@@ -2170,9 +2218,10 @@ impl Shared {
                 let tip = n.tip_height;
                 n.validators
                     .iter()
-                    .filter(|(_, v)| {
+                    .filter(|(id, v)| {
                         v.last_advertised_tip.unwrap_or(0) > tip
                             && v.pong_fresh(n.now_ms, n.cfg.pong_window_ms)
+                            && n.peer_body_window_covers(id)
                     })
                     .map(|(id, _)| id.clone())
                     .collect()
@@ -2301,6 +2350,12 @@ impl Shared {
             self.inbound.lock().retain(|sink| {
                 if sink.close.load(std::sync::atomic::Ordering::Relaxed) {
                     return false;
+                }
+                // 2.11.26: no tx gossip to observers. They do not pack, get
+                // every tx in the ledgers, and ~150 kB/s of hub tx fan used
+                // most of their 256 kB/s paced budget.
+                if sink.is_observer() {
+                    return true;
                 }
                 if guard.contains(&sink.id) {
                     held = true;
@@ -4913,11 +4968,12 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                     let ob = OBSERVER_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                     let op = OBSERVER_PACED_MS.load(std::sync::atomic::Ordering::Relaxed);
                     let orf = OBSERVER_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+                    let ofd = OBSERVER_FAN_DROPPED.load(std::sync::atomic::Ordering::Relaxed);
                     let (cd, ct, ld) = {
                         let g = shared_c.snap_gov.lock();
                         (g.chunks_deduped, g.chunks_throttled, g.ledgers_deduped)
                     };
-                    info!("mesh sockets outbound={n_out} inbound={n_in} queued_out={out_bytes} queued_in={in_bytes} live={socks} observer_bytes={ob} observer_paced_ms={op} observer_refused={orf} chunks_deduped={cd} chunks_throttled={ct} ledgers_deduped={ld}");
+                    info!("mesh sockets outbound={n_out} inbound={n_in} queued_out={out_bytes} queued_in={in_bytes} live={socks} observer_bytes={ob} observer_paced_ms={op} observer_refused={orf} observer_fan_dropped={ofd} chunks_deduped={cd} chunks_throttled={ct} ledgers_deduped={ld}");
                     info!(
                         "compact-relay on={} peers={} stats={}",
                         shared_c.compact_body_relay,
@@ -5151,7 +5207,14 @@ async fn peer_session(
             .await
             {
                 Ok(Ok(Some(line))) => line,
-                Ok(_) => break,
+                Ok(Ok(None)) => {
+                    info!("peer {} closed the session (EOF)", peer_id.lock());
+                    break;
+                }
+                Ok(Err(e)) => {
+                    warn!("peer {} read error: {e} — redial", peer_id.lock());
+                    break;
+                }
                 Err(_) => {
                     warn!("peer {} silent for {PEER_IDLE_READ_SECS}s — redial", peer_id.lock());
                     break;
@@ -5715,6 +5778,13 @@ async fn handle_inbound(
                 biased;
                 line = catch_reply_rx.recv() => {
                     match line {
+                        Some(line) if line.starts_with(LEDGERS_WRITTEN_MARK) => {
+                            // 2.11.26: the batch before this marker is on the
+                            // socket; release the ledgers dedupe hold.
+                            if let Some((who, from)) = parse_ledgers_written_mark(&line) {
+                                shared_w.snap_gov.lock().note_ledgers_written(&who, from, unix_ms());
+                            }
+                        }
                         Some(line) => {
                             if pace_line_then(&obs_budget, &observer_w, line.as_bytes()).await && emit_or_shed(&mut writer, probe, line.as_bytes(), &remote_w, "inbound", lean_w.load(std::sync::atomic::Ordering::Relaxed)).await.is_err() {
                                 shed_w.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -5885,6 +5955,7 @@ async fn handle_inbound(
                     tx: inbound_tx.clone(),
                     close: close_me.clone(),
                     large_out: large_out.clone(),
+                    observer: observer.clone(),
                 });
                 inbound_registered = true;
             }
@@ -5920,6 +5991,10 @@ async fn handle_inbound(
                         shared.snap_gov.lock().forget_ledgers(&seen_id);
                     }
                     warn!("inbound catch-up reply dropped (catch-up lane full)");
+                } else if let WireMsg::LedgersBatch { from_height, .. } = &r {
+                    // 2.11.26: marker after the batch; the writer notes the
+                    // write (never sent). No room: the queued-cap fallback.
+                    let _ = catch_reply_tx.try_send(ledgers_written_mark(&seen_id, *from_height));
                 }
             } else if should_drop_inbound_reply(inbound_registered, was_hello, &r) {
                 // Hello'd mesh peer: it discards Ok/Err (process_msg -> None),
@@ -6389,7 +6464,7 @@ fn process_msg(
                     if sink.close.load(std::sync::atomic::Ordering::Relaxed) {
                         return false;
                     }
-                    sink.tx.try_send(s.clone() + "\n", ConsClass::Other)
+                    inbound_keep_after_fan(sink, sink.tx.try_send(s.clone() + "\n", ConsClass::Other))
                 });
             }
         }
@@ -8761,6 +8836,7 @@ mod inbound_ack_tests {
             tx: in_tx,
             close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_out: Arc::new(LargeGate::new()),
+            observer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         *sh.ledger_slow.lock() = fd_pl::catchup_slow::LedgerSlowList::default();
         sh.fan_catchup(&fanout, &pull);
@@ -8772,6 +8848,55 @@ mod inbound_ack_tests {
         *sh.ledger_slow.lock() = fd_pl::catchup_slow::LedgerSlowList::default();
         sh.fan_catchup(&fanout, &pull);
         assert!(out_rx.try_recv().is_ok());
+    }
+
+    /// 2.11.26 fresh joiner: v1/v3 closed a paced observer every 4-6 s
+    /// (no log line) because consensus fan filled its queue while a 1.5 MB
+    /// LedgersBatch was still pacing out. A full observer sink drops the
+    /// line and stays open; a full seat sink is still a wedged dial.
+    #[test]
+    fn full_observer_sink_survives_fan_seat_sink_still_closes() {
+        let sh = test_shared("v1");
+        let mk = |id: &str, observer: bool| {
+            let (tx, rx) = byte_tx(1, 4 << 20);
+            assert!(tx.try_send("fill\n".into(), ConsClass::Other));
+            tx.used.store(2_000_000, std::sync::atomic::Ordering::Relaxed);
+            let sink = InboundSink {
+                id: id.into(),
+                tx,
+                close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                large_out: Arc::new(LargeGate::new()),
+                observer: Arc::new(std::sync::atomic::AtomicBool::new(observer)),
+            };
+            (sink, rx)
+        };
+        let (obs, _orx) = mk("obs-joiner", true);
+        let (seat, _srx) = mk("v9", false);
+        sh.inbound.lock().push(obs.clone());
+        sh.inbound.lock().push(seat.clone());
+        let before = OBSERVER_FAN_DROPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let fanout = Arc::new(Vec::new());
+        sh.fan_line(&fanout, "{\"type\":\"pong\"}\n".into());
+        let ids: Vec<String> = sh.inbound.lock().iter().map(|s| s.id.clone()).collect();
+        assert_eq!(ids, vec!["obs-joiner".to_string()], "observer kept, wedged seat unlisted");
+        assert!(!obs.close.load(std::sync::atomic::Ordering::Relaxed), "observer session not closed");
+        assert!(seat.close.load(std::sync::atomic::Ordering::Relaxed), "seat over the shed line closed");
+        assert!(OBSERVER_FAN_DROPPED.load(std::sync::atomic::Ordering::Relaxed) > before);
+        // The header re-fan path keeps the observer listed too.
+        sh.fan_line_except(&fanout, "{\"type\":\"pong\"}\n".into(), &[]);
+        assert_eq!(sh.inbound.lock().len(), 1);
+        assert!(inbound_keep_after_fan(&obs, false));
+        assert!(!inbound_keep_after_fan(&seat, false));
+        assert!(inbound_keep_after_fan(&seat, true));
+    }
+
+    #[test]
+    fn ledgers_written_mark_round_trips_and_is_not_json() {
+        let m = ledgers_written_mark("obs-grok-bot-vm-928154", 1_147_970);
+        assert!(m.starts_with(LEDGERS_WRITTEN_MARK));
+        assert!(serde_json::from_str::<WireMsg>(&m).is_err());
+        assert_eq!(parse_ledgers_written_mark(&m), Some(("obs-grok-bot-vm-928154".to_string(), 1_147_970)));
+        assert_eq!(parse_ledgers_written_mark("{\"type\":\"pong\"}"), None);
     }
 
     fn big_line() -> String {
@@ -8872,6 +8997,7 @@ mod inbound_ack_tests {
             tx: in_tx,
             close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_out: Arc::new(LargeGate::new()),
+            observer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         let (p3, mut rx3) = snap_lane("v3", 64);
         let fanout = Arc::new(vec![p3]);
@@ -8913,6 +9039,7 @@ mod inbound_ack_tests {
             tx: in_tx,
             close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_out: Arc::new(LargeGate::new()),
+            observer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         let (p1, mut rx1) = snap_lane("v1", 64);
         let fanout = Arc::new(vec![p1]);

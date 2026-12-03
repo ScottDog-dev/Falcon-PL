@@ -657,6 +657,7 @@ impl Node {
             prestaged_hash: String::new(),
             prestage_count: 0,
             last_catchup_req_ms: 0,
+            catchup_progress_ms: 0,
             catchup_inflight: false,
             empty_residual_streak: 0,
             stale_snap_offer_ms: 0,
