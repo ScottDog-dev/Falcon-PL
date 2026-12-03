@@ -56,7 +56,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{AcceptResult, ConsensusStall, Ledger, LivenessStatus, Node};
+use crate::{AcceptResult, ConsensusStall, Ledger, LedgerCert, LivenessStatus, Node};
 
 /// 2.11.4: the verified signed ViewChange votes behind a round QC this seat
 /// applied at the open height (`votes`: committee voter → signature).
@@ -197,6 +197,133 @@ impl Node {
             r = r.saturating_add(size);
         }
         false
+    }
+
+    /// 2.11.25: the committee a base (non-redraw) round seals the open height
+    /// with, i.e. what [`Self::sealed_committee`] returns outside the redraw.
+    pub(crate) fn base_sealed_committee(&self) -> Vec<String> {
+        let open = self.tip_height.saturating_add(1);
+        if self.schedule_height == open && !self.schedule_committee.is_empty() {
+            return self.schedule_committee.clone();
+        }
+        self.draw_committee()
+    }
+
+    /// 2.11.25: the committee a commit cert for the open height must name for
+    /// its `round`: the redraw committee in a redraw round, else the base
+    /// committee. Recert slot and other heights: none.
+    fn open_height_cert_committee(&self, height: u64, round: u64) -> Option<Vec<String>> {
+        if height != self.tip_height.saturating_add(1) || round == Self::RECERT_ROUND {
+            return None;
+        }
+        Some(if self.in_redraw_round(height, round) {
+            self.redraw_committee(round)
+        } else {
+            self.base_sealed_committee()
+        })
+    }
+
+    /// 2.11.25: a verified commit cert (4 of the right committee, valid
+    /// signatures, same height / hash / parent) for `ledger` at the open
+    /// height. Sources, all checked the same way: a cert already held for
+    /// the height, the next catch-up item's `parent_cert`, or the round OKs
+    /// recorded for the height (any round, never the recert slot).
+    pub(crate) fn open_height_commit_cert(&self, ledger: &Ledger) -> Option<LedgerCert> {
+        let h = ledger.height;
+        if h != self.tip_height.saturating_add(1) || ledger.parent_hash != self.tip_hash {
+            return None;
+        }
+        let round_scoped = self.vote_rounds_at(h);
+        let ok = |c: &LedgerCert| {
+            c.height == h
+                && c.ledger_hash == ledger.ledger_hash
+                && c.parent_hash == ledger.parent_hash
+                && self
+                    .open_height_cert_committee(h, if round_scoped { c.round } else { 0 })
+                    .is_some_and(|want| want == c.committee)
+                && self.verify_cert(c).is_ok()
+        };
+        for c in [self.certs.get(&h), self.catchup_next_cert.as_ref()].into_iter().flatten() {
+            if ok(c) {
+                return Some(c.clone());
+            }
+        }
+        let rounds = self.round_votes.get(&h)?;
+        for (round, votes) in rounds.iter().rev() {
+            let Some(committee) = self.open_height_cert_committee(h, *round) else {
+                continue;
+            };
+            let need = Self::cert_need_for(committee.len(), self.cfg.soft_ok_votes);
+            let mut voters = Vec::new();
+            let mut signatures = Vec::new();
+            for id in &committee {
+                if let Some((hash, sig)) = votes.get(id) {
+                    if hash == &ledger.ledger_hash && (!sig.is_empty() || !self.cfg.require_vote_sigs) {
+                        voters.push(id.clone());
+                        signatures.push(sig.clone());
+                    }
+                }
+            }
+            if voters.len() < need {
+                continue;
+            }
+            let cert = LedgerCert {
+                height: h,
+                ledger_hash: ledger.ledger_hash.clone(),
+                parent_hash: ledger.parent_hash.clone(),
+                committee,
+                voters,
+                signatures,
+                round: if round_scoped { *round } else { 0 },
+            };
+            if ok(&cert) {
+                return Some(cert);
+            }
+        }
+        None
+    }
+
+    /// 2.11.25 (h=1147890 split, 3 Dec 2026). A seat in a redraw round
+    /// checks the open height against the redrawn committee, so it rejected
+    /// a block packed in a base round (`packer .. not in tip-fixed
+    /// committee`, `v4 current_committee mismatch`) even after that block
+    /// reached a commit QC, and stayed one height behind the seats that
+    /// committed it. Mirror of [`Self::redraw_committee_claim_ok`] for the
+    /// other direction, but gated on proof: the block must name the base
+    /// committee, its packer must sit in it with fewer than a full rotation
+    /// of skip claims (a base round), and this seat must hold a verified
+    /// commit cert for exactly this (height, hash, parent). Returns that cert.
+    /// Block production is unchanged; claims are still checked against the
+    /// base order by [`Self::validate_proposal_seats`].
+    pub(crate) fn base_round_commit_cert(&self, ledger: &Ledger) -> Option<LedgerCert> {
+        let h = ledger.height;
+        if h != self.tip_height.saturating_add(1)
+            || ledger.parent_hash != self.tip_hash
+            || !self.in_redraw_round(h, self.height_view_round)
+            || ledger.skipped_predecessors.len() as u64 >= Self::REDRAW_AFTER_ROUNDS
+        {
+            return None;
+        }
+        let base = self.base_sealed_committee();
+        if base.is_empty()
+            || ledger.current_committee != base
+            || !base.iter().any(|id| id == &ledger.packer)
+        {
+            return None;
+        }
+        self.open_height_commit_cert(ledger)
+    }
+
+    /// 2.11.25: one height behind peers while in a redraw round. Such a
+    /// seat still re-gossips the round's OKs: after the 1,147,890 split the
+    /// seats that missed the certified base-round block were all "lagging",
+    /// so none of them shared the round-6 OKs that certify it, and after a
+    /// restart each held only its own OK from the journal.
+    pub fn lagging_one_in_redraw(&self) -> bool {
+        let open = self.tip_height.saturating_add(1);
+        !self.need_hard_resync
+            && self.best_peer_tip == open
+            && self.in_redraw_round(open, self.height_view_round)
     }
 
     /// This seat signed an OK at `height` in a pre-redraw round.
@@ -725,7 +852,7 @@ impl Node {
     /// cert changes. Seats on any version treat these as ordinary votes.
     pub fn stalled_round_regossip(&mut self) -> Vec<RoundRegossip> {
         let height = self.tip_height.saturating_add(1);
-        if !self.vote_rounds_at(height) || self.still_lagging() {
+        if !self.vote_rounds_at(height) || (self.still_lagging() && !self.lagging_one_in_redraw()) {
             return Vec::new();
         }
         let pending_here = self
