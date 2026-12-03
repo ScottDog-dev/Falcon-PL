@@ -842,6 +842,9 @@ pub struct SnapAssembler {
     /// v2.9.74: every source was already judged too slow once; keep this
     /// download running (only the stall abort can drop it).
     pub keep_slow: bool,
+    /// 2.11.25: index → (last ask ms, asks so far) for chunks asked and not
+    /// yet received; drives the per-chunk re-ask backoff.
+    asked: BTreeMap<u32, (u64, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -875,6 +878,7 @@ impl SnapAssembler {
             started_ms: now_ms,
             got_at_start: 0,
             keep_slow: false,
+            asked: BTreeMap::new(),
         }
     }
 
@@ -887,6 +891,51 @@ impl SnapAssembler {
         self.started_ms = now_ms;
         self.got_at_start = self.got();
         self.keep_slow = false;
+        self.asked.clear();
+    }
+
+    /// 2.11.25: the source reconnected (a new session, e.g. its relayed
+    /// session was replaced). Whatever it had queued for us died with the old
+    /// session: restart the stall clock and re-ask the missing chunks now.
+    pub fn reset_on_reconnect(&mut self, now_ms: u64) {
+        self.last_progress_ms = now_ms;
+        self.last_req_ms = 0;
+        self.asked.clear();
+    }
+
+    /// 2.11.25: record that these indices were asked at `now_ms`.
+    pub fn note_asked(&mut self, indices: &[u32], now_ms: u64) {
+        for &i in indices {
+            if self.parts.contains_key(&i) {
+                continue;
+            }
+            let e = self.asked.entry(i).or_insert((now_ms, 0));
+            e.0 = now_ms;
+            e.1 = e.1.saturating_add(1);
+        }
+    }
+
+    /// Chunks asked and not yet received.
+    pub fn outstanding(&self) -> usize {
+        self.asked.len()
+    }
+
+    /// 2.11.25: `retry_indices`, minus chunks whose per-index re-ask backoff
+    /// (3 s, 6 s, 12 s: `snap_serve::reask_due`) has not run out. The
+    /// returned indices are recorded as asked. 2.11.24 re-asked the whole
+    /// window every 1 s; the source refused every copy (dedupe), and the
+    /// joiner saw a stall.
+    pub fn reask_indices(&mut self, max: u32, now_ms: u64, tail_after_ms: u64) -> Vec<u32> {
+        let due: Vec<u32> = self
+            .retry_indices(max, now_ms, tail_after_ms)
+            .into_iter()
+            .filter(|i| match self.asked.get(i) {
+                Some(&(last, n)) => crate::snap_serve::reask_due(last, n, now_ms),
+                None => true,
+            })
+            .collect();
+        self.note_asked(&due, now_ms);
+        due
     }
 
     /// v2.9.68: a source this slow would take longer than `budget_ms` for the
@@ -961,6 +1010,7 @@ impl SnapAssembler {
             return Ok(SnapInsert::Duplicate);
         }
         self.parts.insert(index, data);
+        self.asked.remove(&index);
         self.last_progress_ms = now_ms;
         self.last_req_ms = now_ms;
         if self.got() == self.total {
@@ -1328,5 +1378,70 @@ pub fn snapshot_zstd_wanted(snap: &NodeSnapshot) -> bool {
         Some("0") | Some("false") | Some("off") => false,
         Some("1") | Some("true") | Some("on") => true,
         _ => snap.bridge.bridge_slim,
+    }
+}
+
+#[cfg(test)]
+mod snap_reask_tests {
+    use super::SnapAssembler;
+
+    fn asm(total: u32) -> SnapAssembler {
+        SnapAssembler::new("s".into(), 1, "h".into(), total, 1, u64::from(total), 0)
+    }
+
+    /// 2.11.25: a lost window is re-asked at 3 s, 6 s, 12 s, not every second.
+    #[test]
+    fn reask_backs_off_per_chunk() {
+        let mut a = asm(100);
+        let w = a.request_window(16);
+        a.note_asked(&w, 0);
+        let mut asks = Vec::new();
+        for t in (1_000u64..=30_000).step_by(1_000) {
+            let r = a.reask_indices(16, t, 1_500);
+            if !r.is_empty() {
+                assert_eq!(r, w, "same window re-asked at {t}");
+                asks.push(t);
+            }
+        }
+        assert_eq!(asks, vec![3_000, 9_000, 21_000]);
+    }
+
+    /// Only missing chunks are re-asked; received ones leave the backoff map.
+    #[test]
+    fn reask_only_missing() {
+        let mut a = asm(20);
+        let w = a.request_window(16);
+        a.note_asked(&w, 0);
+        for i in [0u32, 2, 4] {
+            a.insert(i, vec![0], 500).unwrap();
+        }
+        assert_eq!(a.outstanding(), 13);
+        let r = a.reask_indices(16, 3_000, 1_500);
+        // holes below the highest received (4): 1 and 3
+        assert_eq!(r, vec![1, 3]);
+    }
+
+    /// A reconnect of the source re-asks at once and restarts the stall clock.
+    #[test]
+    fn reconnect_resets_stall_clock_and_backoff() {
+        let mut a = asm(50);
+        let w = a.request_window(16);
+        a.note_asked(&w, 0);
+        assert!(a.reask_indices(16, 1_000, 1_500).is_empty());
+        a.reset_on_reconnect(10_000);
+        assert_eq!(a.last_progress_ms, 10_000);
+        assert_eq!(a.last_req_ms, 0);
+        // tail fallback needs 1.5 s without progress since the reset
+        assert_eq!(a.reask_indices(16, 11_600, 1_500), w);
+    }
+
+    /// Resume (new attempt) clears the backoff.
+    #[test]
+    fn resume_clears_backoff() {
+        let mut a = asm(50);
+        let w = a.request_window(16);
+        a.note_asked(&w, 0);
+        a.resume(100, "v3".into());
+        assert_eq!(a.outstanding(), 0);
     }
 }
