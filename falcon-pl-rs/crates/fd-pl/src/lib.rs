@@ -3914,6 +3914,10 @@ pub struct Node {
     /// v2.9.57: last (height, logical ms) this cert-holding seat joined a
     /// peer's recert round for our tip (see [`Self::recert_assist`]). Local.
     pub recert_assist_h: u64,
+    /// 2.11.25: `parent_cert` of the next item in the catch-up batch being
+    /// applied (proof for a base-round block reaching a redraw-round seat).
+    #[doc(hidden)]
+    pub catchup_next_cert: Option<LedgerCert>,
     pub recert_assist_ms: u64,
     /// Voters already given a recert assist at [`Self::recert_assist_h`].
     /// One help per peer per height (827004 stall); cleared when the tip
@@ -4384,6 +4388,7 @@ impl Node {
             last_apply_fail_tx: None,
             evicted_since_last_seal: false,
             recert_assist_h: 0,
+            catchup_next_cert: None,
             recert_assist_ms: 0,
             recert_assist_peers: BTreeSet::new(),
             tip_cert_votes: BTreeMap::new(),
@@ -10365,7 +10370,20 @@ impl Node {
         for led in ledgers {
             by_h.entry(led.height).or_insert_with(|| led.clone());
         }
-        for (_h, led) in by_h {
+        let batch: Vec<Ledger> = by_h.into_values().collect();
+        let res = self.apply_catchup_items(&batch);
+        self.catchup_next_cert = None;
+        res
+    }
+
+    fn apply_catchup_items(&mut self, batch: &[Ledger]) -> Result<u64, String> {
+        for (i, led) in batch.iter().enumerate() {
+            // 2.11.25: the next item's parent_cert certifies this one.
+            self.catchup_next_cert = batch
+                .get(i + 1)
+                .filter(|n| n.height == led.height.saturating_add(1))
+                .and_then(|n| n.parent_cert.clone())
+                .filter(|c| c.height == led.height && c.ledger_hash == led.ledger_hash);
             // Never re-litigate committed history (a from=1 batch must not
             // rewind or fork-check h=1 when we already have a tip).
             if led.height <= self.tip_height {
@@ -10375,7 +10393,7 @@ impl Node {
             if led.height > self.tip_height.saturating_add(Self::PENDING_LEDGERS_CAP as u64) {
                 continue;
             }
-            match self.ingest_ledger_catchup(&led) {
+            match self.ingest_ledger_catchup(led) {
                 Ok(Some(_)) => {
                     self.last_catchup_conflict.clear();
                 }
@@ -15022,7 +15040,13 @@ impl Node {
     /// the claim is part of the signed ledger; soft QC of the ledger is network
     /// agreement. Rejects inconsistent claims (wrong packer, skip after packer, etc.).
     pub fn validate_proposal_seats(&self, ledger: &Ledger) -> Result<(), String> {
-        let order = self.lottery_order();
+        // 2.11.25: a certified base-round block reaching a redraw-round seat
+        // is checked against the base order it was packed under.
+        let order = if self.base_round_commit_cert(ledger).is_some() {
+            self.base_lottery_order()
+        } else {
+            self.lottery_order()
+        };
         if order.is_empty() {
             return Err("no bonded lottery seats".into());
         }
@@ -15240,7 +15264,15 @@ impl Node {
                 let _ = held;
             }
         }
+        // 2.11.25: keep the proof a certified base-round block carried into
+        // a redraw-round seat, so the new tip has its cert (next packer).
+        let base_cert = self.base_round_commit_cert(ledger);
         let mut last = self.accept_ledger_ex(ledger, check_lottery)?;
+        if let Some(c) = base_cert {
+            if self.tip_height == c.height && self.tip_hash == c.ledger_hash {
+                self.certs.entry(c.height).or_insert(c);
+            }
+        }
         // Cascade held futures on the *live* path only (soft-QC staging).
         // Catch-up must never commit a bare held proposal: apply_catchup_batch
         // already feeds certified bodies in height order, so cascading a
@@ -15785,7 +15817,10 @@ impl Node {
             return Err("v4 claim_root mismatch".into());
         }
         let sealed = self.sealed_committee();
-        if ledger.current_committee != sealed && !self.redraw_committee_claim_ok(ledger) {
+        if ledger.current_committee != sealed
+            && !self.redraw_committee_claim_ok(ledger)
+            && self.base_round_commit_cert(ledger).is_none()
+        {
             return Err("v4 current_committee mismatch".into());
         }
         let want_cur = self.current_committee_root_at(&ledger.current_committee, ledger.height)?;

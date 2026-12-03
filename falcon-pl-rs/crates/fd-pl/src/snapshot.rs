@@ -637,6 +637,7 @@ impl Node {
             perm_dropped: crate::PermDropSet::default(),
             last_apply_fail_tx: None,
             recert_assist_h: 0,
+            catchup_next_cert: None,
             recert_assist_ms: 0,
             recert_assist_peers: BTreeSet::new(),
             tip_cert_votes: std::collections::BTreeMap::new(),
