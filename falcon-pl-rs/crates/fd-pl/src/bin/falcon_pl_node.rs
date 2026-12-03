@@ -344,6 +344,22 @@ fn tcp_unread(fd: std::os::unix::io::RawFd) -> Option<usize> {
     tcp_queue(fd, libc::FIONREAD)
 }
 
+/// 2.11.25 joiner: the snapshot source said Hello on a new session. What it
+/// had queued for us died with the old one: restart the stall clock and the
+/// re-ask backoff so the missing chunks are asked again at once (was: the
+/// 15 s stall clock kept running from the last chunk on the dead session).
+fn snap_source_reconnected(shared: &Shared, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    if let Some(p) = shared.snap_pull.lock().as_mut() {
+        if p.source_peer == id {
+            p.reset_on_reconnect(unix_ms());
+            info!("snapshot source {id} reconnected ({}/{} chunks) — stall clock reset", p.got(), p.total);
+        }
+    }
+}
+
 /// RST the socket. A normal close leaves the old fd ESTABLISHED while the
 /// peer keeps writing into it.
 fn hard_reset(fd: std::os::unix::io::RawFd) {
@@ -360,6 +376,43 @@ fn hard_reset(fd: std::os::unix::io::RawFd) {
             std::mem::size_of::<libc::linger>() as libc::socklen_t,
         );
     }
+}
+
+/// 2.11.25: TCP keepalive (idle 15 s, every 5 s, 3 probes) and
+/// `TCP_USER_TIMEOUT` 30 s on every mesh socket. Before, a session whose path
+/// died (relay restart, NAT drop) sat ESTABLISHED for the kernel's ~15 min
+/// retransmit timeout; the joiner kept asking into it and the seat kept
+/// queueing chunks for it. Returns how many options were set.
+const TCP_KEEPIDLE_SECS: libc::c_int = 15;
+const TCP_KEEPINTVL_SECS: libc::c_int = 5;
+const TCP_KEEPCNT_N: libc::c_int = 3;
+const TCP_USER_TIMEOUT_MS: libc::c_int = 30_000;
+/// 2.11.25: an outbound session that read nothing for this long is redialed
+/// (seats send a Pong every tick, so a silent socket is a dead path).
+const PEER_IDLE_READ_SECS: u64 = 90;
+
+fn set_tcp_liveness(fd: std::os::unix::io::RawFd) -> usize {
+    let set = |level: libc::c_int, opt: libc::c_int, v: libc::c_int| -> bool {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                opt,
+                &v as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0
+        }
+    };
+    [
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, TCP_KEEPIDLE_SECS),
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, TCP_KEEPINTVL_SECS),
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, TCP_KEEPCNT_N),
+        set(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS),
+    ]
+    .iter()
+    .filter(|ok| **ok)
+    .count()
 }
 
 enum WriteEnd {
@@ -1463,6 +1516,8 @@ struct Shared {
     served_shas: Mutex<std::collections::HashMap<String, u64>>,
     /// Joiner: snapshot source → unix-ms until which its offers are skipped (v2.9.68).
     slow_snap_src: Mutex<std::collections::HashMap<String, u64>>,
+    /// 2.11.25 joiner: snapshot source → unix-ms of its last stall (strikes).
+    snap_stall_at: Mutex<std::collections::HashMap<String, u64>>,
     /// 2.11.23: per-requester dedupe/cooldown and global push/chunk budget
     /// for the snapshots this seat serves (replaces the 2.9.69 sha|peer map).
     snap_gov: Mutex<fd_pl::snap_serve::SnapServeGovernor>,
@@ -1509,6 +1564,34 @@ fn reply_send_pieced(tx: &mpsc::Sender<String>, line: String, pieces: Option<Vec
         // Not enough room for the whole run: the legacy line is still valid.
     }
     tx.try_send(line).is_ok()
+}
+
+/// 2.11.25: a line on the inbound snapshot-chunk lane. The last line of a
+/// chunk carries (requester, sha, index) so the writer can tell the governor
+/// when the chunk was handed to the socket (`note_written`).
+type SnapLine = (String, Option<(String, String, u32)>);
+
+/// `reply_send_pieced` for the snapshot-chunk lane: all pieces or nothing.
+fn snap_send_pieced(
+    tx: &mpsc::Sender<SnapLine>,
+    line: String,
+    pieces: Option<Vec<String>>,
+    tag: Option<(String, String, u32)>,
+) -> bool {
+    if let Some(ps) = pieces {
+        if tx.capacity() >= ps.len() {
+            let n = ps.len();
+            for (k, l) in ps.into_iter().enumerate() {
+                let t = if k + 1 == n { tag.clone() } else { None };
+                if tx.try_send((l, t)).is_err() {
+                    warn!("piece reply stream cut short");
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    tx.try_send((line, tag)).is_ok()
 }
 
 static PIECE_PID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -3424,6 +3507,7 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
         snap_pin_ms: std::sync::atomic::AtomicU64::new(0),
         served_shas: Mutex::new(std::collections::HashMap::new()),
         slow_snap_src: Mutex::new(std::collections::HashMap::new()),
+        snap_stall_at: Mutex::new(std::collections::HashMap::new()),
         snap_gov: Mutex::new(fd_pl::snap_serve::SnapServeGovernor::new()),
         ledger_slow: Mutex::new(fd_pl::catchup_slow::LedgerSlowList::new()),
         joiner: args.join && !args.hub && !args.archive,
@@ -4070,12 +4154,28 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                         {
                             // v2.9.70: a stalled source is skipped like a slow
                             // one, so NeedSnapshot reaches the hubs next round.
+                            // 2.11.25: first stall 30 s, a repeat within 10 min
+                            // 600 s (was 600 s on the first stall: one lost
+                            // window locked a joiner out of v1 and v3).
                             if !p.source_peer.is_empty() {
-                                info!("snapshot source {} stalled — skip it for {}s", p.source_peer, SNAP_SLOW_SKIP_MS / 1000);
+                                let skip = {
+                                    let mut st = shared_c.snap_stall_at.lock();
+                                    st.retain(|_, t| now.saturating_sub(*t) < fd_pl::snap_serve::SNAP_STALL_REPEAT_WINDOW_MS);
+                                    let prev = st.insert(p.source_peer.clone(), now);
+                                    fd_pl::snap_serve::stall_skip_ms(prev, now)
+                                };
+                                info!(
+                                    "snapshot source {} stalled ({}/{} chunks, {} outstanding) — skip it for {}s",
+                                    p.source_peer,
+                                    p.got(),
+                                    p.total,
+                                    p.outstanding(),
+                                    skip / 1000
+                                );
                                 shared_c
                                     .slow_snap_src
                                     .lock()
-                                    .insert(p.source_peer.clone(), now + SNAP_SLOW_SKIP_MS);
+                                    .insert(p.source_peer.clone(), now + skip);
                             }
                             let sha = p.sha256.clone();
                             (Vec::new(), true, false, sha)
@@ -4121,7 +4221,8 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                             (
                                 // v2.9.62: holes below the highest chunk only
                                 // (the push is still sending the tail).
-                                p.retry_indices(
+                                // 2.11.25: per-chunk backoff 3/6/12 s.
+                                p.reask_indices(
                                     fd_pl::Node::SNAPSHOT_PIPE_WINDOW,
                                     now,
                                     fd_pl::Node::SNAPSHOT_TAIL_RETRY_MS,
@@ -4812,7 +4913,11 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                     let ob = OBSERVER_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                     let op = OBSERVER_PACED_MS.load(std::sync::atomic::Ordering::Relaxed);
                     let orf = OBSERVER_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
-                    info!("mesh sockets outbound={n_out} inbound={n_in} queued_out={out_bytes} queued_in={in_bytes} live={socks} observer_bytes={ob} observer_paced_ms={op} observer_refused={orf}");
+                    let (cd, ct) = {
+                        let g = shared_c.snap_gov.lock();
+                        (g.chunks_deduped, g.chunks_throttled)
+                    };
+                    info!("mesh sockets outbound={n_out} inbound={n_in} queued_out={out_bytes} queued_in={in_bytes} live={socks} observer_bytes={ob} observer_paced_ms={op} observer_refused={orf} chunks_deduped={cd} chunks_throttled={ct}");
                     info!(
                         "compact-relay on={} peers={} stats={}",
                         shared_c.compact_body_relay,
@@ -4956,6 +5061,7 @@ async fn peer_session(
     peer_id: Arc<parking_lot::Mutex<String>>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
+    let _ = set_tcp_liveness(stream.as_raw_fd());
     let probe = unsafe { libc::dup(stream.as_raw_fd()) };
     let (reader, writer) = stream.into_split();
     let zstd_on = fd_pl::wire_zstd::enabled();
@@ -5035,7 +5141,22 @@ async fn peer_session(
         let mut lines = fd_pl::wire_zstd::LineReader::new(reader, zstd_on);
         let mut gate = HelloSession::default();
         let mut asm = fd_pl::pieces::PieceAssembler::default();
-        while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            // 2.11.25: a session that reads nothing for PEER_IDLE_READ_SECS
+            // is dead (seats Pong every tick): end it so the dial loop redials.
+            let line = match tokio::time::timeout(
+                std::time::Duration::from_secs(PEER_IDLE_READ_SECS),
+                lines.next_line(),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                Ok(_) => break,
+                Err(_) => {
+                    warn!("peer {} silent for {PEER_IDLE_READ_SECS}s — redial", peer_id.lock());
+                    break;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -5049,6 +5170,7 @@ async fn peer_session(
             {
                 if let WireMsg::Hello { id, capabilities, .. } = &msg {
                     *peer_id.lock() = id.clone();
+                    snap_source_reconnected(&shared_r, id);
                     lean_r.store(
                         fd_pl::crypto::lean_tx_gossip_enabled()
                             && fd_pl::crypto::peer_has_lean_tx_gossip(capabilities),
@@ -5388,6 +5510,7 @@ fn is_catchup_reply(m: &WireMsg) -> bool {
 }
 
 /// Snapshot chunk replies (bulk; own inbound lane, lowest reply priority).
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_snapshot_chunk_reply(m: &WireMsg) -> bool {
     matches!(m, WireMsg::SnapshotChunk { .. })
 }
@@ -5443,6 +5566,7 @@ async fn handle_inbound(
     my_id: &str,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
+    let _ = set_tcp_liveness(stream.as_raw_fd());
     let remote = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -5529,7 +5653,9 @@ async fn handle_inbound(
     // "inbound reply dropped"/s), so a restarted seat that dials the hub
     // never got a ledger back and stalled until a second restart.
     let (catch_reply_tx, mut catch_reply_rx) = mpsc::channel::<String>(INBOUND_CATCHUP_REPLY_CAP);
-    let (snap_reply_tx, mut snap_reply_rx) = mpsc::channel::<String>(INBOUND_SNAP_CHUNK_CAP);
+    let (snap_reply_tx, mut snap_reply_rx) = mpsc::channel::<SnapLine>(INBOUND_SNAP_CHUNK_CAP);
+    // 2.11.25: this session's number for the snapshot governor.
+    let sess_id = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let close_w = close_me.clone();
     let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shed_w = shed.clone();
@@ -5612,10 +5738,15 @@ async fn handle_inbound(
                 line = snap_reply_rx.recv() => {
                     // 2.11.24: chunks after catch-up/query replies.
                     match line {
-                        Some(line) => {
+                        Some((line, tag)) => {
                             if pace_line_then(&obs_budget, &observer_w, line.as_bytes()).await && emit_or_shed(&mut writer, probe, line.as_bytes(), &remote_w, "inbound", lean_w.load(std::sync::atomic::Ordering::Relaxed)).await.is_err() {
                                 shed_w.store(true, std::sync::atomic::Ordering::Relaxed);
                                 break;
+                            }
+                            // 2.11.25: the chunk left the queue; from now on a
+                            // re-ask means it was lost on the way.
+                            if let Some((who, sha, index)) = tag {
+                                shared_w.snap_gov.lock().note_written(&who, &sha, index, unix_ms());
                             }
                         }
                         None => break,
@@ -5739,9 +5870,16 @@ async fn handle_inbound(
                     break;
                 }
                 seen_id = id.clone();
+                snap_source_reconnected(&shared, id);
                 let seat = shared.node.lock().validators.contains_key(id);
                 observer.store(!seat && !local_client, std::sync::atomic::Ordering::Relaxed);
                 shared.close_inbound_seat(id);
+                // 2.11.25: this session replaces any older one of `id`; the
+                // chunks queued there are gone with it.
+                let n = shared.snap_gov.lock().forget_other_sessions(id, sess_id);
+                if n > 0 {
+                    info!("snapshot serve: {id} reconnected, forgot {n} chunk(s) of its old session");
+                }
                 shared.inbound.lock().push(InboundSink {
                     id: id.clone(),
                     tx: inbound_tx.clone(),
@@ -5762,15 +5900,18 @@ async fn handle_inbound(
         let was_hello = matches!(msg, WireMsg::Hello { .. });
         // 2.11.23: attribute the request to this session's Hello id (was the
         // shared `wire_from`, last written by some outbound session).
-        let replies = dispatch_wire_from(&shared, msg, Some(&fanout), true, false, &seen_id);
+        let replies = dispatch_wire_from_sess(&shared, msg, Some(&fanout), true, false, &seen_id, sess_id);
         for r in replies {
             // Lean before piecing: a pieced reply is not rewritten later.
             let out = r.to_wire_line(lean_in.load(std::sync::atomic::Ordering::Relaxed))?;
             let pieces = shared.pieces_for(&seen_id, &out);
-            if is_snapshot_chunk_reply(&r) {
-                if !reply_send_pieced(&snap_reply_tx, out, pieces) {
-                    // The joiner re-asks the window; the governor already
-                    // counted it, so this stays bounded.
+            if let WireMsg::SnapshotChunk { sha256, index, .. } = &r {
+                let who = if seen_id.is_empty() { wire_requester(&shared) } else { seen_id.clone() };
+                let tag = (!who.is_empty()).then(|| (who.clone(), sha256.clone(), *index));
+                if !snap_send_pieced(&snap_reply_tx, out, pieces, tag) {
+                    // 2.11.25: never queued, so forget the grant and its
+                    // budget slot; the joiner's re-ask is served.
+                    shared.snap_gov.lock().forget_chunk(&who, sha256, *index);
                     debug!("inbound snapshot chunk dropped (chunk lane full)");
                 }
             } else if is_catchup_reply(&r) {
@@ -5799,6 +5940,10 @@ async fn handle_inbound(
     drop(catch_reply_tx);
     drop(snap_reply_tx);
     let _ = writer_task.await;
+    // 2.11.25: whatever this session queued or had in its socket is lost.
+    if !seen_id.is_empty() {
+        shared.snap_gov.lock().forget_session(&seen_id, sess_id);
+    }
     if shed.load(std::sync::atomic::Ordering::Relaxed) && !seen_id.is_empty() {
         shared.blackhole_peer(&seen_id);
         shared.close_inbound_seat(&seen_id);
@@ -6064,6 +6209,16 @@ thread_local! {
     /// spoke last. `dispatch_wire` is synchronous, so a thread-local set for
     /// the call cannot be overwritten by another session mid-dispatch.
     static WIRE_PEER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// 2.11.25: session number of the line being dispatched (0 = unknown);
+    /// the snapshot governor keys queued chunks by it (`SESSION_SEQ`).
+    static WIRE_SESS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 2.11.25: inbound session numbers (never 0).
+static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn wire_session() -> u64 {
+    WIRE_SESS.with(|c| c.get())
 }
 
 /// The peer that sent the message being dispatched ("" = anonymous).
@@ -6082,13 +6237,28 @@ fn dispatch_wire_from(
     from_admin: bool,
     peer: &str,
 ) -> Vec<WireMsg> {
+    dispatch_wire_from_sess(shared, msg, fanout, relay_state, from_admin, peer, 0)
+}
+
+/// `dispatch_wire_from` on inbound session `sess` (2.11.25).
+fn dispatch_wire_from_sess(
+    shared: &Shared,
+    msg: WireMsg,
+    fanout: Option<&Arc<Vec<PeerOut>>>,
+    relay_state: bool,
+    from_admin: bool,
+    peer: &str,
+    sess: u64,
+) -> Vec<WireMsg> {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
             WIRE_PEER.with(|p| *p.borrow_mut() = None);
+            WIRE_SESS.with(|c| c.set(0));
         }
     }
     WIRE_PEER.with(|p| *p.borrow_mut() = Some(peer.to_string()));
+    WIRE_SESS.with(|c| c.set(sess));
     let _clear = Clear;
     dispatch_wire(shared, msg, fanout, relay_state, from_admin)
 }
@@ -6133,7 +6303,7 @@ fn dispatch_wire(
     }
     if let WireMsg::NeedSnapshotChunk { sha256, index } = &msg {
         let lag = shared.node.lock().tip_lag();
-        if !shared.snap_gov.lock().allow_chunk_for(&who, sha256, *index, lag, observer_req, unix_ms()) {
+        if !shared.snap_gov.lock().allow_chunk_on(&who, sha256, *index, lag, observer_req, wire_session(), unix_ms()) {
             // Already queued for this requester, its budget is spent, or we
             // lag and keep the uplink for our own catch-up. It re-asks.
             return Vec::new();
@@ -6181,7 +6351,7 @@ fn dispatch_wire(
             for i in 0..n.min(cap) {
                 match serve_snap_chunk(shared, &sha, i) {
                     Ok(c) => {
-                        shared.snap_gov.lock().note_pushed_chunk(&who, &sha, i, unix_ms());
+                        shared.snap_gov.lock().note_pushed_chunk_on(&who, &sha, i, wire_session(), unix_ms());
                         out.push(c)
                     }
                     Err(reason) => {
@@ -6854,7 +7024,7 @@ fn process_msg(
                 let stashed = shared.snap_stash.lock().take(&sha256).filter(|a| {
                     a.total == chunks && a.chunk_size == chunk_size && a.expected_bytes == bytes
                 });
-                let asm = if let Some(mut a) = stashed {
+                let mut asm = if let Some(mut a) = stashed {
                     info!("snapshot offer resumes kept download ({}/{} chunks)", a.got(), a.total);
                     a.resume(now, source_peer);
                     a
@@ -6872,6 +7042,8 @@ fn process_msg(
                     a
                 };
                 let window = asm.request_window(fd_pl::Node::SNAPSHOT_PIPE_WINDOW);
+                // 2.11.25: start the per-chunk re-ask backoff from here.
+                asm.note_asked(&window, now);
                 *pull = Some(asm);
                 window
             };
@@ -8518,6 +8690,7 @@ mod inbound_ack_tests {
             snap_pin_ms: std::sync::atomic::AtomicU64::new(0),
             served_shas: parking_lot::Mutex::new(std::collections::HashMap::new()),
             slow_snap_src: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            snap_stall_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
             snap_gov: parking_lot::Mutex::new(fd_pl::snap_serve::SnapServeGovernor::new()),
             ledger_slow: parking_lot::Mutex::new(fd_pl::catchup_slow::LedgerSlowList::default()),
             joiner: false,

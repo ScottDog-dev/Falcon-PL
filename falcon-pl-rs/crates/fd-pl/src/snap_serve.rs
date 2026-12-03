@@ -83,6 +83,44 @@ pub const OBSERVER_CHUNKS_PER_WINDOW: u32 = 12;
 pub const OBSERVER_CHUNK_DEDUPE_MS: u64 = 45_000;
 /// Chunks pushed with an offer to an observer (seats: `SNAPSHOT_PUSH_MAX`).
 pub const OBSERVER_PUSH_MAX: u32 = 4;
+/// 2.11.25: a chunk copy that has left the writer (handed to the socket) is
+/// not re-served to the same requester for this long. Well under the
+/// joiner's 15 s stall abort, so a copy lost after the write (a relayed
+/// session shed or replaced, the public relay dropping it) is re-served on
+/// the joiner's next re-ask instead of being refused for 45 s while the
+/// joiner gives up on this source. A copy still queued (not yet written) on
+/// the same session keeps the `OBSERVER_CHUNK_DEDUPE_MS` hold, so the paced
+/// queue is never filled twice (the 2.11.23 flood).
+pub const OBSERVER_REWRITE_MS: u64 = 4_000;
+/// 2.11.25: first stall of a snapshot source: skip it only this long. A
+/// second stall of the same source within `SNAP_STALL_REPEAT_WINDOW_MS`
+/// gets the long skip. Live, 2 Dec: every stall skipped v1 and v3 (the only
+/// sources a joiner may use) for 600 s after one lost window.
+pub const SNAP_STALL_FIRST_SKIP_MS: u64 = 30_000;
+/// Window in which a repeat stall of the same source counts as a strike.
+pub const SNAP_STALL_REPEAT_WINDOW_MS: u64 = 600_000;
+/// Long skip after a repeat stall (same as the joiner's slow-source skip).
+pub const SNAP_STALL_REPEAT_SKIP_MS: u64 = 600_000;
+/// 2.11.25 joiner re-ask backoff per chunk index: 3 s, 6 s, then 12 s.
+/// 2.11.24 re-asked the whole 16-chunk window every 1 s (~15 requests/s to
+/// the source, all refused by its dedupe).
+pub const REASK_BASE_MS: u64 = 3_000;
+pub const REASK_MAX_MS: u64 = 12_000;
+
+/// Skip for a source that just stalled, given its previous stall time.
+pub fn stall_skip_ms(prev_stall_ms: Option<u64>, now_ms: u64) -> u64 {
+    match prev_stall_ms {
+        Some(t) if now_ms >= t && now_ms - t < SNAP_STALL_REPEAT_WINDOW_MS => SNAP_STALL_REPEAT_SKIP_MS,
+        _ => SNAP_STALL_FIRST_SKIP_MS,
+    }
+}
+
+/// Is a re-ask of one chunk due? `attempts` = asks so far (>= 1).
+pub fn reask_due(last_ask_ms: u64, attempts: u32, now_ms: u64) -> bool {
+    let shift = attempts.saturating_sub(1).min(8);
+    let wait = REASK_BASE_MS.saturating_mul(1u64 << shift).min(REASK_MAX_MS);
+    now_ms.saturating_sub(last_ask_ms) >= wait
+}
 
 /// A newer pin must be at least this many heights ahead of the download in
 /// progress before a joiner abandons it (2.11.24).
@@ -129,13 +167,30 @@ pub struct SnapServeCtx<'a> {
     pub now_ms: u64,
 }
 
+/// One chunk granted to a requester (2.11.25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SentChunk {
+    /// Granted (queued for the writer) at.
+    pub queued_ms: u64,
+    /// Handed to the socket at (`note_written`); `None` while still queued.
+    pub written_ms: Option<u64>,
+    /// Session it was queued on (0 = unknown).
+    pub sess: u64,
+}
+
+impl SentChunk {
+    fn last_ms(&self) -> u64 {
+        self.written_ms.unwrap_or(self.queued_ms).max(self.queued_ms)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SnapServeGovernor {
     last_request: HashMap<String, u64>,
     last_push: HashMap<String, u64>,
     pushes: VecDeque<u64>,
-    /// (requester, sha, index) → sent at.
-    sent: HashMap<(String, String, u32), u64>,
+    /// (requester, sha, index) → queued / written times and session.
+    sent: HashMap<(String, String, u32), SentChunk>,
     /// requester → (window start, chunks in window).
     chunk_budget: HashMap<String, (u64, u32)>,
     /// Lagging-server global chunk window (start, count).
@@ -176,7 +231,7 @@ impl SnapServeGovernor {
             self.chunk_budget.clear();
         }
         if self.sent.len() > MAX_SENT_ENTRIES / 2 {
-            self.sent.retain(|_, t| now.saturating_sub(*t) < OBSERVER_CHUNK_DEDUPE_MS);
+            self.sent.retain(|_, e| now.saturating_sub(e.last_ms()) < OBSERVER_CHUNK_DEDUPE_MS);
         }
         if self.sent.len() > MAX_SENT_ENTRIES {
             self.sent.clear();
@@ -256,16 +311,41 @@ impl SnapServeGovernor {
         observer: bool,
         now_ms: u64,
     ) -> bool {
+        self.allow_chunk_on(requester, sha256, index, own_lag, observer, 0, now_ms)
+    }
+
+    /// `allow_chunk_for` on session `sess` (0 = unknown). 2.11.25: a copy
+    /// still queued blocks a re-queue only on the session that holds it; a
+    /// written copy blocks a re-serve for `OBSERVER_REWRITE_MS` (observers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn allow_chunk_on(
+        &mut self,
+        requester: &str,
+        sha256: &str,
+        index: u32,
+        own_lag: u64,
+        observer: bool,
+        sess: u64,
+        now_ms: u64,
+    ) -> bool {
         self.prune(now_ms);
-        let (dedupe_ms, per_window) = if observer {
-            (OBSERVER_CHUNK_DEDUPE_MS, OBSERVER_CHUNKS_PER_WINDOW)
+        let (dedupe_ms, rewrite_ms, per_window) = if observer {
+            (OBSERVER_CHUNK_DEDUPE_MS, OBSERVER_REWRITE_MS, OBSERVER_CHUNKS_PER_WINDOW)
         } else {
-            (CHUNK_DEDUPE_MS, CHUNKS_PER_REQUESTER)
+            (CHUNK_DEDUPE_MS, CHUNK_DEDUPE_MS, CHUNKS_PER_REQUESTER)
         };
         let key = (requester.to_string(), sha256.to_string(), index);
         if !requester.is_empty() {
-            if let Some(t) = self.sent.get(&key) {
-                if now_ms >= *t && now_ms - *t < dedupe_ms {
+            if let Some(e) = self.sent.get(&key) {
+                let blocked = match e.written_ms {
+                    Some(w) => now_ms >= w && now_ms - w < rewrite_ms,
+                    None => {
+                        (sess == 0 || e.sess == 0 || e.sess == sess)
+                            && now_ms >= e.queued_ms
+                            && now_ms - e.queued_ms < dedupe_ms
+                    }
+                };
+                if blocked {
                     self.chunks_deduped += 1;
                     return false;
                 }
@@ -294,9 +374,44 @@ impl SnapServeGovernor {
             if let Some(b) = self.chunk_budget.get_mut(requester) {
                 b.1 += 1;
             }
-            self.sent.insert(key, now_ms);
+            self.sent.insert(key, SentChunk { queued_ms: now_ms, written_ms: None, sess });
         }
         true
+    }
+
+    /// 2.11.25: the writer handed this chunk to the socket.
+    pub fn note_written(&mut self, requester: &str, sha256: &str, index: u32, now_ms: u64) {
+        if let Some(e) = self.sent.get_mut(&(requester.to_string(), sha256.to_string(), index)) {
+            e.written_ms = Some(now_ms);
+        }
+    }
+
+    /// 2.11.25: a granted chunk never reached the writer (lane full): forget
+    /// it and give back its budget slot, so the next re-ask is served.
+    pub fn forget_chunk(&mut self, requester: &str, sha256: &str, index: u32) {
+        if self.sent.remove(&(requester.to_string(), sha256.to_string(), index)).is_some() {
+            if let Some(b) = self.chunk_budget.get_mut(requester) {
+                b.1 = b.1.saturating_sub(1);
+            }
+        }
+    }
+
+    /// 2.11.25: session `sess` of `requester` closed (shed, replaced by a new
+    /// session, or ended). Whatever it held queued or in its socket is gone:
+    /// forget those chunks and the requester's window budget, so the
+    /// joiner's re-ask on its new session is served at once. Returns how many
+    /// entries were dropped.
+    pub fn forget_session(&mut self, requester: &str, sess: u64) -> usize {
+        if requester.is_empty() || sess == 0 {
+            return 0;
+        }
+        let before = self.sent.len();
+        self.sent.retain(|(r, _, _), e| !(r == requester && e.sess == sess));
+        let n = before - self.sent.len();
+        if n > 0 {
+            self.chunk_budget.remove(requester);
+        }
+        n
     }
 
     /// Pushed chunks count as sent (dedupe the joiner's first window request,
@@ -305,7 +420,38 @@ impl SnapServeGovernor {
         if requester.is_empty() {
             return;
         }
-        self.sent.insert((requester.to_string(), sha256.to_string(), index), now_ms);
+        self.sent.insert(
+            (requester.to_string(), sha256.to_string(), index),
+            SentChunk { queued_ms: now_ms, written_ms: None, sess: 0 },
+        );
+    }
+
+    /// 2.11.25: `requester` opened session `sess`, which replaces any older
+    /// one (`close_inbound_seat`). Forget what the older sessions held, as
+    /// `forget_session` would when they finish closing.
+    pub fn forget_other_sessions(&mut self, requester: &str, sess: u64) -> usize {
+        if requester.is_empty() || sess == 0 {
+            return 0;
+        }
+        let before = self.sent.len();
+        self.sent
+            .retain(|(r, _, _), e| !(r == requester && e.sess != 0 && e.sess != sess));
+        let n = before - self.sent.len();
+        if n > 0 {
+            self.chunk_budget.remove(requester);
+        }
+        n
+    }
+
+    /// `note_pushed_chunk` on session `sess`.
+    pub fn note_pushed_chunk_on(&mut self, requester: &str, sha256: &str, index: u32, sess: u64, now_ms: u64) {
+        if requester.is_empty() {
+            return;
+        }
+        self.sent.insert(
+            (requester.to_string(), sha256.to_string(), index),
+            SentChunk { queued_ms: now_ms, written_ms: None, sess },
+        );
     }
 
     /// Short counters line for the periodic mesh log.
@@ -536,6 +682,123 @@ mod switch_tests {
         assert!(!switch_to_newer_offer(125, 77, 77, 300));
         // Older or same pin never replaces.
         assert!(!switch_to_newer_offer(167, 0, 52, 125));
+    }
+
+    // ---- 2.11.25: lost-chunk re-serve, session forget, stall strikes ----
+
+    #[test]
+    fn written_observer_copy_is_reserved_after_rewrite_window_under_stall_abort() {
+        let mut g = SnapServeGovernor::new();
+        assert!(g.allow_chunk_on("obs-a", "s", 3, 0, true, 7, 0));
+        // Still queued on the same session: held (no double fill of the paced queue).
+        assert!(!g.allow_chunk_on("obs-a", "s", 3, 0, true, 7, 10_000));
+        g.note_written("obs-a", "s", 3, 12_000);
+        assert!(!g.allow_chunk_on("obs-a", "s", 3, 0, true, 7, 12_000 + OBSERVER_REWRITE_MS - 1));
+        // Lost after the write (relay): the joiner's next re-ask is served,
+        // well before its 15 s stall abort counted from the write.
+        assert!(g.allow_chunk_on("obs-a", "s", 3, 0, true, 7, 12_000 + OBSERVER_REWRITE_MS));
+        assert!(OBSERVER_REWRITE_MS < 15_000);
+    }
+
+    #[test]
+    fn queued_copy_on_a_dead_session_does_not_block_the_new_session() {
+        let mut g = SnapServeGovernor::new();
+        assert!(g.allow_chunk_on("obs-a", "s", 0, 0, true, 1, 0));
+        // Same requester, new session (relayed session replaced): served.
+        assert!(g.allow_chunk_on("obs-a", "s", 0, 0, true, 2, 1_000));
+        // Old API (sess 0) keeps the 2.11.24 hold.
+        let mut h = SnapServeGovernor::new();
+        assert!(h.allow_chunk_for("obs-a", "s", 0, 0, true, 0));
+        assert!(!h.allow_chunk_for("obs-a", "s", 0, 0, true, 30_000));
+    }
+
+    #[test]
+    fn forget_session_refunds_budget_and_serves_the_reask() {
+        let mut g = SnapServeGovernor::new();
+        for i in 0..OBSERVER_CHUNKS_PER_WINDOW {
+            assert!(g.allow_chunk_on("obs-a", "s", i, 0, true, 5, 100));
+        }
+        // Budget spent.
+        assert!(!g.allow_chunk_on("obs-a", "s", 99, 0, true, 5, 200));
+        assert_eq!(g.forget_session("obs-a", 5) as u32, OBSERVER_CHUNKS_PER_WINDOW);
+        // Re-ask of the same window on the same id is served at once.
+        for i in 0..OBSERVER_CHUNKS_PER_WINDOW {
+            assert!(g.allow_chunk_on("obs-a", "s", i, 0, true, 6, 300), "chunk {i}");
+        }
+        // Other requesters and sess 0 are untouched.
+        assert_eq!(g.forget_session("obs-b", 5), 0);
+        assert_eq!(g.forget_session("obs-a", 0), 0);
+    }
+
+    #[test]
+    fn new_session_forgets_the_replaced_one() {
+        let mut g = SnapServeGovernor::new();
+        for i in 0..4 {
+            assert!(g.allow_chunk_on("obs-a", "s", i, 0, true, 1, 0));
+        }
+        g.note_written("obs-a", "s", 0, 10);
+        assert!(g.allow_chunk_on("obs-b", "s", 0, 0, true, 9, 0));
+        assert_eq!(g.forget_other_sessions("obs-a", 2), 4);
+        assert!(g.allow_chunk_on("obs-a", "s", 0, 0, true, 2, 20));
+        // Other requester untouched.
+        assert!(!g.allow_chunk_on("obs-b", "s", 0, 0, true, 9, 30));
+    }
+
+    #[test]
+    fn forget_chunk_gives_back_the_slot() {
+        let mut g = SnapServeGovernor::new();
+        for i in 0..OBSERVER_CHUNKS_PER_WINDOW {
+            assert!(g.allow_chunk_on("obs-a", "s", i, 0, true, 1, 0));
+        }
+        g.forget_chunk("obs-a", "s", 0);
+        assert!(g.allow_chunk_on("obs-a", "s", 0, 0, true, 1, 1));
+        assert!(!g.allow_chunk_on("obs-a", "s", 50, 0, true, 1, 2));
+    }
+
+    #[test]
+    fn live_2_dec_session_replaced_mid_window_is_reserved_within_stall_abort() {
+        // 2 Dec 23:37: v1 granted the window on session A; the joiner's relayed
+        // session was replaced (port 48464 -> 48470) and every re-ask on B was
+        // refused for 45 s; the joiner aborted at 15 s and skipped v1 600 s.
+        let mut old = SnapServeGovernor::new();
+        let mut new = SnapServeGovernor::new();
+        for i in 0..12 {
+            assert!(old.allow_chunk_for("obs-j", "c5e2", i, 0, true, 0));
+            assert!(new.allow_chunk_on("obs-j", "c5e2", i, 0, true, 1, 0));
+        }
+        new.forget_session("obs-j", 1); // session A closed
+        let mut served_old = 0;
+        let mut served_new = 0;
+        for t in (11_000u64..15_000).step_by(1_000) {
+            for i in 0..12 {
+                served_old += old.allow_chunk_for("obs-j", "c5e2", i, 0, true, t) as u32;
+                served_new += new.allow_chunk_on("obs-j", "c5e2", i, 0, true, 2, t) as u32;
+            }
+        }
+        assert_eq!(served_old, 0, "2.11.24 refuses the whole window");
+        assert_eq!(served_new, 12, "2.11.25 re-serves it once");
+    }
+
+    #[test]
+    fn first_stall_short_skip_repeat_long_skip() {
+        assert_eq!(stall_skip_ms(None, 1_000_000), SNAP_STALL_FIRST_SKIP_MS);
+        assert_eq!(stall_skip_ms(Some(1_000_000), 1_100_000), SNAP_STALL_REPEAT_SKIP_MS);
+        assert_eq!(
+            stall_skip_ms(Some(1_000_000), 1_000_000 + SNAP_STALL_REPEAT_WINDOW_MS),
+            SNAP_STALL_FIRST_SKIP_MS
+        );
+        assert!(SNAP_STALL_FIRST_SKIP_MS < 60_000);
+    }
+
+    #[test]
+    fn reask_backoff_doubles_and_caps() {
+        assert!(!reask_due(0, 1, 2_999));
+        assert!(reask_due(0, 1, 3_000));
+        assert!(!reask_due(0, 2, 5_999));
+        assert!(reask_due(0, 2, 6_000));
+        assert!(!reask_due(0, 3, 11_999));
+        assert!(reask_due(0, 3, 12_000));
+        assert!(reask_due(0, 30, 12_000));
     }
 }
 
