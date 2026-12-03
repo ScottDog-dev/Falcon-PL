@@ -61,6 +61,12 @@ pub struct LedgerSlowList {
     preferred: Option<(String, u64)>,
     /// v2.9.75: strike times per peer (survives progress and reset).
     offenses: HashMap<String, Vec<u64>>,
+    /// 2.11.25: every target asked since the last progress: first ask ms and
+    /// tip then. `req` holds only the latest target, and the pull rotates
+    /// to the next peer every `CATCHUP_INFLIGHT_MS` (2.5 s), so a target was
+    /// replaced long before its 10 s judge window ran out and silent peers
+    /// were never benched.
+    asked: HashMap<String, (u64, u64)>,
 }
 
 impl LedgerSlowList {
@@ -74,6 +80,7 @@ impl LedgerSlowList {
     pub fn reset(&mut self, now: u64, tip: u64) {
         self.marks.clear();
         self.req = None;
+        self.asked.clear();
         self.last_progress_ms = Some(now);
         self.last_tip = tip;
     }
@@ -81,6 +88,28 @@ impl LedgerSlowList {
     /// Called before choosing a NeedLedgers target. Returns the peer newly
     /// marked slow (for logging) and its skip in ms.
     pub fn tick(&mut self, now: u64, tip: u64, judge_ms: u64) -> Option<(String, u64)> {
+        self.tick_all(now, tip, judge_ms).into_iter().next()
+    }
+
+    fn strike(&mut self, id: &str, now: u64) -> u64 {
+        let strikes = self.marks.get(id).map(|m| m.1).unwrap_or(0).saturating_add(1);
+        let skip = BASE_SKIP_MS
+            .saturating_mul(1u64 << (strikes - 1).min(6))
+            .min(MAX_SKIP_MS);
+        self.marks.insert(id.to_string(), (now + skip, strikes));
+        let h = self.offenses.entry(id.to_string()).or_default();
+        h.retain(|t| now.saturating_sub(*t) < REPEAT_WINDOW_MS);
+        h.push(now);
+        if self.preferred.as_ref().is_some_and(|p| p.0 == id) {
+            self.preferred = None;
+        }
+        self.asked.remove(id);
+        skip
+    }
+
+    /// `tick`, returning every peer newly marked slow (2.11.25: each target
+    /// asked since the last progress is judged on its own first ask).
+    pub fn tick_all(&mut self, now: u64, tip: u64, judge_ms: u64) -> Vec<(String, u64)> {
         if tip > self.last_tip || self.last_progress_ms.is_none() {
             if tip > self.last_tip {
                 // Progress: whoever served is good; drop strikes.
@@ -93,28 +122,34 @@ impl LedgerSlowList {
             self.last_tip = tip;
             self.last_progress_ms = Some(now);
             self.req = None;
-            return None;
+            self.asked.clear();
+            return Vec::new();
         }
-        let mut out = None;
+        let mut out = Vec::new();
         if let Some((id, sent, at)) = self.req.clone() {
             if tip <= at && now.saturating_sub(sent) >= judge_ms {
-                let strikes = self.marks.get(&id).map(|m| m.1).unwrap_or(0).saturating_add(1);
-                let skip = BASE_SKIP_MS
-                    .saturating_mul(1u64 << (strikes - 1).min(6))
-                    .min(MAX_SKIP_MS);
-                self.marks.insert(id.clone(), (now + skip, strikes));
-                let h = self.offenses.entry(id.clone()).or_default();
-                h.retain(|t| now.saturating_sub(*t) < REPEAT_WINDOW_MS);
-                h.push(now);
-                if self.preferred.as_ref().is_some_and(|p| p.0 == id) {
-                    self.preferred = None;
-                }
+                let skip = self.strike(&id, now);
                 self.req = None;
-                out = Some((id, skip));
+                out.push((id, skip));
             }
+        }
+        let mut due: Vec<String> = self
+            .asked
+            .iter()
+            .filter(|(id, (sent, at))| tip <= *at && now.saturating_sub(*sent) >= judge_ms && !self.is_slow(id, now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        due.sort();
+        for id in due {
+            let skip = self.strike(&id, now);
+            if self.req.as_ref().is_some_and(|r| r.0 == id) {
+                self.req = None;
+            }
+            out.push((id, skip));
         }
         let since = now.saturating_sub(self.last_progress_ms.unwrap_or(now));
         if since >= STUCK_RESET_MS && !self.marks.is_empty() {
+            self.asked.clear();
             // Stuck with peers on the bench: give everybody another go
             // (keep strikes so a repeat offender backs off longer).
             // v2.9.75: a repeat-slow peer stays benched until its own skip
@@ -195,6 +230,7 @@ impl LedgerSlowList {
         if id.is_empty() {
             return;
         }
+        self.asked.entry(id.to_string()).or_insert((now, tip));
         if self.req.as_ref().is_some_and(|r| r.0 == id) {
             return;
         }
@@ -436,4 +472,79 @@ mod tests {
         l.note_sent("", 500, 5);
         assert_eq!(l.tick(20_000, 5, 10_000), None);
     }
+
+    /// 2.11.25 regression (live fresh joiner on brain, 3 Dec 09:45-09:54 GMT):
+    /// v1 (the only peer holding the heights) and v3 had two strikes each, so
+    /// both were repeat-slow and routed last. The pull rotated over v6, v7,
+    /// v12, v13 (silent: heights out of their RAM window) every 2.5 s, and
+    /// `note_sent` replaced the judged target before its 10 s ran out, so no
+    /// one was ever benched and v1 was not asked again until its first strike
+    /// aged out of the 10 min window (tip flat 09:45:02 → 09:53:59).
+    #[test]
+    fn rotating_silent_peers_are_benched_and_the_server_is_reached() {
+        let mut l = LedgerSlowList::new();
+        let tip = 1_145_243u64;
+        let mut now = 1_000_000u64;
+        l.reset(now, tip);
+        // v1 and v3 were struck twice in the last minutes (repeat-slow).
+        for id in ["v1", "v3", "v1", "v3"] {
+            l.note_sent(id, now, tip);
+            now += 10_000;
+            l.tick(now, tip, 10_000);
+        }
+        assert!(l.repeat_slow("v1", now) && l.repeat_slow("v3", now));
+        let start = now;
+        let hubs = ["v1", "v3"];
+        let others = ["v6", "v7", "v12", "v13"];
+        let mut rotate = 0usize;
+        let mut asked_v1_at = None;
+        while now - start < 600_000 {
+            for (id, _) in l.tick_all(now, tip, 10_000) {
+                assert_ne!(id, "", "empty key never judged");
+            }
+            let mut cands: Vec<String> = Vec::new();
+            for k in 0..hubs.len() {
+                cands.push(hubs[(rotate + k) % hubs.len()].to_string());
+            }
+            for k in 0..others.len() {
+                cands.push(others[(rotate + k) % others.len()].to_string());
+            }
+            let skip = l.skip_set(&cands, now);
+            let target = l
+                .route(&cands, now)
+                .into_iter()
+                .map(|k| cands[k].clone())
+                .find(|c| !skip.contains(c))
+                .unwrap();
+            l.note_sent(&target, now, tip);
+            if target == "v1" {
+                asked_v1_at = Some(now - start);
+                break;
+            }
+            // No reply within CATCHUP_INFLIGHT_MS: the node rotates and re-asks.
+            rotate += 1;
+            now += 2_500;
+        }
+        let t = asked_v1_at.expect("v1 asked again before its strikes age out");
+        assert!(t <= 60_000, "v1 asked after {t} ms");
+    }
+
+    /// Each target is judged from its own first ask, not reset by asks to others.
+    #[test]
+    fn alternating_targets_are_each_judged() {
+        let mut l = LedgerSlowList::new();
+        l.reset(0, 10);
+        for k in 0..5u64 {
+            l.note_sent(if k % 2 == 0 { "a" } else { "b" }, k * 2_500, 10);
+            l.tick_all(k * 2_500, 10, 10_000);
+        }
+        let struck = l.tick_all(12_500, 10, 10_000);
+        let ids: Vec<&str> = struck.iter().map(|(i, _)| i.as_str()).collect();
+        assert!(ids.contains(&"a") && ids.contains(&"b"), "{ids:?}");
+        // Progress forgets the asks.
+        l.note_sent("c", 13_000, 10);
+        assert!(l.tick_all(14_000, 11, 10_000).is_empty());
+        assert!(l.tick_all(30_000, 11, 10_000).is_empty());
+    }
 }
+

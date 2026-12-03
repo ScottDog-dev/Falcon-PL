@@ -92,6 +92,9 @@ pub const OBSERVER_PUSH_MAX: u32 = 4;
 /// the same session keeps the `OBSERVER_CHUNK_DEDUPE_MS` hold, so the paced
 /// queue is never filled twice (the 2.11.23 flood).
 pub const OBSERVER_REWRITE_MS: u64 = 4_000;
+/// 2.11.25: an observer's repeat NeedLedgers for the same height is dropped
+/// for this long (one 1.5 MB batch at 256 kB/s is ~6 s on the wire).
+pub const OBSERVER_LEDGER_DEDUPE_MS: u64 = 8_000;
 /// 2.11.25: first stall of a snapshot source: skip it only this long. A
 /// second stall of the same source within `SNAP_STALL_REPEAT_WINDOW_MS`
 /// gets the long skip. Live, 2 Dec: every stall skipped v1 and v3 (the only
@@ -201,6 +204,10 @@ pub struct SnapServeGovernor {
     pub pushed: u64,
     pub chunks_deduped: u64,
     pub chunks_throttled: u64,
+    /// 2.11.25: observer → (from_height, ms) of the last LedgersBatch queued.
+    ledgers_sent: HashMap<String, (u64, u64)>,
+    /// Observer NeedLedgers dropped as a repeat of a batch still in flight.
+    pub ledgers_deduped: u64,
 }
 
 impl SnapServeGovernor {
@@ -405,6 +412,7 @@ impl SnapServeGovernor {
         if requester.is_empty() || sess == 0 {
             return 0;
         }
+        self.ledgers_sent.remove(requester);
         let before = self.sent.len();
         self.sent.retain(|(r, _, _), e| !(r == requester && e.sess == sess));
         let n = before - self.sent.len();
@@ -426,6 +434,36 @@ impl SnapServeGovernor {
         );
     }
 
+    /// 2.11.25: may we queue a LedgersBatch from `from_height` for this
+    /// requester? An observer is paced at 256 kB/s, so a 1.5 MB batch takes
+    /// ~6 s to leave, while a 2.11.24 joiner re-asks the same height every
+    /// `CATCHUP_INFLIGHT_MS` (2.5 s): every re-ask queued another full copy
+    /// ahead of the next window. Repeats of the same height within
+    /// `OBSERVER_LEDGER_DEDUPE_MS` are dropped; seats are never deduped.
+    pub fn allow_ledgers_for(&mut self, requester: &str, from_height: u64, observer: bool, now_ms: u64) -> bool {
+        if !observer || requester.is_empty() {
+            return true;
+        }
+        if self.ledgers_sent.len() > 4096 {
+            self.ledgers_sent
+                .retain(|_, (_, t)| now_ms.saturating_sub(*t) < OBSERVER_LEDGER_DEDUPE_MS);
+        }
+        if let Some(&(h, t)) = self.ledgers_sent.get(requester) {
+            if h == from_height && now_ms >= t && now_ms - t < OBSERVER_LEDGER_DEDUPE_MS {
+                self.ledgers_deduped += 1;
+                return false;
+            }
+        }
+        self.ledgers_sent.insert(requester.to_string(), (from_height, now_ms));
+        true
+    }
+
+    /// The batch for `requester` never reached its lane (lane full / session
+    /// closed): forget it so the re-ask is served.
+    pub fn forget_ledgers(&mut self, requester: &str) {
+        self.ledgers_sent.remove(requester);
+    }
+
     /// 2.11.25: `requester` opened session `sess`, which replaces any older
     /// one (`close_inbound_seat`). Forget what the older sessions held, as
     /// `forget_session` would when they finish closing.
@@ -433,6 +471,7 @@ impl SnapServeGovernor {
         if requester.is_empty() || sess == 0 {
             return 0;
         }
+        self.ledgers_sent.remove(requester);
         let before = self.sent.len();
         self.sent
             .retain(|(r, _, _), e| !(r == requester && e.sess != 0 && e.sess != sess));
@@ -800,5 +839,28 @@ mod switch_tests {
         assert!(reask_due(0, 3, 12_000));
         assert!(reask_due(0, 30, 12_000));
     }
-}
 
+    #[test]
+    fn observer_ledger_repeat_is_deduped_seats_never() {
+        let mut g = SnapServeGovernor::new();
+        assert!(g.allow_ledgers_for("obs-a", 158, true, 0));
+        // 2.11.24 joiner re-asks the same height every 2.5 s.
+        assert!(!g.allow_ledgers_for("obs-a", 158, true, 2_500));
+        assert!(!g.allow_ledgers_for("obs-a", 158, true, 5_000));
+        // Next window right away.
+        assert!(g.allow_ledgers_for("obs-a", 165, true, 6_000));
+        // Same height again after the window: served (the batch was lost).
+        assert!(g.allow_ledgers_for("obs-a", 165, true, 6_000 + OBSERVER_LEDGER_DEDUPE_MS));
+        assert_eq!(g.ledgers_deduped, 2);
+        for t in 0..4 {
+            assert!(g.allow_ledgers_for("v3", 10, false, t));
+        }
+        // A replaced session forgets it.
+        assert!(g.allow_ledgers_for("obs-b", 7, true, 0));
+        g.allow_chunk_on("obs-b", "s", 0, 0, true, 3, 0);
+        g.forget_other_sessions("obs-b", 4);
+        assert!(g.allow_ledgers_for("obs-b", 7, true, 1));
+        g.forget_ledgers("obs-b");
+        assert!(g.allow_ledgers_for("obs-b", 7, true, 2));
+    }
+}

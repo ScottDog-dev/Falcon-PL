@@ -2062,7 +2062,7 @@ impl Shared {
             let tip = self.node.lock().tip_height;
             let mut l = self.ledger_slow.lock();
             if self.joiner {
-                if let Some((id, skip)) = l.tick(now, tip, LEDGER_SLOW_MS) {
+                for (id, skip) in l.tick_all(now, tip, LEDGER_SLOW_MS) {
                     info!("catch-up: {id} gave no ledgers in {}s — skip it for {}s", LEDGER_SLOW_MS / 1000, skip / 1000);
                 }
             }
@@ -4913,11 +4913,11 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                     let ob = OBSERVER_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                     let op = OBSERVER_PACED_MS.load(std::sync::atomic::Ordering::Relaxed);
                     let orf = OBSERVER_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
-                    let (cd, ct) = {
+                    let (cd, ct, ld) = {
                         let g = shared_c.snap_gov.lock();
-                        (g.chunks_deduped, g.chunks_throttled)
+                        (g.chunks_deduped, g.chunks_throttled, g.ledgers_deduped)
                     };
-                    info!("mesh sockets outbound={n_out} inbound={n_in} queued_out={out_bytes} queued_in={in_bytes} live={socks} observer_bytes={ob} observer_paced_ms={op} observer_refused={orf} chunks_deduped={cd} chunks_throttled={ct}");
+                    info!("mesh sockets outbound={n_out} inbound={n_in} queued_out={out_bytes} queued_in={in_bytes} live={socks} observer_bytes={ob} observer_paced_ms={op} observer_refused={orf} chunks_deduped={cd} chunks_throttled={ct} ledgers_deduped={ld}");
                     info!(
                         "compact-relay on={} peers={} stats={}",
                         shared_c.compact_body_relay,
@@ -5916,6 +5916,9 @@ async fn handle_inbound(
                 }
             } else if is_catchup_reply(&r) {
                 if !reply_send_pieced(&catch_reply_tx, out, pieces) {
+                    if matches!(r, WireMsg::LedgersBatch { .. }) {
+                        shared.snap_gov.lock().forget_ledgers(&seen_id);
+                    }
                     warn!("inbound catch-up reply dropped (catch-up lane full)");
                 }
             } else if should_drop_inbound_reply(inbound_registered, was_hello, &r) {
@@ -6772,12 +6775,25 @@ fn process_msg(
             debug!(target: "catchup_serve", "NeedLedgers from={} from_height={from_height} max={max_count} nserve={nserve} held={lo}..{hi}", wire_requester(shared));
             if nserve > 0 {
                 let asker = wire_requester(shared);
-                let busy = shared.inbound.lock().iter().any(|s| {
-                    s.id == asker
-                        && s.tx.used.load(std::sync::atomic::Ordering::Relaxed) > PIPE_PAUSE_BYTES
-                });
+                let observer = !asker.is_empty() && !shared.node.lock().validators.contains_key(&asker);
+                // 2.11.25: an observer's replies have their own catch-up lane,
+                // drained before its (paced) gossip queue, so a high gossip
+                // queue does not delay them. On a paced observer that queue
+                // sits above 256 KiB most of the time: v1 refused 40 batches
+                // to a fresh live joiner in 25 min (3 Dec, "pause LedgersBatch
+                // to obs-beartec-brai-38010a"), each refusal a 10 s strike on
+                // the only peer holding its heights. Seats keep the pause.
+                let busy = !observer
+                    && shared.inbound.lock().iter().any(|s| {
+                        s.id == asker
+                            && s.tx.used.load(std::sync::atomic::Ordering::Relaxed) > PIPE_PAUSE_BYTES
+                    });
                 if busy {
                     warn!("pause LedgersBatch to {asker}: inbound queue high");
+                    return None;
+                }
+                if !shared.snap_gov.lock().allow_ledgers_for(&asker, from_height, observer, unix_ms()) {
+                    debug!(target: "catchup_serve", "NeedLedgers from={asker} from_height={from_height}: batch still in flight, repeat dropped");
                     return None;
                 }
                 debug!("catch-up serve directed from={from_height} n={nserve}");
