@@ -534,13 +534,16 @@ mod tests {
     fn alternating_targets_are_each_judged() {
         let mut l = LedgerSlowList::new();
         l.reset(0, 10);
-        for k in 0..5u64 {
+        let mut struck = Vec::new();
+        for k in 0..6u64 {
+            struck.extend(l.tick_all(k * 2_500, 10, 10_000));
             l.note_sent(if k % 2 == 0 { "a" } else { "b" }, k * 2_500, 10);
-            l.tick_all(k * 2_500, 10, 10_000);
         }
-        let struck = l.tick_all(12_500, 10, 10_000);
+        struck.extend(l.tick_all(12_500, 10, 10_000));
         let ids: Vec<&str> = struck.iter().map(|(i, _)| i.as_str()).collect();
-        assert!(ids.contains(&"a") && ids.contains(&"b"), "{ids:?}");
+        // a first asked at 0 → struck at 10 s; b first asked at 2.5 s → 12.5 s.
+        // (2.11.24: each ask replaced the judged target; neither was struck.)
+        assert_eq!(ids, vec!["a", "b"]);
         // Progress forgets the asks.
         l.note_sent("c", 13_000, 10);
         assert!(l.tick_all(14_000, 11, 10_000).is_empty());
