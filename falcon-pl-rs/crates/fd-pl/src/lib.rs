@@ -3977,6 +3977,9 @@ pub struct Node {
     pub prestage_count: u64,
     /// Rate-limit pull catch-up requests (ms).
     pub last_catchup_req_ms: u64,
+    /// 2.11.26: when ledger catch-up last advanced the tip (or the clock
+    /// started, lazily, on the first catch-up tick). 0 = not started.
+    pub catchup_progress_ms: u64,
     /// A NeedLedgers is on the wire; do not storm hubs until the batch or timeout.
     pub catchup_inflight: bool,
     /// Consecutive residual pulls that did not advance tip (v2.9.34 hole).
@@ -4408,6 +4411,7 @@ impl Node {
             prestaged_hash: String::new(),
             prestage_count: 0,
             last_catchup_req_ms: 0,
+            catchup_progress_ms: 0,
             catchup_inflight: false,
             empty_residual_streak: 0,
             stale_snap_offer_ms: 0,
@@ -10547,6 +10551,7 @@ impl Node {
     pub fn note_catchup_batch(&mut self, advanced: bool) {
         self.catchup_inflight = false;
         if advanced {
+            self.catchup_progress_ms = self.now_ms;
             self.last_catchup_req_ms = 0;
             self.empty_residual_streak = 0;
             // Keep catchup_hub_rotate — the hub that served is the one we want.
@@ -10669,6 +10674,44 @@ impl Node {
 
     /// Prefer a hub that has advertised a tip strictly ahead of us.
     /// Empty / unknown `peer_id` stays eligible (Hello not in yet).
+    /// Ledger bodies a non-archive seat keeps in RAM (`max_body_ledgers`
+    /// default). Such a seat answers `NeedLedgers` below `tip - window` with
+    /// nothing at all, so a joiner further behind waited `LEDGER_SLOW_MS` on
+    /// every one of them in turn (2.11.26).
+    pub const PEER_BODY_WINDOW: u64 = 64;
+    /// Ledger catch-up beyond every non-archive seat's body window with no
+    /// advancing batch for this long: take a fresh join snapshot instead.
+    pub const CATCHUP_RESNAP_STALL_MS: u64 = 120_000;
+
+    /// Can `peer_id` serve `tip + 1`? A known seat that does not advertise
+    /// archive cannot when its advertised tip is more than
+    /// `PEER_BODY_WINDOW` above ours. Unknown peers stay eligible.
+    pub fn peer_body_window_covers(&self, peer_id: &str) -> bool {
+        let Some(v) = self.validators.get(peer_id) else {
+            return true;
+        };
+        if v.advertised_archive {
+            return true;
+        }
+        match v.last_advertised_tip {
+            Some(t) => t <= self.tip_height.saturating_add(Self::PEER_BODY_WINDOW),
+            None => true,
+        }
+    }
+
+    /// 2.11.26: further behind than non-archive seats can serve, and ledger
+    /// catch-up has not advanced for `CATCHUP_RESNAP_STALL_MS`. Re-snapshot.
+    /// (A fresh joiner adopts a pin a few hundred blocks old; before, it
+    /// crawled on residual NeedLedgers until the lag reached
+    /// `SNAPSHOT_JOIN_LAG`.) The stale-offer gate in `wants_snapshot` still
+    /// stops a loop when no source has anything newer.
+    pub fn catchup_beyond_body_window_stalled(&self) -> bool {
+        self.tip_height > 0
+            && self.tip_lag() > Self::PEER_BODY_WINDOW
+            && self.catchup_progress_ms > 0
+            && self.now_ms.saturating_sub(self.catchup_progress_ms) >= Self::CATCHUP_RESNAP_STALL_MS
+    }
+
     pub fn catchup_peer_usable(&self, peer_id: &str) -> bool {
         if peer_id.is_empty() {
             return true;
@@ -10682,6 +10725,9 @@ impl Node {
             return true;
         };
         if v.jailed {
+            return false;
+        }
+        if !self.peer_body_window_covers(peer_id) {
             return false;
         }
         match v.last_advertised_tip {
@@ -10788,6 +10834,9 @@ impl Node {
             return self.residual_hole_needs_snapshot();
         }
         if self.tip_height == 0 || self.tip_lag() >= Self::SNAPSHOT_JOIN_LAG {
+            return true;
+        }
+        if self.catchup_beyond_body_window_stalled() {
             return true;
         }
         self.residual_hole_needs_snapshot()
@@ -10930,6 +10979,9 @@ impl Node {
     /// Rate-limited NeedSnapshot, or None.
     pub fn take_snapshot_pull(&mut self) -> bool {
         self.rebase_future_stamps();
+        if self.catchup_progress_ms == 0 {
+            self.catchup_progress_ms = self.now_ms;
+        }
         if !self.wants_snapshot() {
             return false;
         }
@@ -10998,6 +11050,8 @@ impl Node {
     /// Adopt a peer snapshot: take tip state + chain tail, keep local id/keys
     /// and the CLI archive flag (copied archive=true disabled strip — 20922).
     pub fn adopt_peer_snapshot(&mut self, loaded: Node) {
+        // 2.11.26: the re-snapshot stall clock restarts at adopt.
+        self.catchup_progress_ms = 0;
         let id = self.id.clone();
         let keys = self.keys.clone();
         let hub = self.is_hub;
@@ -20533,6 +20587,87 @@ mod tests {
             !n.wants_snapshot(),
             "a ~100 height tail must stay on NeedLedgers, not another join snap"
         );
+    }
+
+    /// 2.11.26 fresh joiner (3 Dec 2026): a non-archive seat keeps 64 bodies
+    /// and answers NeedLedgers below that window with nothing. A joiner
+    /// further behind must not wait 10 s on each one.
+    fn body_window_node() -> Node {
+        let mut n = Node::new(
+            "obs",
+            ChainConfig::default(),
+            crate::crypto::KeyRing::new(crate::crypto::CryptoScheme::HmacDev),
+            &users(),
+        );
+        n.register_validator("v1", 1000);
+        n.register_validator("v12", 1000);
+        n.cfg.archive = false;
+        // Pongs stay fresh while the test moves the clock.
+        n.cfg.pong_window_ms = 1 << 40;
+        n.tip_height = 1_000;
+        n.best_peer_tip = 1_500;
+        for (id, archive) in [("v1", true), ("v12", false)] {
+            let v = n.validators.get_mut(id).unwrap();
+            v.advertised_archive = archive;
+            v.last_pong_ms = n.now_ms;
+            v.last_advertised_tip = Some(1_500);
+        }
+        n
+    }
+
+    #[test]
+    fn non_archive_seat_beyond_body_window_is_not_a_catchup_candidate() {
+        let mut n = body_window_node();
+        assert!(n.peer_body_window_covers("v1"), "archive serves any height");
+        assert!(!n.peer_body_window_covers("v12"), "500 behind a 64-body seat");
+        assert!(n.catchup_peer_usable("v1"));
+        assert!(!n.catchup_peer_usable("v12"));
+        let peers = vec![(0, "v1".to_string()), (1, "v12".to_string())];
+        assert_eq!(n.catchup_candidates(&peers, &[]).order, vec![0]);
+        // Inside the window the non-archive seat is a candidate again.
+        n.tip_height = 1_500 - Node::PEER_BODY_WINDOW;
+        assert!(n.peer_body_window_covers("v12"));
+        assert!(n.catchup_peer_usable("v12"));
+        // Unknown peers and peers with no advertised tip stay eligible.
+        assert!(n.peer_body_window_covers("lane#3"));
+        n.validators.get_mut("v12").unwrap().last_advertised_tip = None;
+        assert!(n.peer_body_window_covers("v12"));
+    }
+
+    #[test]
+    fn stalled_catchup_beyond_body_window_wants_a_fresh_snapshot() {
+        let mut n = body_window_node();
+        n.now_ms = 10_000_000;
+        // Lag 500 < SNAPSHOT_JOIN_LAG: before 2.11.26 no snapshot, ever.
+        assert!(n.tip_lag() < Node::SNAPSHOT_JOIN_LAG);
+        assert!(!n.wants_snapshot(), "clock not started");
+        // First catch-up tick starts the clock; nothing yet.
+        let _ = n.take_snapshot_pull();
+        assert_eq!(n.catchup_progress_ms, 10_000_000);
+        assert!(!n.wants_snapshot());
+        // An advancing batch inside the stall window keeps NeedLedgers.
+        n.now_ms += Node::CATCHUP_RESNAP_STALL_MS - 1;
+        n.note_catchup_batch(true);
+        n.now_ms += Node::CATCHUP_RESNAP_STALL_MS - 1;
+        assert!(!n.wants_snapshot(), "progress resets the stall clock");
+        // No progress for the whole window: re-snapshot.
+        n.now_ms += 1;
+        assert!(n.catchup_beyond_body_window_stalled());
+        assert!(n.wants_snapshot());
+        // ... unless sources just said they have nothing newer (no loop).
+        n.stale_snap_offer_ms = n.now_ms;
+        assert!(!n.wants_snapshot());
+        n.stale_snap_offer_ms = 0;
+        // Within the body window the residual lane is the right tool.
+        n.tip_height = 1_500 - Node::PEER_BODY_WINDOW;
+        assert!(!n.catchup_beyond_body_window_stalled());
+        // Adopting a snapshot restarts the clock.
+        n.tip_height = 1_000;
+        assert!(n.wants_snapshot());
+        let fresh = body_window_node();
+        n.adopt_peer_snapshot(fresh);
+        assert_eq!(n.catchup_progress_ms, 0);
+        assert!(!n.catchup_beyond_body_window_stalled());
     }
 
     /// 2.11.4 (12 Nov 2026, h=869559, v13): three behind, three empty

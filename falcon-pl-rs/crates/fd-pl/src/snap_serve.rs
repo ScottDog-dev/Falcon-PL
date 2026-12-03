@@ -94,7 +94,15 @@ pub const OBSERVER_PUSH_MAX: u32 = 4;
 pub const OBSERVER_REWRITE_MS: u64 = 4_000;
 /// 2.11.25: an observer's repeat NeedLedgers for the same height is dropped
 /// for this long (one 1.5 MB batch at 256 kB/s is ~6 s on the wire).
+/// 2.11.26: this is now the hold *after the batch was written*. While the
+/// batch is still queued the hold lasts until it is written (at most
+/// `OBSERVER_LEDGER_QUEUED_MAX_MS`). Before, a batch still queued behind a
+/// paced writer at 8 s was queued a second time on the next re-ask, and the
+/// doubled queue made the next batch later still.
 pub const OBSERVER_LEDGER_DEDUPE_MS: u64 = 8_000;
+/// 2.11.26: a batch queued this long and never written is treated as lost
+/// (a wedged writer is shed separately); the re-ask is served.
+pub const OBSERVER_LEDGER_QUEUED_MAX_MS: u64 = 60_000;
 /// 2.11.25: first stall of a snapshot source: skip it only this long. A
 /// second stall of the same source within `SNAP_STALL_REPEAT_WINDOW_MS`
 /// gets the long skip. Live, 2 Dec: every stall skipped v1 and v3 (the only
@@ -204,8 +212,9 @@ pub struct SnapServeGovernor {
     pub pushed: u64,
     pub chunks_deduped: u64,
     pub chunks_throttled: u64,
-    /// 2.11.25: observer → (from_height, ms) of the last LedgersBatch queued.
-    ledgers_sent: HashMap<String, (u64, u64)>,
+    /// 2.11.25: observer → (from_height, queued ms, written ms) of the last
+    /// LedgersBatch queued (2.11.26: written ms, set by the writer).
+    ledgers_sent: HashMap<String, (u64, u64, Option<u64>)>,
     /// Observer NeedLedgers dropped as a repeat of a batch still in flight.
     pub ledgers_deduped: u64,
 }
@@ -446,16 +455,32 @@ impl SnapServeGovernor {
         }
         if self.ledgers_sent.len() > 4096 {
             self.ledgers_sent
-                .retain(|_, (_, t)| now_ms.saturating_sub(*t) < OBSERVER_LEDGER_DEDUPE_MS);
+                .retain(|_, (_, q, _)| now_ms.saturating_sub(*q) < OBSERVER_LEDGER_QUEUED_MAX_MS);
         }
-        if let Some(&(h, t)) = self.ledgers_sent.get(requester) {
-            if h == from_height && now_ms >= t && now_ms - t < OBSERVER_LEDGER_DEDUPE_MS {
+        if let Some(&(h, q, w)) = self.ledgers_sent.get(requester) {
+            let hold = match w {
+                // Still queued (or being paced out): one copy is enough.
+                None => now_ms.saturating_sub(q) < OBSERVER_LEDGER_QUEUED_MAX_MS,
+                // Written: give it time to land, then a re-ask means lost.
+                Some(w) => now_ms.saturating_sub(w) < OBSERVER_LEDGER_DEDUPE_MS,
+            };
+            if h == from_height && hold {
                 self.ledgers_deduped += 1;
                 return false;
             }
         }
-        self.ledgers_sent.insert(requester.to_string(), (from_height, now_ms));
+        self.ledgers_sent.insert(requester.to_string(), (from_height, now_ms, None));
         true
+    }
+
+    /// 2.11.26: the writer handed the LedgersBatch from `from_height` for
+    /// `requester` to the socket.
+    pub fn note_ledgers_written(&mut self, requester: &str, from_height: u64, now_ms: u64) {
+        if let Some(e) = self.ledgers_sent.get_mut(requester) {
+            if e.0 == from_height {
+                e.2 = Some(now_ms);
+            }
+        }
     }
 
     /// The batch for `requester` never reached its lane (lane full / session
@@ -849,9 +874,18 @@ mod switch_tests {
         assert!(!g.allow_ledgers_for("obs-a", 158, true, 5_000));
         // Next window right away.
         assert!(g.allow_ledgers_for("obs-a", 165, true, 6_000));
-        // Same height again after the window: served (the batch was lost).
-        assert!(g.allow_ledgers_for("obs-a", 165, true, 6_000 + OBSERVER_LEDGER_DEDUPE_MS));
-        assert_eq!(g.ledgers_deduped, 2);
+        // 2.11.26: still queued past 8 s (slow paced writer): no second copy.
+        assert!(!g.allow_ledgers_for("obs-a", 165, true, 6_000 + OBSERVER_LEDGER_DEDUPE_MS + 4_000));
+        // Written at 20 s: held for the landing window, then a re-ask is a loss.
+        g.note_ledgers_written("obs-a", 165, 20_000);
+        assert!(!g.allow_ledgers_for("obs-a", 165, true, 20_000 + OBSERVER_LEDGER_DEDUPE_MS - 1));
+        assert!(g.allow_ledgers_for("obs-a", 165, true, 20_000 + OBSERVER_LEDGER_DEDUPE_MS));
+        // A write note for another height does not release the hold.
+        g.note_ledgers_written("obs-a", 999, 30_000);
+        assert!(!g.allow_ledgers_for("obs-a", 165, true, 30_001));
+        // Never written: lost after the queued cap.
+        assert!(g.allow_ledgers_for("obs-a", 165, true, 28_000 + OBSERVER_LEDGER_QUEUED_MAX_MS));
+        assert_eq!(g.ledgers_deduped, 5);
         for t in 0..4 {
             assert!(g.allow_ledgers_for("v3", 10, false, t));
         }
