@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! f-asset -> f-asset `SwapRoute` (USDC -> FPL -> ETH, two hops): value is
 //! conserved, and a `min_out` miss on the second hop rolls the whole tx back,
 //! first hop included, exactly as the pack loop does it (`PackUndo`).

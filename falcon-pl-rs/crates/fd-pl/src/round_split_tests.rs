@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! 2.11.4 round-split recovery (testnet 2300, stall at h=891419,
 //! 15 Nov 2026 07:07 GMT → 16 Nov 2026 02:41 GMT).
 //!

@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Live heap held by the mempool per pending tx, measured with a counting
 //! global allocator over real Falcon-512 txs. Own test binary, because the
 //! allocator is process-wide. Run with `--nocapture` to see the numbers.

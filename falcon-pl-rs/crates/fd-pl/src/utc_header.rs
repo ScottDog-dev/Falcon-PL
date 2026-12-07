@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Protocol UTC header primitive (v5) — **unarmed by default**.
 //!
 //! Design freeze candidate for the living upgrade Page. This module defines:

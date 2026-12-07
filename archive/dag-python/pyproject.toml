@@ -9,7 +9,7 @@ description = "Falcon DAG — Narwhal-style mempool DAG + federated UNL ordering
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Research / proprietary" }
-authors = [{ name = "BEARTEC" }]
+authors = [{ name = "Scott Thomas Reynolds" }]
 dependencies = []
 
 [project.optional-dependencies]

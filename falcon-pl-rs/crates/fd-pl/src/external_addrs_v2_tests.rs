@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Multi-chain links v2 activation (`external_addrs_v2_from_height`): before
 //! the height a node behaves exactly like 2.11.21 (no `SetExternalAddrsBatch`,
 //! single links keep the generic v2.10.0 rule, same state root); from it the

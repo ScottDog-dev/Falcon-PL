@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Lean mempool + negotiated lean tx gossip.
 //!
 //! * The mempool keeps tx key/signature as raw bytes ([`PoolTx`]) and always

@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Control client for falcon-pl-node (Falcon PL / FPL).
 //!
 //!   falcon-pl-ctl gen-keys / gen-wallet --keys-dir ...

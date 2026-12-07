@@ -1,14 +1,14 @@
 # NOTICE — Falcon PL node
 
-Copyright (c) 2026 BEARTEC LTD. All rights reserved. See `LICENSE`.
+Copyright (c) 2026 Scott Thomas Reynolds. All rights reserved. See `LICENSE`.
 
 The full licence texts for the Rust crates compiled into the Falcon PL
 binaries are in `THIRD-PARTY-NOTICES` (regenerate with
 `falcon-pl-rs/scripts/generate-third-party-notices.sh`), which must ship
 with every future release.
 
-Original code in this repository was written by or for BEARTEC (including
-AI-assisted commits made under the BEARTEC GitHub account `beartec-jpg`).
+Original code in this repository was written by or for Scott Thomas Reynolds (including
+AI-assisted commits made under his GitHub account).
 
 ## Third-party software
 
@@ -39,7 +39,7 @@ are permissive; none is copyleft-only.
 ### Solidity contracts
 `falcon-pl-rs/crates/fd-pl/scripts/*.sol` and
 `archive/dag-python/contracts/evm/*.sol` carry `SPDX-License-Identifier: MIT`
-headers. They have been left unchanged pending a decision by BEARTEC.
+headers. They have been left unchanged pending a decision by the copyright holder.
 
 ### Submodule
 `falcon-dag-rs` is a git submodule (gitlink) and is not covered by this notice.

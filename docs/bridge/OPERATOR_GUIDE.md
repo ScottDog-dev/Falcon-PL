@@ -9,7 +9,7 @@ Every operator kit (`fpl-operatord`):
 4. **Enforces pre-claim quorum cross-check** before funding any peg-out or kickoff; and
 5. **Publishes a read-only JSON status feed** (`/status`, `/health`, `/feed`).
 
-Falcon PL / BEARTEC holds **no BTC and no operator keys**: your funds, your keys, and your machine remain under your sole control.
+Falcon PL holds **no BTC and no operator keys**: your funds, your keys, and your machine remain under your sole control.
 
 ## Requirements
 

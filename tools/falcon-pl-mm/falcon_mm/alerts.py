@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+# Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 """#node-alerts posts. The webhook URL is never logged or included in exceptions."""
 from __future__ import annotations
 

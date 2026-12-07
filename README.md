@@ -80,5 +80,5 @@ Key binaries: `falcon-pl-node`, `falcon-pl-ctl`, `falcon-pl-snark`, `falcon-pl-b
 
 ## License
 
-Copyright (c) BEARTEC. All Rights Reserved.  
-Provided under the BEARTEC Public Review & Network Participation License — see [`LICENSE`](LICENSE).
+Copyright (c) Scott Thomas Reynolds. All Rights Reserved.  
+Provided under the terms in [`LICENSE`](LICENSE) (all rights reserved).

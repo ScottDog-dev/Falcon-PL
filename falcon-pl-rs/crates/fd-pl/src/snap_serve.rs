@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Server-side snapshot serve governor (2.11.23). Node-local networking only:
 //! no wire format, state, or consensus effect.
 //!

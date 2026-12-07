@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! v2.11.6 lean block body: `b64:` tx signatures and no Merkle paths from the
 //! activation height; legacy bodies unchanged below it and still valid above.
 

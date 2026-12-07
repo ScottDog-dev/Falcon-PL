@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Groth16 setup / prove / verify over BN254, plus Solidity calldata export.
 
 use crate::circuit::FplLcCircuit;

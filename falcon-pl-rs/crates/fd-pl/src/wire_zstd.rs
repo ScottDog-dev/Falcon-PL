@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Per-connection zstd stream on the p2p wire (`zstd-stream-v1`).
 //!
 //! Negotiation: a node with zstd enabled (the default; `FPL_WIRE_ZSTD=0`

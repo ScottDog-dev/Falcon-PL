@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Phase C.1: verifier-split trace + Disprove taptree.
 
 use fd_pl_bitvm2::abi::test_vk_hash;
