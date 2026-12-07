@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! BitVM2 bridge operator registry + emissions reward (live on 2300 from the bridge height 692,000).
 //!
 //! Model (Scott, 2026-10-18): outside operators front BTC withdrawals with

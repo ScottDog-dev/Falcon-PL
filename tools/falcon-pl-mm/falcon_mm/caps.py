@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+# Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 """Per-pair pause and daily caps (Europe/London calendar day)."""
 from __future__ import annotations
 

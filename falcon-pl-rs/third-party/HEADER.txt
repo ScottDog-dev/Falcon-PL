@@ -1,25 +1,26 @@
 THIRD-PARTY NOTICES: Falcon PL
 ==============================
 
-Falcon PL is Copyright (c) 2026 BEARTEC LTD. All rights reserved. See LICENSE.
+Falcon PL is Copyright (c) 2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 
 The Falcon PL binaries (falcon-pl-node, falcon-pl-ctl, fpl-gateway, fpl-operator)
-are built from BEARTEC LTD code and the open-source components listed below.
+are built from code written by Scott Thomas Reynolds and the open-source components listed below.
 Each component is used under the licence shown and keeps its own copyright
 notice. Where a crate offers a choice of licences (for example "MIT OR
-Apache-2.0"), the licence shown is the one under which BEARTEC LTD uses it.
+Apache-2.0"), the licence shown is the one under which Falcon PL uses it.
 
 This file is generated from the Cargo.lock files by
 falcon-pl-rs/scripts/generate-third-party-notices.sh (cargo-about). It must be
 included with every future Falcon PL release and operator kit. Releases that
 were already published have not been changed.
 
-Acknowledgements
-----------------
-BEARTEC LTD acknowledges OpenZeppelin (https://github.com/OpenZeppelin),
-rukafe0x and ZKNox. Their work was used only in a separate, unrelated
-Starknet/Falcon Challenge experiment; it is not included in Falcon PL
-production builds.
+Other projects named for the avoidance of doubt
+-----------------------------------------------
+Falcon PL is not built on, and does not include, work by OpenZeppelin
+(https://github.com/OpenZeppelin), rukafe0x or ZKNox. Their published work was
+used only in a separate, unrelated Starknet/Falcon Challenge gas experiment,
+in a different repository. None of that code or research is part of Falcon PL,
+its production builds or its releases.
 
 Not covered by the generated list below:
   * BitVM (https://github.com/BitVM/BitVM, MIT) is fetched at build time by

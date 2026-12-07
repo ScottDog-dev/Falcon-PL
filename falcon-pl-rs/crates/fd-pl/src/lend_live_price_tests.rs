@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Lend reward weighting at the live pool price
 //! (`lend_live_price_from_height`). Before the height: stored market price,
 //! unchanged bytes. From it: deepest FPL pool spot (the borrow/LTV source),

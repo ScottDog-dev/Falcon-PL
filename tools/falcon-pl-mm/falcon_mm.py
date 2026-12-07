@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+# Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 """falcon-mm entrypoint. Usage: falcon_mm.py /etc/falcon-mm/config.json [--once]"""
 from __future__ import annotations
 

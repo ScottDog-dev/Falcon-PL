@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+# Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 """Rebalance inventory: our wallets first, then small capped AMM swaps.
 
 AMM swaps are capped at amm_max_pool_frac of the input-side pool reserve

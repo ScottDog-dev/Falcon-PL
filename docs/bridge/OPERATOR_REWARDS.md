@@ -9,7 +9,7 @@ The Bitcoin Testnet4 (`BTC4`) BitVM2 bridge is maintained by an open network of 
 2. **Watching & Challenging:** Monitoring all operators' claims against the Falcon PL ledger, cross-checking withdrawal bindings with peers before anyone fronts BTC, and challenging/disproving invalid claims on Bitcoin Testnet4. Each live heartbeat slot earns 1 watch unit; a confirmed on-chain Disprove earns bonus watch units (`disprove_watch_units = 336`) plus a **50% bounty** from the slashed operator's FPL bond.
 3. **Fronting Payouts:** Fronting `BTC4` withdrawals directly from the operator's own Bitcoin wallet and claiming reimbursement from the presigned BitVM2 deposit graph (`KickOff1 → Take1` or `Challenge → Assert → Take2`).
 
-Falcon PL / BEARTEC holds no BTC and no operator keys. Operator keys remain on the operator's machine.
+Falcon PL holds no BTC and no operator keys. Operator keys remain on the operator's machine.
 
 ## Qualification & Bonding Rules (Preset B — Live)
 

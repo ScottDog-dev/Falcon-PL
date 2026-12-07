@@ -15,7 +15,7 @@ exclude = ["tools/bitvm-c1b-export", "vendor/BitVM", "vendor/BitVM/*"]
 version = "2.11.26"
 edition = "2021"
 license = "LicenseRef-All-Rights-Reserved"
-authors = ["BEARTEC"]
+authors = ["Scott Thomas Reynolds"]
 # Product: Falcon PL (FPL) — Participation Ledger / Falcon Consensus
 repository = "https://github.com/beartec-jpg/Falcon-PL"
 

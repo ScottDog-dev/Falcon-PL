@@ -31,4 +31,4 @@ cargo test -p fd-pl-graph
 
 ## License & Copyright
 
-All code and documentation in this repository are `Copyright (c) BEARTEC. All Rights Reserved.` (see [`LICENSE`](LICENSE)). By submitting a pull request or patch to this repository, you agree that BEARTEC may use, modify, incorporate, and distribute your contribution as part of Falcon PL under BEARTEC's copyright and license terms.
+All code and documentation in this repository are `Copyright (c) Scott Thomas Reynolds. All Rights Reserved.` (see [`LICENSE`](LICENSE)). By submitting a pull request or patch to this repository, you agree that Scott Thomas Reynolds may use, modify, incorporate, and distribute your contribution as part of Falcon PL under his copyright and license terms.

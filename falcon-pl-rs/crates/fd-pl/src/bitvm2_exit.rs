@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! BitVM2 BTC exit mode (Phase D) — operator-fronting + Groth16 Claim.
 
 use serde::{Deserialize, Serialize};

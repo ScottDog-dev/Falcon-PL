@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! 2.11.13 bridge slim: before/after numbers on real-size bridge state.
 //!
 //! `cargo run --release --example slim_bench -- <join snapshot.json> [out_dir]`

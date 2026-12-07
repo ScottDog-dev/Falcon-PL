@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! BTC4 most-work rail + testnet4 header checks (`btc4_most_work_from_height`).
 //!
 //! The regression test replays the 2026-11-17 stall with the **real**

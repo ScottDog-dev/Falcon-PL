@@ -1,4 +1,4 @@
-// Copyright (c) 2025-2026 BEARTEC. All rights reserved. See LICENSE.
+// Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 //! Multi-chain links v2: per-chain address format checks for known chain ids
 //! (consensus from [`crate::params_v2::external_addrs_v2_from_height`]).
 //!
