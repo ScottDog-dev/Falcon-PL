@@ -10,7 +10,7 @@ drain it.
 
 ## The rule from the activation height
 `TESTNET_2300_KEY_BIND_FROM_HEIGHT = 571000` (open height `tip + 1 >= H`,
-public testnet 2300, Falcon512 only; other networks unchanged). Before H the
+Falcon testnet, Falcon512 only; other networks unchanged). Before H the
 behaviour is byte-for-byte the same as 2.9.64.
 
 From H a tx may bind the **first** key of an account only if one of these holds:

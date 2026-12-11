@@ -1,6 +1,6 @@
 # Producing and publishing `BITVM2_WITHDRAW_VK_HEX` (public Groth16 setup)
 
-> **Testnet 2300 keys exist (2026-10-19)**: Falcon's logged single-operator setup for both
+> **Falcon testnet keys exist (2026-10-19)**: Falcon's logged single-operator setup for both
 > circuits (Hermez 2^18, beacon = mainnet block 972174). See `docs/bridge/ceremony/testnet-vk-2026-10-19/`.
 > v1 VK sha256 `4a1cabbc…4763` is now `BITVM2_WITHDRAW_VK_HEX` (inert until the bridge height);
 > v3 `vk.bin` sha256 `c6d3509b…7843`. Mainnet still needs the multi-party ceremony below.

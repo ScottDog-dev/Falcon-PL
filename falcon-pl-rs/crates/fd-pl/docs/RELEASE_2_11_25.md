@@ -1,6 +1,6 @@
 # Falcon PL 2.11.25
 
-Recovery release for the 3 Dec 2026 split at 1,147,890 on 2300 (#76), plus the joiner chunk re-serve and ledger catch-up fixes (#75). **Consensus-relevant acceptance change, no activation height, no wire / state / `params_v2` change; block production unchanged.** Mixed 2.11.24 / 2.11.25 seats are fine (rolling upgrade); 2.11.24 seats stuck in a redraw round on a certified base-round block need 2.11.25 to recover.
+Recovery release for the 3 Dec 2026 split at 1,147,890 on Falcon testnet (#76), plus the joiner chunk re-serve and ledger catch-up fixes (#75). **Consensus-relevant acceptance change, no activation height, no wire / state / `params_v2` change; block production unchanged.** Mixed 2.11.24 / 2.11.25 seats are fine (rolling upgrade); 2.11.24 seats stuck in a redraw round on a certified base-round block need 2.11.25 to recover.
 
 ## Why
 After the office power cut the chain split: v1, v3 and scottdog committed 1,147,890 (285664c0, packed in base round 2), while six seats in committee-redraw round 6 refused it (`packer .. not in tip-fixed committee`, `v4 current_committee mismatch`) even though four redraw-committee seats had certified it with round-6 OKs.

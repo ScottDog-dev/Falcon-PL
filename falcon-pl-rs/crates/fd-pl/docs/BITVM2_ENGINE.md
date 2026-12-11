@@ -1,6 +1,6 @@
 # Falcon PL — BitVM2 Engine (`fd-pl-bitvm2` & `BTC4` Live Integration)
 
-**Status:** **LIVE on Testnet 2300 (`BTC4` / Bitcoin Testnet4) since height `692,000`** (`TESTNET_2300_BRIDGE_FROM_HEIGHT = 692_000`, `TESTNET_2300_BITVM2_M1_FROM_HEIGHT = 692_000`, `5,000 FPL` operator bond, `Bitvm2AttestV2`).  
+**Status:** **LIVE on Falcon testnet (`BTC4` / Bitcoin Testnet4) since height `692,000`** (`TESTNET_2300_BRIDGE_FROM_HEIGHT = 692_000`, `TESTNET_2300_BITVM2_M1_FROM_HEIGHT = 692_000`, `5,000 FPL` operator bond, `Bitvm2AttestV2`).  
 **Companion Docs:** [BRIDGES_2300_STATUS.md](BRIDGES_2300_STATUS.md), [docs/bridge/BRIDGE_INTEGRATION.md](../../../../docs/bridge/BRIDGE_INTEGRATION.md), [docs/bridge/OPERATOR_GUIDE.md](../../../../docs/bridge/OPERATOR_GUIDE.md), and [docs/bridge/OPERATOR_REWARDS.md](../../../../docs/bridge/OPERATOR_REWARDS.md).  
 **Legacy Testnet3 (`BTC`):** Frozen since 16 Oct 2026 ([BTC_POOL_FREEZE_2026-10-16.md](BTC_POOL_FREEZE_2026-10-16.md)).
 
@@ -73,7 +73,7 @@ Operator posts BitVM2 Claim:
 | **Operator** | Permissioned set (start: ops + bonded seats) | Front BTC; post Claim; respond to Assert if challenged |
 | **Challenger** | **Anyone** (permissionless) | Recompute `f`; Challenge bad Claims; Disprove faulty Assert |
 | **Setup signers** | Committee of `n` (start: bonded FPL seats + ops) | One-time presign of dispute tx graph for an instance; **1-of-n honest** assumed (no covenants on Bitcoin yet) |
-| **FPL** | Network 2300 | Source of burns / `claim_root` / finalized headers — **witness for the SNARK**, not the Bitcoin spend key |
+| **FPL** | Falcon testnet | Source of burns / `claim_root` / finalized headers — **witness for the SNARK**, not the Bitcoin spend key |
 
 ---
 
@@ -81,7 +81,7 @@ Operator posts BitVM2 Claim:
 
 Circuit proves (informally):
 
-> There exists a valid Falcon PL withdraw note such that `amount` and Bitcoin `dest` match the operator’s peg-out payment, the note is in a finalized `claim_root` at height `H` on network 2300, and the note is not double-spent under FPL rules.
+> There exists a valid Falcon PL withdraw note such that `amount` and Bitcoin `dest` match the operator’s peg-out payment, the note is in a finalized `claim_root` at height `H` on Falcon testnet, and the note is not double-spent under FPL rules.
 
 ### 5.1 Public inputs (ABI — freeze for Phase B)
 
@@ -127,7 +127,7 @@ peg-out txid unused by any other claim. The Groth16 proof must verify under the 
 **VK.** Pre-M1 verification ran a fresh random setup per call, so no proof could ever verify
 and Disprove fired on any failing submission. M1 verifies with a single fixed VK and Disprove
 re-verifies the *stored* proof. The VK must come from a multi-party ceremony; a single-party
-setup lets its holder forge attestations (i.e. it would be custody). On Testnet 2300, `BITVM2_WITHDRAW_VK_HEX` is pinned to the ceremony verifying key (`sha256 = 4a1cabbc…4763`) and activated at height `692,000` (`TESTNET_2300_BITVM2_M1_FROM_HEIGHT = 692_000`). `setup_from_seed` is restricted to dev/test.
+setup lets its holder forge attestations (i.e. it would be custody). On Falcon testnet, `BITVM2_WITHDRAW_VK_HEX` is pinned to the ceremony verifying key (`sha256 = 4a1cabbc…4763`) and activated at height `692,000` (`TESTNET_2300_BITVM2_M1_FROM_HEIGHT = 692_000`). `setup_from_seed` is restricted to dev/test.
 
 This is not a non-custodial claim: the peg-in pool remains custodial and frozen (see
 `BTC_POOL_FREEZE_2026-10-16.md`).

@@ -32,7 +32,7 @@ In `_lcInputs` order:
 
 `keyRoot` is the MiMC Merkle root of packed Falcon-512 public keys (512 coefficients, 16 per BN254 `Fr` word, MiMC-folded).
 
-The circuit verifies **PQClean Falcon-512** (the exact signature scheme Testnet 2300 validators sign consensus QCs with):
+The circuit verifies **PQClean Falcon-512** (the exact signature scheme Falcon testnet validators sign consensus QCs with):
 
 1. SHAKE256 `HashToPoint-CT` (`nonce || statement`) — full FIPS 202 sponge.
 2. `s1 = c − s2·h` in `Z_q[x]/(x^n+1)` with `n=512`, `q=12289`.

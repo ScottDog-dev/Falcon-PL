@@ -1,6 +1,6 @@
-# Run a Falcon PL Node (Public Testnet 2300 — `v2.10.0`)
+# Run a Falcon PL Node (Falcon testnet — `v2.10.0`)
 
-Status: **Observer, Watcher & Validator onboarding are OPEN** on public testnet **2300** (`v2.10.0`, height `692,000+`, `VALIDATOR_ONBOARDING=open`).
+Status: **Observer, Watcher & Validator onboarding are OPEN** on **Falcon testnet** (`v2.10.0`, height `692,000+`, `VALIDATOR_ONBOARDING=open`).
 - **Validator bond:** `50,000 FPL` minimum (`bond-v2` with proof-of-possession + admission key approval)
 - **Watcher bond / stake:** `1,000 FPL` minimum
 - **`BTC4` BitVM2 Operator bond:** `5,000 FPL` minimum (see [`docs/bridge/OPERATOR_GUIDE.md`](bridge/OPERATOR_GUIDE.md))
@@ -96,7 +96,7 @@ Seats do not relay other seats' consensus votes or proposals. Every validator di
 - **Transaction Fees (every block):**
   - **30%** of block transaction fees go immediately to the **proposer** (credited to the proposer seat's reward bucket / payout account).
   - **70%** enters the **epoch fee pool** (distributed alongside epoch emissions).
-- **Epoch Emissions (every 7-day epoch = `10,000` blocks on 2300, `0.30%` of remaining treasury):**
+- **Epoch Emissions (every 7-day epoch = `10,000` blocks on Falcon testnet, `0.30%` of remaining treasury):**
   - **5% off the top** is carved for active **`BTC4` BitVM2 bridge operators** (`OPERATOR_SHARE_BPS = 500`, active since height `692,000`; see [`docs/bridge/OPERATOR_REWARDS.md`](bridge/OPERATOR_REWARDS.md)).
   - The remaining **95%** splits **55% Validators / 5% Watchers / 20% AMM LPs / 20% Lending LPs** (effective total across all emission: **5% `BTC4` operators / 52.25% validators / 4.75% watchers / 19% AMM / 19% lending**).
 

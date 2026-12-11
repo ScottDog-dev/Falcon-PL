@@ -2,7 +2,7 @@
 
 Verified by unit tests (`emission_matrix_sectors_and_caps`, `rewards_v2`, and `operator_registry` tests in `crates/fd-pl`).
 
-## 1. Live Testnet 2300 Reward Rules (`692,000+`)
+## 1. Live Falcon testnet Reward Rules (`692,000+`)
 
 ### Block Transaction Fees (Every Block, `420,000+`)
 - **30% Proposer Share:** Credited immediately at block commit to the proposer seat's reward bucket (`seat_claimable` or configured `SetSeatPayout` account).

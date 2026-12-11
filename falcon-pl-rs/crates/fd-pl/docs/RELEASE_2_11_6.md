@@ -1,7 +1,7 @@
-# Falcon PL 2.11.6: lean block body encoding at 923,200 (testnet 2300)
+# Falcon PL 2.11.6: lean block body encoding at 923,200 (Falcon testnet)
 
 Consensus change **gated by `TESTNET_2300_LEAN_BODY_FROM_HEIGHT` = 923,200**
-(testnet 2300). Below 923,200 every body is written and checked exactly as in
+(Falcon testnet). Below 923,200 every body is written and checked exactly as in
 2.11.5, so 2.11.5 and 2.11.6 seats interoperate until then. **Every seat must
 run 2.11.6 before 923,200**: from that height packers write lean bodies and a
 2.11.5 (or older) node rejects them.
@@ -18,7 +18,7 @@ run 2.11.6 before 923,200**: from that height packers write lean bodies and a
   and `packer_public_key` are untouched. Mempool and tx gossip stay hex.
 * Legacy bodies stay valid at every height; a lean signature below the height,
   a non-canonical b64 signature, or a partial path set is rejected.
-* Measured on 300 real testnet 2300 bodies (h 887,811–888,110): 14,408,586 B →
+* Measured on 300 real Falcon testnet bodies (h 887,811–888,110): 14,408,586 B →
   10,223,063 B (71.0%, −29.0%), all valid before and after activation.
 
 RPC / explorer / walletd consumers will see `b64:` tx signatures in blocks at

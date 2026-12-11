@@ -24,7 +24,7 @@ cargo test -p fd-pl-bitvm2
 cargo test -p fd-pl-graph
 ```
 
-## Running a Node or Bridge Operator on Testnet 2300
+## Running a Node or Bridge Operator on Falcon testnet
 
 - **Lite node, watcher, or validator:** See [`docs/PUBLIC_NODE.md`](docs/PUBLIC_NODE.md) and [`docs/SEAT_PAYOUT.md`](docs/SEAT_PAYOUT.md).
 - **Bitcoin Testnet4 (`BTC4`) BitVM2 operator:** See [`docs/bridge/OPERATOR_GUIDE.md`](docs/bridge/OPERATOR_GUIDE.md) and [`docs/bridge/OPERATOR_REWARDS.md`](docs/bridge/OPERATOR_REWARDS.md).

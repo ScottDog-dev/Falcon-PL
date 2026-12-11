@@ -1,4 +1,4 @@
-> **HISTORICAL.** This file is not the live Falcon PL **2300** dest-lock specification.
+> **HISTORICAL.** This file is not the live **Falcon testnet** dest-lock specification.
 > Current: [BRIDGES_2300_STATUS.md](BRIDGES_2300_STATUS.md) and [README.md](README.md).
 > Falcon Ledger **1001** lock-mint is shut down.
 
@@ -12,7 +12,7 @@
 | **Ticker** | FPL |
 | **Consensus** | Falcon Consensus |
 | **Signatures** | Falcon-512 (NIST PQC) |
-| **This cut** | **2.9.30** · pre-public beta **network_id 2300** |
+| **This cut** | **2.9.30** · pre-public beta **Falcon testnet (chain ID 2300)** |
 | **Not** | Falcon Ledger / qXRP (RPCA) · XRPL fork · DAG · mainnet |
 
 This is an implementation history with **measured** numbers. It is not a security proof and not a marketing sheet. Sources: [IDENTITY.md](IDENTITY.md), [POC.md](POC.md), [HARDWARE.md](HARDWARE.md), [FEATURES_AND_TOKENOMICS.md](FEATURES_AND_TOKENOMICS.md), 2200 private soak, 2300 multi-host beta.
@@ -94,7 +94,7 @@ Condensed. Full change control is [AMENDMENTS.md](AMENDMENTS.md).
 | **2.9.29** | `WatcherHeartbeat` — presence slot only, zero work. |
 | **2.9.30** | `WatcherCredit` disabled. Native `CreditAsset` admin-only. Public mint = epoch only. |
 
-Private soak lived on **network_id 2200**. Public-params beta is a **new genesis 2300**. We do not flip 2200.
+Private soak lived on **network_id 2200**. Public-params beta is a **new genesis, Falcon testnet (chain ID 2300)**. We do not flip 2200.
 
 ---
 
@@ -119,7 +119,7 @@ Core seats stayed on **one tip, one hash**. What looked like “the network is b
 
 Skip-QC of a **live** lagging packer worked (v12 skipped, another seat packed) when the committee at the tip still had votes. An **offline** packer plus two hubs off the tip is a communication / seating problem, not a fork.
 
-**Honest line for outsiders:** we never finished the 2200 era with a split history on the core. We did spend days on **catch-up and iron**. That is why 2300 seats are: archive + hubs on big boxes, **one val on the 2-core droplet**.
+**Honest line for outsiders:** we never finished the 2200 era with a split history on the core. We did spend days on **catch-up and iron**. That is why Falcon testnet seats are: archive + hubs on big boxes, **one val on the 2-core droplet**.
 
 ### 5.2 Catch-up as product
 
@@ -129,7 +129,7 @@ A new or lagging val:
 2. Then **certified residual** (NeedLedgers). Catch-up applies without per-tx Falcon verify; live pack still verifies.  
 3. Light val keeps **128** ledgers in RAM.
 
-Measured: droplet v5 on 2300 **0 → 262** in a few seconds, then voted live.
+Measured: droplet v5 on Falcon testnet **0 → 262** in a few seconds, then voted live.
 
 ---
 
@@ -185,12 +185,12 @@ tps_verify ≈  1000 / V_ms     if one core verifies the body sequentially
 
 **Do not say “we are 640 TPS.”** That is a full-ledger, fast-QC *if*. We **did** submit **500 TPS** with 0 errors. We **did** choose **25 TPS** on the 11-val 2200 soak to prove agree + catch-up, not to max the meter.
 
-### 6.4 2200 / 2300 soaks (later, heavier product)
+### 6.4 2200 / Falcon testnet soaks (later, heavier product)
 
 | Run | Rate | Point |
 |-----|------|--------|
 | 2200 11-val Falcon-512 | **25 TPS** intentional | Agree + join-snap + role binaries. ~6–10 ledgers/s then cool. |
-| 2300 pre-public beta | **1 tx / 3 s** | Public params (7d epoch). Keep tip alive. Not a max. |
+| Falcon testnet pre-public beta | **1 tx / 3 s** | Public params (7d epoch). Keep tip alive. Not a max. |
 
 25 TPS on 11 Falcon-512 vals is **not** slower than the old 30 TPS wall in any interesting way — it is a **chosen** soak. The engine already cleared **500**.
 
@@ -205,16 +205,16 @@ tps_verify ≈  1000 / V_ms     if one core verifies the body sequentially
 
 ## 7. Money and watchers (implementation, not slideware)
 
-- **Emission:** 30 bps of remaining treasury per **claimable** epoch. 7-day epoch on 2300. Epochs 1–7 emit **0**.  
+- **Emission:** 30 bps of remaining treasury per **claimable** epoch. 7-day epoch on Falcon testnet. Epochs 1–7 emit **0**.  
 - **Watcher:** `weight = work × (slots / 168)`. Heartbeat fills a slot. **Work = accepted rail header / deposit only.** `WatcherCredit` is **disabled** (2.9.30).  
 - **CreditAsset** native mint is **admin-only**. Public mint = epoch.  
-- On the 30 s 2200 soak we proved the loop: 168 rail headers × presence → **1 FPL** claim (treasury already crushed by 30 s emits). On 2300 that payday waits until epoch 8.
+- On the 30 s 2200 soak we proved the loop: 168 rail headers × presence → **1 FPL** claim (treasury already crushed by 30 s emits). On Falcon testnet that payday waits until epoch 8.
 
 ---
 
 ## 8. Where we are (2026-08-15)
 
-**One chain: 2300 pre-public beta.** 2200 is stopped (snaps kept, id never flipped).
+**One chain: Falcon testnet pre-public beta.** 2200 is stopped (snaps kept, id never flipped).
 
 | Seat | Host | Role |
 |------|------|------|
@@ -251,8 +251,8 @@ A new paper should be **short and honest**:
 2. Falcon Consensus in one page.  
 3. Table: 30 TPS API wall vs **500 TPS keep-up (16.7× / +1,567%)**.  
 4. 2200 lesson: lag ≠ fork; one val per 2-core.  
-5. 2300 is a **pre-public beta**, not mainnet, not a BFT theorem.
+5. Falcon testnet is a **pre-public beta**, not mainnet, not a BFT theorem.
 
 Do **not** write a new paper that claims 640 TPS, 7-day watcher payday already paid, or “we never had consensus bugs.” Early 2.9 **did** have fork *classes*; they were **fixed**; the long soak after that did not fork.
 
-Soak 2300. Write the paper when you are ready to put a URL in front of strangers.
+Soak Falcon testnet. Write the paper when you are ready to put a URL in front of strangers.

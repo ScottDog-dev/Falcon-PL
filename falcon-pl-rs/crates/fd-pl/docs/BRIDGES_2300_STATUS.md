@@ -1,6 +1,6 @@
-# Falcon PL 2300 — Live Bridges Status (`v2.9.81`, Height `692,000+`)
+# Falcon testnet — Live Bridges Status (`v2.9.81`, Height `692,000+`)
 
-**Live product version:** **`2.9.81`** on public testnet **2300** (height **`692,000+`**). Testnet — auditable in-repo, not an external audit report.
+**Live product version:** **`2.9.81`** on **Falcon testnet** (height **`692,000+`**). Testnet — auditable in-repo, not an external audit report.
 
 Each height, the deterministic committee lottery selects 6 bonded validator seats; the tip advances on **4-of-6 Falcon-512 Quorum Certificates (QC)**.
 

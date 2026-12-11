@@ -1,4 +1,4 @@
-# Falcon PL 2.11.15: 400-tx blocks and a fast mempool head check (testnet 2300)
+# Falcon PL 2.11.15: 400-tx blocks and a fast mempool head check (Falcon testnet)
 
 **No activation height. No consensus change. Rolling-upgrade compatible with 2.11.14.**
 Local pack / mempool policy and the seat default for `--max-txs` only. The block

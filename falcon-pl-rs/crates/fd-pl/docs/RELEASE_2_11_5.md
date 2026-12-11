@@ -1,7 +1,7 @@
 # Falcon PL 2.11.5: BTC4 most-work header rail + testnet4 header checks
 
 Consensus change **gated by `TESTNET_2300_BTC4_MOST_WORK_HEIGHT` = 930,000**
-(testnet 2300). Below 930,000 state is byte-identical to 2.11.4, so 2.11.4
+(Falcon testnet). Below 930,000 state is byte-identical to 2.11.4, so 2.11.4
 and 2.11.5 seats interoperate until then. **Every seat must run 2.11.5 before
 930,000**; a 2.11.4 seat diverges at the first BTC4 header the new rules
 handle differently. Roll one seat at a time, v1 last.

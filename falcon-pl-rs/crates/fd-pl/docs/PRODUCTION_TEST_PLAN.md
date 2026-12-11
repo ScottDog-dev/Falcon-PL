@@ -1,6 +1,6 @@
 # Falcon PL — production readiness test & improvement plan
 
-**Network:** public testnet 2300 (Falcon-512)  
+**Network:** Falcon testnet (Falcon-512)  
 **Code:** `falcon-pl-rs/crates/fd-pl` (scripts: `scripts/pl-prod-chaos-harness.sh`, `scripts/pl-prod-soak-check.py`)  
 **Consensus doc:** `crates/fd-pl/docs/CONSENSUS_ROUNDS_v2.10.md`  
 **Live as of 2026-10-05:** tip ~370427, Phase 2 on from **H=369998**, committee v1/v3/v6/v10/v11/v13 (v12 jailed), product `2.9.46`  
@@ -20,7 +20,7 @@ Take Falcon PL from “mostly works on a quiet testnet” to **production standa
 4. **Upgrade discipline** — Phase-style flags and binary rollouts are rehearsed locally before touching live seats.
 5. **Bridge/wallet continuity** — bridge-out burns resume cleanly after stalls; catch-up never blocked by stale `bridge.json`.
 
-**Definition of “production standard” (exit criteria)** — all must hold for ≥14 days on 2300 *and* in the local 6-seat harness:
+**Definition of “production standard” (exit criteria)** — all must hold for ≥14 days on Falcon testnet *and* in the local 6-seat harness:
 
 | # | Criterion | Pass |
 |---|-----------|------|
@@ -76,7 +76,7 @@ Take Falcon PL from “mostly works on a quiet testnet” to **production standa
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ L4  Chaos on live 2300 (Scott-approved only)                │
+│ L4  Chaos on live Falcon testnet (Scott-approved only)                │
 │     kill one seat, lag inject, config skew — never default  │
 ├─────────────────────────────────────────────────────────────┤
 │ L3  Live soak (read-only) — pl-prod-soak-check.py           │
@@ -94,7 +94,7 @@ Take Falcon PL from “mostly works on a quiet testnet” to **production standa
 |-------|---------|---------|------|
 | L1 | `cargo test -p fd-pl --lib` | ~1–3 min | Every PR |
 | L2 | `scripts/pl-prod-chaos-harness.sh` | ~5–15 min | Every consensus PR + nightly |
-| L3 | `scripts/pl-prod-soak-check.py` | continuous / cron | Always on 2300 |
+| L3 | `scripts/pl-prod-soak-check.py` | continuous / cron | Always on Falcon testnet |
 | L4 | Manual runbook | as needed | After L1–L3 green |
 
 Existing scripts to **reuse**, not replace: `pl-multi.sh`, `pl-adversarial-local.sh`, `pl-private-fleet-v22.sh`, `pl-start-*-soak.sh`, `pl-6h-endurance.py`, archive `failure_matrix.sh` / `multinode_smoke.sh`.
@@ -120,7 +120,7 @@ Exit code 0 = all selected scenarios pass.
 
 ## 5. Ordered backlog (bugs / gaps → fixes)
 
-Priority = (production impact × likelihood) / effort. Items already mitigated on 2300 noted.
+Priority = (production impact × likelihood) / effort. Items already mitigated on Falcon testnet noted.
 
 | Pri | Item | Status | Next action |
 |-----|------|--------|-------------|

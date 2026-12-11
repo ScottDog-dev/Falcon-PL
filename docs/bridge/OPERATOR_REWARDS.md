@@ -1,6 +1,6 @@
 # BitVM2 Operator Registry & Emissions Reward (`v2.9.81`, Active Since Height `692,000`)
 
-**Status:** **LIVE on Testnet 2300 since height `692,000`** (`TESTNET_2300_BRIDGE_FROM_HEIGHT = 692_000`, `TESTNET_2300_OPERATOR_REWARDS_FROM_HEIGHT = 692_000`). See [BRIDGE_INTEGRATION.md](BRIDGE_INTEGRATION.md) for ledger transaction types and slashing verification.
+**Status:** **LIVE on Falcon testnet since height `692,000`** (`TESTNET_2300_BRIDGE_FROM_HEIGHT = 692_000`, `TESTNET_2300_OPERATOR_REWARDS_FROM_HEIGHT = 692_000`). See [BRIDGE_INTEGRATION.md](BRIDGE_INTEGRATION.md) for ledger transaction types and slashing verification.
 
 ## Operator Network Duties
 

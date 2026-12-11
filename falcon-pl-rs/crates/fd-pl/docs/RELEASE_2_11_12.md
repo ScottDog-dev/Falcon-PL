@@ -1,4 +1,4 @@
-# Falcon PL 2.11.12: packer self-pass and gap-fill (testnet 2300)
+# Falcon PL 2.11.12: packer self-pass and gap-fill (Falcon testnet)
 
 **No activation height. No consensus change. Rolling-upgrade compatible with 2.11.11.**
 4-of-6 commit QC and the packer lottery are unchanged. `missed_turns` is still
@@ -43,7 +43,7 @@ Exact `--hubs` / `--hub` diffs vs 2.11.11 `node.args` (30 Oct):
 
 * **v1** (already `--hub`): `--hubs 100.115.112.95:19303` → `--hubs 100.115.112.95:19303,100.108.39.55:19312,100.106.108.37:19313`
 * **v3** (already `--hub`): `--hubs 100.95.77.59:19301,100.115.112.95:19303` → add `,100.108.39.55:19312,100.106.108.37:19313`
-* **v6, v10, v11, scottdog** (not hubs): same `--hubs` expansion as v3. **v11 is not adopted** (`falcon-pl-v11.service` still starts `falcon-pl-val` from the 2300 tree); change its unit and restart only after the adopted seats on that host are healthy.
+* **v6, v10, v11, scottdog** (not hubs): same `--hubs` expansion as v3. **v11 is not adopted** (`falcon-pl-v11.service` still starts `falcon-pl-val` from the Falcon testnet tree); change its unit and restart only after the adopted seats on that host are healthy.
 * **v12, v13**: add `--hub` (keep `--join`); expand `--hubs` the same way.
 
 ## Follow-as-work

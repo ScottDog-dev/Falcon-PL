@@ -1,4 +1,4 @@
-# Falcon PL 2.11.7: lean tx gossip + opt-in zstd peer stream (testnet 2300)
+# Falcon PL 2.11.7: lean tx gossip + opt-in zstd peer stream (Falcon testnet)
 
 **No activation height. No consensus change.** Both features are negotiated
 per peer connection through Hello `capabilities`, with plain legacy fallback,
@@ -30,7 +30,7 @@ lean rule from 923,200).
 * Bounded: 128 KiB window, frames ≤ 8 MiB, decoded output ≤ 48 MiB per frame;
   any decode error ends the session (normal redial).
 * Measured (2.11.7 tree, test binaries on the build box):
-  * 128 real lean bodies from testnet 2300 (h 923,463–923,590, 2,542 txs):
+  * 128 real lean bodies from Falcon testnet (h 923,463–923,590, 2,542 txs):
     4,693,074 B → 2,750,530 B (58.6%, −41.4%).
   * 20-tx gossip bundle (txs + header + body + 6 votes): 157,281 B →
     53,263 B (33.9%).

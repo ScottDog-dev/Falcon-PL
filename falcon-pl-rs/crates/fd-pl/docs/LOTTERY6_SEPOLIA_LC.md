@@ -4,7 +4,7 @@
 **Author:** Falcon PL / systems design  
 **Date:** 2026-09-14  
 **Status:** Draft (rev 4 — OQ1 strand + document)  
-**Product:** Falcon PL public testnet 2300  
+**Product:** Falcon PL Falcon testnet  
 **Supersedes:** live `FalconQcBridge` v1 (`fpl-falcon-qc-v1`, immutable `falconKeyRoot`) and live `FalconDestLock` claimer Kickoff
 
 ---
@@ -155,7 +155,7 @@ v1 `submitHeaderWithProofs` allows **height jumps**: parent is checked only when
 
 ```mermaid
 flowchart TB
-  subgraph falcon [Falcon PL 2300]
+  subgraph falcon [Falcon testnet]
     Packer[Lottery packer of H]
     Checkers[5 checkers]
     Tip[Committed ledger H<br/>outer hash opens claim+next-6]
@@ -949,7 +949,7 @@ Feature flags / knobs:
 
 Stages:
 
-1. **Land v4 header + dual-write attestation** on 2300 behind a height gate. Confirm inner/outer hashes and next-6 match across live 6 (v9/v3/v12/v10/v6/v11) and that freeze `schedule_committee` equals sealed next-6.
+1. **Land v4 header + dual-write attestation** on Falcon testnet behind a height gate. Confirm inner/outer hashes and next-6 match across live 6 (v9/v3/v12/v10/v6/v11) and that freeze `schedule_committee` equals sealed next-6.
 2. **Circuit + setup** on a 32G host. v2 `groth16_falcon_one_sig`. Contribute + beacon. Transcript. vk **must** include next leaves and **must not** unconstrained-claim.
 3. **Deploy V2** at `startHeight = S` with `C(S+1)` and `claimRoot@S`. Dust deposit; e2e 3 sequential heights; `openClaim` against S if the leaf is already in `startClaimRoot`.
 4. **Bring up 4 prove hosts.** Watch slope.
@@ -985,7 +985,7 @@ Rollback:
 Only unresolved product forks. Decisions above (including leftover funds) are closed.
 
 1. **Dest-lock residual and v1 QC residual — resolved: strand + document.** Stop new dest-lock deposits. Kickoff only to the user’s signed burn `external_to`. No operator self-dest. Leave residual as stranded testnet funds. Publish v1 QC **0.018 ETH + 8 USDC** as unrecoverable (`<4` frozen-root signers). **Do not** socialize rescue into V2.
-2. **Mainnet Groth16 ceremony:** testnet operator-contribute vs public MPC before any mainnet ETH pool. Not a 2300 blocker. Unresolved.
+2. **Mainnet Groth16 ceremony:** testnet operator-contribute vs public MPC before any mainnet ETH pool. Not a Falcon testnet blocker. Unresolved.
 3. **IVC generation:** separate RFC if 4-host keep-up still misses a product SLA. Not in this PR series. Unresolved.
 
 ---
@@ -1006,7 +1006,7 @@ Only unresolved product forks. Decisions above (including leftover funds) are cl
 - Prior art: `crates/fd-pl/docs/SNARK_LC_2300.md`
 - Live dump: `falcon-pl-ctl --addr 127.0.0.1:19301 status` **2026-09-14T08:09:17Z**; Sepolia `cast call` same minute
 
-Live addresses (2300 / Sepolia, do not reuse as V2):
+Live addresses (Falcon testnet / Sepolia, do not reuse as V2):
 
 - Dest-lock: `0xdBF6855b00B78c047A729A21E13bfE5f4C991C05`
 - Claimer: `0xDb52847EE70cEd3128f49309c3DC65b69d7466f4`
@@ -1085,7 +1085,7 @@ Realistic incremental PRs. Each is reviewable and mergeable without the later on
 
 ### PR 10 — E2E + soak
 
-- **Title:** 2300 Sepolia e2e: sequential 6-rotate, hash opening, no SAMPLE_GAP, no kickoff
+- **Title:** Falcon testnet Sepolia e2e: sequential 6-rotate, hash opening, no SAMPLE_GAP, no kickoff
 - **Files:** `scripts/pl-eth-sepolia-e2e.py`; `pl-bridge-e2e-wait.py`; health SLA
 - **Depends on:** PR 6–8
 - **Description:** Assert `height==tip+1`, committee rotate on join/leave of a 7th seat, `claimRoot` mutation fails opening, no kickoff. Grep-gate `SAMPLE_GAP` as success. Measure lag slope on 4 hosts; file IVC RFC only if keep-up fails — do not reintroduce jumps.

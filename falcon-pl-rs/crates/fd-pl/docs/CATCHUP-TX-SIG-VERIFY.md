@@ -8,7 +8,7 @@ is verified — same as the live accept path.
 
 Merkle-batch bodies (`batch_sig` set) already verify sender signatures in
 `verify_merkle_batch_known` from height `TESTNET_2300_MERKLE_SENDER_SIG_FROM_HEIGHT`
-(520000 on public testnet 2300).
+(520000 on Falcon testnet).
 
 ## Escape hatch (weak boxes)
 

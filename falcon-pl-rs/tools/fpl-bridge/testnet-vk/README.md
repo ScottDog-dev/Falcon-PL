@@ -1,4 +1,4 @@
-# Testnet 2300 verifying keys (setup of 2026-10-19)
+# Falcon testnet verifying keys (setup of 2026-10-19)
 - `v3_vk.bin` (sha256 c6d3509b1e64bc4e22fe73503901070e5b9717c4cd40869ac5fac80401787843): BitVM disprove
   circuit key. Put it in `FPL_PROOF_DIR/vk.bin` (graph building) and `FPL_OP_CHALLENGE_VK_DIR` (watchers)
   for NEW testnet4 graphs only, and only together with every party of those graphs.

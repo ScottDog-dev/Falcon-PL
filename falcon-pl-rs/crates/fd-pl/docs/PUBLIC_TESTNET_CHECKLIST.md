@@ -67,7 +67,7 @@ Do not cut public while v2.6 is still “just testing.”
 32. **Genesis buckets:** 196B keyless treasury, 2B community, 1B faucet, 1B builder — as locked. Record genesis hashes and validator publics.
 33. **≥3 independent hubs**, ≥3 bonded genesis validators (prefer 5), ≥1 RPC, ≥1 snapshot/archival node. Public listen not bound to `0.0.0.0` without a firewall.
 34. **Bootstrap peer list + status/metrics** (tip, peers, epoch, faucet balance, `params_version`).
-35. **Public RPC / faucet / wallet** pointed at FPL 2300 only. Falcon-512 keys. Pay + claim at minimum.
+35. **Public RPC / faucet / wallet** pointed at Falcon testnet only. Falcon-512 keys. Pay + claim at minimum.
 36. **Docs for outsiders:** IDENTITY, this checklist, parameter sheet, endpoints, “not mainnet / not a BFT proof.”
 37. **Retire Falcon Ledger v1 public testnet** (announce, stop FL faucet/relays, archive endpoints). No auto-migrate of FL balances.
 38. **Announce window** with a go-live date. Safety patches may be immediate; Class B money-rule changes get ≥1 epoch notice.
@@ -89,6 +89,6 @@ Leave these off the cut, or ship as off-by-default:
 
 1. Finish **C** on the current private v2.6 soak (you are here).
 2. Land **A** then **B** on private; re-run C (join/exit, payday, adversarial).
-3. Do **D** as a new genesis (2300). Never “flip 2200 public.”
+3. Do **D** as a new genesis (Falcon testnet, chain ID 2300). Never “flip 2200 public.”
 
 A public testnet that skips A is a public griefing target. A public testnet that skips C will freeze on day one. A public testnet that skips D will mix histories and versions.

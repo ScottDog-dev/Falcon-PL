@@ -1,6 +1,6 @@
 # ETH V3 deposits (2.9.61) — mint or refund
 
-V3 peg-ins are gated at `TESTNET_2300_ETH_V3_FROM_HEIGHT = 414_000` (active on Testnet 2300 since 9 Oct 2026, following the Gloas light-client activation at `409,134`; see [ETH_LC_GLOAS.md](ETH_LC_GLOAS.md)):
+V3 peg-ins are gated at `TESTNET_2300_ETH_V3_FROM_HEIGHT = 414_000` (active on Falcon testnet since 9 Oct 2026, following the Gloas light-client activation at `409,134`; see [ETH_LC_GLOAS.md](ETH_LC_GLOAS.md)):
 
 - `TESTNET_2300_ETH_V3_FROM_HEIGHT = 414_000` on network id 2300.
 - `DEFAULT_SEPOLIA_QC_V3_BRIDGE = Some("0xed4ee497f21a9255a59e87535ff2a6097592cfd4")` (`FalconQcBridgeV3` at `0xEd4eE497F21a9255a59e87535FF2A6097592Cfd4`, Groth16 verifier `0xA03005921E1807587B942ab00cC4212650670aA6`). A seat's runtime

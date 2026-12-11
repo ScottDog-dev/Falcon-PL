@@ -1,9 +1,9 @@
-> **LEGACY exit path (live on 2300).** Name is historical.  
+> **LEGACY exit path (live on Falcon testnet).** Name is historical.  
 > This is **watch + dest Kickoff**, not BitVM2. Bitcoin does **not** verify FPL `claim_root`.  
 > Live status: [BRIDGES_2300_STATUS.md](BRIDGES_2300_STATUS.md).  
 > Next engine: [BITVM2_ENGINE.md](BITVM2_ENGINE.md) (design — operator fronting A1).
 
-# Falcon PL 2300 — legacy BTC exit vault (watch co-sign)
+# Falcon testnet — legacy BTC exit vault (watch co-sign)
 
 This document describes the **shipped** pool → dest-lock Kickoff used on testnet today.
 

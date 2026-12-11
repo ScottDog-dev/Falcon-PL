@@ -1,4 +1,4 @@
-# Testnet 2300 throughput: today vs lean encoding vs zstd stream (estimate model)
+# Falcon testnet throughput: today vs lean encoding vs zstd stream (estimate model)
 
 Labels: **[M]** measured, **[E]** estimated (derived from measurements), **[A]** assumed.
 Model script: `throughput_model.py` (same folder). Nothing here was load-tested; brain and the live testnet were not touched.

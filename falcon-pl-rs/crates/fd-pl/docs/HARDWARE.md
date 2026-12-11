@@ -19,7 +19,7 @@ Measured on the private 2200 soak (2.9.26, Falcon-512, 25 tps, ~6 ledgers/s).
 
 Same crate. Do not run `falcon-pl-node` as a public seat without `--role`.
 
-## Rules for public 2300
+## Rules for Falcon testnet
 
 1. **One `falcon-pl-node` per 2-core / 4 GB machine.** Two Falcon-512 verifiers share the cores and lose to a loaded head.
 2. A voting/packing seat must verify **live** ledgers at pack rate. If it cannot, it is a snap-joiner, not a head-chaser.

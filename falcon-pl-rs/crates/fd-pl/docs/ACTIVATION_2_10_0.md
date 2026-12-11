@@ -1,6 +1,6 @@
 # Falcon PL 2.10.0: activation height
 
-Network 2300 switches two consensus changes on at **block height 755,000**
+Falcon testnet switches two consensus changes on at **block height 755,000**
 (`params_v2::TESTNET_2300_V2_10_FROM_HEIGHT`, aliased as
 `TESTNET_2300_EXTERNAL_ADDRS_FROM_HEIGHT` and `TESTNET_2300_EMPTY_BLOCK_FROM_HEIGHT`).
 Height semantics follow the 2.9.80 gates: a ledger at height `A` is validated

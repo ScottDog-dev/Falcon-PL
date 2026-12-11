@@ -1,4 +1,4 @@
-> **HISTORICAL.** This file is not the live Falcon PL **2300** dest-lock specification.
+> **HISTORICAL.** This file is not the live **Falcon testnet** dest-lock specification.
 > Current: [BRIDGES_2300_STATUS.md](BRIDGES_2300_STATUS.md) and [README.md](README.md).
 > Falcon Ledger **1001** lock-mint is shut down.
 
@@ -41,7 +41,7 @@ The list is **correct, complete for first public, and sequenced right**. Confirm
 
 - Finish **C19–C27** on current 2.6 **except** C28 (unsigned-vote reject needs A2).
 - Land **A** as **2.7.0-dev** on private 2200; then **B**; **re-run C** (join/exit, payday, adversarial C28).
-- **D** only as a **new genesis 2300**.
+- **D** only as a **new genesis, Falcon testnet (chain ID 2300)**.
 
 **Out of scope (section E):** real ETH/BNB/XRP/USDC rails, governance, DHT, `lib.rs` split, mainnet branding. Do not let those leak into this cut.
 
@@ -173,7 +173,7 @@ Do **not** start D until this re-soak is green.
 
 ---
 
-### Phase 4 — D Ceremony (public 2300, product 2.7.0)
+### Phase 4 — D Ceremony (Falcon testnet, product 2.7.0)
 
 1. One version everywhere (crate, `PRODUCT_VERSION`, AMD, binaries, status).
 2. Publish `docs/PUBLIC_PARAMS_2.7.md`: soft=3, hard=0.6, pack 1000ms, progress timeout, mempool 50_000, emission 30 bps, 7d epoch, bootstrap epochs 1–7, surviving AMDs.
@@ -181,7 +181,7 @@ Do **not** start D until this re-soak is green.
 4. Genesis buckets (locked): 196B keyless treasury, 2B community, 1B faucet, 1B builder. Record genesis hash + genesis validator publics.
 5. Topology: ≥3 hubs (prefer 5 bonded genesis), ≥1 public RPC (firewalled, not naked `0.0.0.0`), ≥1 archival snapshot node.
 6. Bootstrap peer list; status exposes tip, peers, epoch, faucet balance, `params_version`, `product_version`.
-7. Wallet + faucet pointed **only** at 2300; Falcon-512; pay + claim minimum.
+7. Wallet + faucet pointed **only** at Falcon testnet; Falcon-512; pay + claim minimum.
 8. Docs: IDENTITY, checklist, param sheet, endpoints, “not mainnet / not a BFT proof.”
 9. Retire Falcon Ledger v1 public testnet (announce, stop FL faucet/relays). **No auto-migrate.**
 10. Announce window + go-live date. Safety patches immediate; Class B money-rule ≥1 epoch notice.

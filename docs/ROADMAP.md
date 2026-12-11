@@ -2,7 +2,7 @@
 
 Intentions only. Nothing in this file is being built now.
 
-Testnet 2300 is not promoted into mainnet. Mainnet is a new network with its own genesis. Until that ships, Falcon runs the three things a new node cannot supply for itself: who may join, the only full copy of history, and the public door the installer dials. Block production is already the bonded seats. The lottery is equal. A larger bond does not buy more turns.
+Falcon testnet is not promoted into mainnet. Mainnet is a new network with its own genesis. Until that ships, Falcon runs the three things a new node cannot supply for itself: who may join, the only full copy of history, and the public door the installer dials. Block production is already the bonded seats. The lottery is equal. A larger bond does not buy more turns.
 
 ## Now
 
