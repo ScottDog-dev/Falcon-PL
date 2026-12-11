@@ -1332,6 +1332,15 @@ struct Args {
     /// the remaining blocks from peers. Minimum 5 s.
     #[arg(long, default_value_t = DEFAULT_SNAPSHOT_INTERVAL_MS)]
     snapshot_interval_ms: u64,
+    /// 2.11.27: when this seat is inactive (not jailed) and the node has stayed
+    /// caught up for --auto-reactivate-cooloff-blocks, send its own
+    /// `Reactivate` (signed by the seat account, fee from its balance). At most
+    /// one attempt per cool-off. `--auto-reactivate false` turns it off.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    auto_reactivate: bool,
+    /// 2.11.27: blocks caught up before auto-reactivate, and the gap between attempts.
+    #[arg(long, default_value_t = fd_pl::params_v2::AUTO_REACTIVATE_COOLOFF_BLOCKS)]
+    auto_reactivate_cooloff_blocks: u64,
     /// Base min fee when mempool idle (escalates by util tier).
     #[arg(long, default_value_t = 1)]
     min_fee: u64,
@@ -3698,6 +3707,50 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                 }
             });
         }
+    }
+
+    // 2.11.27 auto-reactivate: an inactive, unjailed seat that has stayed
+    // caught up for the cool-off sends its own Reactivate (node-local).
+    if args.auto_reactivate {
+        let shared_c = shared.clone();
+        let cooloff = args.auto_reactivate_cooloff_blocks.max(1);
+        info!("auto-reactivate: on (cool-off {cooloff} blocks)");
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let mut st = fd_pl::AutoReactivate::default();
+            let mut last_kind = String::new();
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                let out = {
+                    let mut n = shared_c.node.lock();
+                    n.auto_reactivate_tick(&mut st, cooloff)
+                };
+                use fd_pl::AutoReactivateOutcome as O;
+                let kind = match &out {
+                    O::Idle(_) => "idle",
+                    O::Lagging => "lagging",
+                    O::CoolingOff { .. } => "cooling",
+                    O::Backoff { .. } => "backoff",
+                    O::Pending => "pending",
+                    O::Skipped(_) => "skipped",
+                    O::Submitted(_) => "submitted",
+                };
+                match &out {
+                    O::Submitted(tx_id) => {
+                        shared_c.remember_tx_relay(tx_id);
+                        info!("auto-reactivate: seat inactive and caught up for {cooloff} blocks; submitted Reactivate ({tx_id})");
+                    }
+                    O::Skipped(why) => warn!("auto-reactivate: not sent: {why} (next try in {cooloff} blocks)"),
+                    O::CoolingOff { up, need } if kind != last_kind => {
+                        info!("auto-reactivate: seat inactive; caught up {up}/{need} blocks before Reactivate")
+                    }
+                    O::Lagging if kind != last_kind => info!("auto-reactivate: seat inactive but behind the tip; waiting"),
+                    _ => {}
+                }
+                last_kind = kind.to_string();
+            }
+        });
     }
 
     // Health: note when the tip advances (wall clock) for blocks/min. One
