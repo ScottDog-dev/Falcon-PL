@@ -9,7 +9,7 @@ Bonded validators join the deterministic **committee lottery**. Each height sele
 | Component | Behavior in `2.10.0` |
 |-----------|----------------------|
 | Truth | Hash-linked ledgers of Falcon-512 signed transactions |
-| Cryptography | **`falcon-512`** on network 2300 (`hmac-sha256-dev` restricted to local dev harnesses) |
+| Cryptography | **`falcon-512`** on Falcon testnet (`hmac-sha256-dev` restricted to local dev harnesses) |
 | **Falcon Consensus** | Deterministic 6-seat committee lottery per height; 4-of-6 Falcon-512 QC commit; ranked standby fallback; equivocation slash |
 | Key Registry & Seat Payouts | On-chain wallet key binding (`PayToKey`, Fix B at `692,000+`) and isolated per-seat validator reward buckets (`SetSeatPayout` / `ClaimSeat`, [docs/SEAT_PAYOUT.md](../../../../docs/SEAT_PAYOUT.md)) |
 | Storage & RAM | Disk-backed ledger body store (`--body-store-dir`) + bounded in-memory chain window (`--max-chain-ram`) + `MALLOC_ARENA_MAX=2` |
@@ -26,7 +26,7 @@ Bonded validators join the deterministic **committee lottery**. Each height sele
 | **[docs/ETH_V3_DEPOSITS.md](docs/ETH_V3_DEPOSITS.md)** | Sepolia `FalconQcBridgeV3` deposit mint-or-refund mechanics |
 | **[docs/SNARK_LC_2300.md](docs/SNARK_LC_2300.md)** | Groth16 4-of-6 Falcon-512 QC light client on Sepolia |
 | **[docs/BITVM2_ENGINE.md](docs/BITVM2_ENGINE.md)** | BitVM2 withdrawal circuit (`FplWithdrawValid`) and Bitcoin Testnet4 `BTC4` engine |
-| **[docs/PUBLIC_PARAMS_2300.md](docs/PUBLIC_PARAMS_2300.md)** | Public Testnet 2300 parameter sheet |
+| **[docs/PUBLIC_PARAMS_2300.md](docs/PUBLIC_PARAMS_2300.md)** | Falcon testnet parameter sheet |
 | **[docs/EMISSION_MATRIX.md](docs/EMISSION_MATRIX.md)** | Epoch emission & Rewards v2 distribution matrix |
 | **[docs/IDENTITY.md](docs/IDENTITY.md)** | Naming + Falcon Consensus definition |
 

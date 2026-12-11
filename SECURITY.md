@@ -13,7 +13,7 @@ Archived research prototypes under `archive/` and `falcon-pl-rs/archive/` are re
 
 ## Reporting a Vulnerability
 
-Please **do not** open a public GitHub issue for suspected consensus, cryptographic, or bridge vulnerabilities that could affect live Testnet 2300 operations.
+Please **do not** open a public GitHub issue for suspected consensus, cryptographic, or bridge vulnerabilities that could affect live Falcon testnet operations.
 
 Instead, report vulnerabilities privately via:
 1. **GitHub Private Vulnerability Reporting:** Use the **Report a vulnerability** button under the **Security** tab of this repository (`beartec-jpg/Falcon-PL`).
@@ -23,8 +23,8 @@ Please include:
 - A clear description of the invariant violated and the potential impact (e.g., consensus safety/liveness, signature verification, Groth16 circuit soundness, BitVM2 graph/timelock safety, or EVM bridge accounting);
 - A minimal reproduction test (unit test, regtest scenario, or Foundry test).
 
-## Testnet 2300 Rules of Engagement
+## Falcon testnet Rules of Engagement
 
-- **Local & regtest verification first:** Reproduce consensus, SNARK, or BitVM2 findings in local unit tests (`cargo test`), regtest (`fpl-operator` / `fpl-bridge`), or local Foundry tests rather than against the shared public Testnet 2300 mesh.
+- **Local & regtest verification first:** Reproduce consensus, SNARK, or BitVM2 findings in local unit tests (`cargo test`), regtest (`fpl-operator` / `fpl-bridge`), or local Foundry tests rather than against the shared public Falcon testnet mesh.
 - **No denial-of-service:** Do not flood public seed relays, RPC endpoints, or validator nodes with network/resource exhaustion traffic.
 - Honest security researchers who follow this policy act within the Public Review grant in [`LICENSE`](LICENSE).

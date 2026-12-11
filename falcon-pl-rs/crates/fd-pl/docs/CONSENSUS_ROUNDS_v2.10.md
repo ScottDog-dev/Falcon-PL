@@ -3,7 +3,7 @@
 Branch `fix/consensus-split-vote-liveness`. Code: `src/consensus_rounds.rs`
 (+ hooks in `src/lib.rs`, `src/snapshot.rs`, `src/bin/falcon_pl_node.rs`).
 
-## Incident (testnet 2300, 2026-09-28 04:37 UTC, h=369421)
+## Incident (Falcon testnet, 2026-09-28 04:37 UTC, h=369421)
 
 * A timeout let two seats seal one height: v12 → `58b308…`, v10 → `00349f…`.
 * 6 live validators, quorum 4. Votes split 3-3 (v1, v3, v12 | v6, v10, v11).
@@ -119,7 +119,7 @@ refused.
 5. **Cross H** under light load; watch `round_scoped_votes: true`,
    `height_view_round`, `consensus_stall`, `liveness`.
 6. **Bake H in** (network constant / bridge.json) so a missing env var can
-   never mis-verify history. Done for 2300 — see "Baked activation / rollback".
+   never mis-verify history. Done for Falcon testnet — see "Baked activation / rollback".
 
 ## Post-incident re-enable (2026-10-05)
 
@@ -128,13 +128,13 @@ After the soft-QC / slash freeze, Phase 2 was paused with
 (`zzz-legacy-unjam.conf`). Re-enable only with **v2.9.48+** (pause window, quorum slash drop
 + round sealed-body fix). Full checklist: [`PHASE2_REENABLE.md`](PHASE2_REENABLE.md).
 
-## Pause window (v2.9.48, testnet 2300)
+## Pause window (v2.9.48, Falcon testnet)
 
 The 2026-10-05 pause left **legacy-signed certs at heights ≥ 369998** (371037
 onward), so re-enabling with the activation height alone stalled on
 2026-10-06 (`cert bad sig` on the legacy tip cert). v2.9.48 adds a half-open
 window `[vote_rounds_pause_from, vote_rounds_resume_at)` in which heights use
-`pl-ok:v1`; round-scoped rules apply on both sides. 2300 bakes
+`pl-ok:v1`; round-scoped rules apply on both sides. Falcon testnet bakes
 `[371037, 375000)`. Same precedence (env `FALCON_PL_VOTE_ROUNDS_PAUSE` > CLI
 `--vote-rounds-pause` > bridge.json > constant) and the same
 refuse-unless-`FALCON_PL_ALLOW_VOTE_ROUNDS_OVERRIDE=1` rule. Tests:
@@ -144,7 +144,7 @@ refuse-unless-`FALCON_PL_ALLOW_VOTE_ROUNDS_OVERRIDE=1` rule. Tests:
 `bridge_cfg_pause_window_digest_and_drift`. Procedure, restart steps and how
 to bump the resume height: [`PHASE2_REENABLE.md`](PHASE2_REENABLE.md).
 
-## Baked activation / rollback (testnet 2300)
+## Baked activation / rollback (Falcon testnet)
 
 Phase 2 crossed live at **H = 369998** on 2026-10-05 via a systemd drop-in on
 every seat (`/etc/systemd/system/falcon-pl-<seat>.service.d/vote-rounds.conf`
@@ -180,7 +180,7 @@ with the constant and protect any seat still on the previous binary.
   it off would require a coordinated fork at a new height (all seats, with
   `FALCON_PL_ALLOW_VOTE_ROUNDS_OVERRIDE=1`) and is not supported here.
 * Before H was crossed, rollback was "set the env back to 0 (rolling)"; that
-  window has closed for 2300.
+  window has closed for Falcon testnet.
 
 ## Bridge config fingerprint (status `bridge_cfg`)
 

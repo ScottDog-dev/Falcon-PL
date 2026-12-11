@@ -1,4 +1,4 @@
-# Phase 2 re-enable (testnet 2300)
+# Phase 2 re-enable (Falcon testnet)
 
 British English. Operator procedure after the 2026-10-05 soft-QC / slash
 freeze and the failed 2026-10-06 re-enable. Supersedes the v2.9.47 version of
@@ -41,7 +41,7 @@ vote_rounds_at(h) = vote_rounds_from_height > 0
                     && !(from <= h < resume_at)
 ```
 
-Baked for 2300 (`TESTNET_2300_VOTE_ROUNDS_PAUSE_FROM` / `_RESUME_AT`):
+Baked for Falcon testnet (`TESTNET_2300_VOTE_ROUNDS_PAUSE_FROM` / `_RESUME_AT`):
 
 * **from = 371 037** — first legacy-signed cert (pinned, see above)
 * **resume_at = 375 000** — Phase 2 is round-scoped again from here

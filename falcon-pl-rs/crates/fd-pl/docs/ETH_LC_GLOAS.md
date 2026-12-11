@@ -3,7 +3,7 @@
 ## What broke
 Sepolia activated **Gloas** (fork version `0x90000076`) at epoch **353024**
 (slot 11296768, the first slot of sync period **1379**, 2026-10-06 13:53:36 UTC).
-The 2300 ETH light client froze at finalized slot **11296672** / period **1378**
+The Falcon testnet ETH light client froze at finalized slot **11296672** / period **1378**
 (the last Fulu checkpoint). Two separate reasons:
 
 1. `eth_lc.rs` had no `0x90000076` fork version (signature domain).
@@ -22,7 +22,7 @@ the fork and does not serve Gloas updates.
 
 ## What 2.9.60 does (consensus change, height-gated)
 `TESTNET_2300_ETH_LC_GLOAS_FROM_HEIGHT` (lib.rs). **Armed at H = 409134 on
-testnet 2300** (PR #30: tip 399134 + 10000, read from
+Falcon testnet** (PR #30: tip 399134 + 10000, read from
 `https://falcon-fpl.com/api/status` at 00:54 BST 9 Oct 2026). The private
 V22 network stays `u64::MAX` (never). Every seat must be on 2.9.60 before the
 tip reaches H, because from H the Hello gate refuses pre-2.9.60 peers.
@@ -55,11 +55,11 @@ Below the height, apply is byte-for-byte 2.9.59 (Gloas updates fail with
 On Fulu-format data the Gloas rules produce the identical state (tested).
 
 Status JSON exposes `eth_lc_gloas_from_height` so the soak check can confirm
-all seats agree before the tip reaches it (testnet 2300: every seat must show
+all seats agree before the tip reaches it (Falcon testnet: every seat must show
 409134 and version 2.9.60 before the stop line 408634 = H − 500).
 
 ## Rollout (coordinated with the activation height)
-1. **Done (#30):** `H` is fixed at **409134** on testnet 2300 (tip 399134 +
+1. **Done (#30):** `H` is fixed at **409134** on Falcon testnet (tip 399134 +
    10000, ~9.7 h at ~3.5 s/block). Do not pick a new H unless the stop rule
    fires (the tip reaches 408634 = H − 500 before every seat reports H); then
    stop and cut a higher H in a new rollout commit. Build **portable**
@@ -101,7 +101,7 @@ deposit by pruning under a frozen head.
 `BridgeState::eth_exec_prune_floor` (`#[serde(default, skip_serializing_if = "is_zero")]`):
 
 - Armed only when the applying ledger height is `>= eth_lc_gloas_from_height`
-  (same gate as Gloas; 409134 on testnet 2300, `u64::MAX` elsewhere). Below
+  (same gate as Gloas; 409134 on Falcon testnet, `u64::MAX` elsewhere). Below
   that the field stays 0 and is omitted, and header bytes match 2.9.59.
 - `floor = max(old_floor, execution_number.saturating_sub(50_400))`, and only
   when `execution_number != 0`. A hash-only Gloas head (hash known, number

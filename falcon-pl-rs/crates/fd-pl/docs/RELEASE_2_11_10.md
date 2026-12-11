@@ -1,4 +1,4 @@
-# Falcon PL 2.11.10: upload budgets for non-seat peers, votes first (testnet 2300)
+# Falcon PL 2.11.10: upload budgets for non-seat peers, votes first (Falcon testnet)
 
 **No activation height. No consensus change. Wire format unchanged.** The bytes
 on the wire are the same as 2.11.6–2.11.9, so 2.11.10 runs in any mix with

@@ -1,4 +1,4 @@
-# BTC4 bridge load generator (testnet 2300)
+# BTC4 bridge load generator (Falcon testnet)
 
 Extension of the existing Falcon PL loadgen for the BTC4 peg-in/peg-out bridge. Test id FPL-BTC4-BRIDGE-LOAD-2026-11-13.
 

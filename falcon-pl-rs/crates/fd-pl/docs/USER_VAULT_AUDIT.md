@@ -36,7 +36,7 @@ Seed is `keys/bitvm-abort-seed` on validators (mode 600). **Not** a Bitcoin spen
 
 ## What this is not
 
-- Not a **pooled** wrapped-BTC reserve (old NUMS Kickoff / BitVM2 instance). Those still exist on 2300 as legacy.
+- Not a **pooled** wrapped-BTC reserve (old NUMS Kickoff / BitVM2 instance). Those still exist on Falcon testnet as legacy.
 - Not Groth16-in-Bitcoin-script. Theft of **user** BTC does not require it: the script never gives the protocol a key.
 - If a validator leaks `take_preimage` before burn, the user (only) can unwrap; FBTC of that UTXO must be treated as invalid once the vault is spent.
 

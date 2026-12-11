@@ -1,4 +1,4 @@
-> **HISTORICAL.** This file is not the live Falcon PL **2300** dest-lock specification.
+> **HISTORICAL.** This file is not the live **Falcon testnet** dest-lock specification.
 > Current: [BRIDGES_2300_STATUS.md](BRIDGES_2300_STATUS.md) and [README.md](README.md).
 > Falcon Ledger **1001** lock-mint is shut down.
 

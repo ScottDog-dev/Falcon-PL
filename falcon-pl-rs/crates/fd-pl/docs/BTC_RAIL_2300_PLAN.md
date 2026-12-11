@@ -1,4 +1,4 @@
-# Falcon PL 2300 — fungible protocol-sealed BTC rail (e2e)
+# Falcon testnet — fungible protocol-sealed BTC rail (e2e)
 
 > **HISTORICAL PLAN (pre-e2e).** Operator dest-lock mint + Kickoff + take **passed 2026-08-21**. Wallet `BTC_RAIL_LIVE = true` as of 2026-08-25. **Do not use the “Not built” line below as live status.** Current status: [BRIDGES_2300_STATUS.md](BRIDGES_2300_STATUS.md). Kickoff is still t-of-n FROST.
 
@@ -58,10 +58,10 @@ Hiding the same key “inside FPL” does **not** fix (1). `grep` on a snapshot 
 
 **What we will ship instead (still not a business, still not a human committee):**
 
-- At 2300 genesis, create a vault pubkey with **FROST**. Each bonded seat writes **only its share** to a local `600` file **outside** the published snapshot (`keys/vault-share-<id>`, never RPC, never git).
+- At Falcon testnet genesis, create a vault pubkey with **FROST**. Each bonded seat writes **only its share** to a local `600` file **outside** the published snapshot (`keys/vault-share-<id>`, never RPC, never git).
 - The full secret is **never** written to disk. It exists only in RAM for milliseconds inside `apply(RailWithdraw)` after **t** shares are combined, then zeroed.
 - Signing is automatic when the ledger already committed dest + amount + change-to-same-vault. No operator clicks. No “committee vote.”
-- One stolen laptop **cannot** drain the vault. *t* stolen seats can — that is the same collusion that can already fork 2300. We are not adding a new class of people.
+- One stolen laptop **cannot** drain the vault. *t* stolen seats can — that is the same collusion that can already fork Falcon testnet. We are not adding a new class of people.
 - User/watcher only broadcasts the finished Bitcoin tx.
 
 This is “no keys” in the product sense: **you** never hold a bridge key, **ops** never get a COMPLETE file, **relays** cannot steal. It is not “zero secret exists on the fleet.” That sentence is false for any fungible wrap on today’s Bitcoin.
@@ -76,7 +76,7 @@ The Bitcoin vault **address does not change** when you add a validator. All UTXO
 
 The rotating **4-of-6 pack committee** is the wrong set for FROST. That committee changes every height. You cannot reshare every ledger.
 
-Shares follow the **bonded, non-jailed** set — the same set as **hard QC** (`ceil(n × 0.6)` on 2300).
+Shares follow the **bonded, non-jailed** set — the same set as **hard QC** (`ceil(n × 0.6)` on Falcon testnet).
 
 | Event | What happens | Bitcoin address | Old shares |
 |-------|----------------|-----------------|------------|
@@ -162,7 +162,7 @@ Checkpointed testnet hash. Real bits. **No reanchor.** Keep headers for every va
 
 ### PR1 — FROST vault shares + UTXO set
 
-Genesis: FROST keygen among 2300 seats. **Share per bonded seat**, local file only, **not** in snapshot JSON. Bond/unbond/jail **reshare** same pubkey (`t = ceil(n × 0.6)`). Test: `< t` cannot sign; old share epoch fails after reshare; snapshot/RPC have no full secret; Sally/Dave 1.5/1.5 math.
+Genesis: FROST keygen among Falcon testnet seats. **Share per bonded seat**, local file only, **not** in snapshot JSON. Bond/unbond/jail **reshare** same pubkey (`t = ceil(n × 0.6)`). Test: `< t` cannot sign; old share epoch fails after reshare; snapshot/RPC have no full secret; Sally/Dave 1.5/1.5 math.
 
 ### PR2 — Park script + vault P2TR/P2WPKH template
 

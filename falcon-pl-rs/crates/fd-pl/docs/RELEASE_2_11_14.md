@@ -1,4 +1,4 @@
-# Falcon PL 2.11.14: evict unapplicable withdraw and key-bind txs (testnet 2300)
+# Falcon PL 2.11.14: evict unapplicable withdraw and key-bind txs (Falcon testnet)
 
 **No activation height. No consensus change. Rolling-upgrade compatible with 2.11.13.**
 Mempool policy only. The block format, signatures, 4-of-6 commit QC and the

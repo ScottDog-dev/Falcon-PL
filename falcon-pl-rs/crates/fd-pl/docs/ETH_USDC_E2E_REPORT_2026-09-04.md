@@ -1,8 +1,8 @@
-# Falcon PL 2300 — ETH / USDC dest-lock: implementation and passed e2e
+# Falcon testnet — ETH / USDC dest-lock: implementation and passed e2e
 
 **Date of report:** 2026-09-04  
 **Pass recorded:** 2026-09-02 17:07 UTC (`ETH_USDC_SEPOLIA_E2E_OK` in `logs/eth-sepolia-e2e-full.log`)  
-**Network:** Falcon PL public testnet 2300 + Ethereum Sepolia  
+**Network:** Falcon PL Falcon testnet + Ethereum Sepolia  
 **Pass token:** `ETH_USDC_SEPOLIA_E2E_OK`  
 **Mode:** `FPL_PRODUCTION=1` (public rails only; no admin mint/withdraw)  
 **Scope:** ETH and USDC peg-in and peg-out on FalconQcBridge. Not an audit. Not a mainnet claim. BitVM2 / BTC exit is out of scope.
@@ -17,7 +17,7 @@ Ethereum has no Falcon-512 precompile. Peg-out headers are a Groth16 proof over 
 
 Trust is protocol-controlled:
 
-- **Peg-in:** Sepolia Altair sync-committee BLS light client on 2300. Watchers relay updates; they cannot mint. Mint is a receipt MPT whose execution ancestry ends at the LC head.
+- **Peg-in:** Sepolia Altair sync-committee BLS light client on Falcon testnet. Watchers relay updates; they cannot mint. Mint is a receipt MPT whose execution ancestry ends at the LC head.
 - **Peg-out:** 4× OPEN=1 Groth16 of Falcon-512 QC (same keys as consensus) → `openClaim` merkle check vs that header’s `claimRoot` → only `dest` can `take()`.
 - **No owner, no ETH Safe, no BabyJub LC sidecar, no `--test-seed` toxic waste** on the live vk.
 
@@ -101,7 +101,7 @@ An earlier take-only ETH path on 2026-09-02 (header 327135, `0xa814557e…` / `0
 
 1. **E2e claimed the withdraw seal height, not the submitted Groth16 header.** SAMPLE_GAP jumps never finalize `headers(326885)`. Fixed: wait `eth_fpl_tip ≥ seal`, `openClaim` at on-chain tip.
 2. **Mint subprocess timeout was fatal.** LC lag killed the e2e with uncaught `TimeoutExpired` after 1800s of captured stdout. Fixed: short mint attempts, retry on LC lag.
-3. **2300 unique-pending deadlock (2026-09-02 ~11:41–15:31 UTC).** v1 proposed height 327156; other seats rejected `state root mismatch`. Rule 2.9.4 will not drop a unique pending; header re-fans reset the view-change timer. LC updates sat in mempool. Recovery: restart v1 from snapshot (pending is not persisted). Not a force-seal. Tip moved 327155 → 327176+; LC execution jumped past the deposit block (11619969 → 11620401). Then mint succeeded.
+3. **Falcon testnet unique-pending deadlock (2026-09-02 ~11:41–15:31 UTC).** v1 proposed height 327156; other seats rejected `state root mismatch`. Rule 2.9.4 will not drop a unique pending; header re-fans reset the view-change timer. LC updates sat in mempool. Recovery: restart v1 from snapshot (pending is not persisted). Not a force-seal. Tip moved 327155 → 327176+; LC execution jumped past the deposit block (11619969 → 11620401). Then mint succeeded.
 
 ---
 

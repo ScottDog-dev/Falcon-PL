@@ -16,7 +16,7 @@ Falcon PL holds **no BTC and no operator keys**: your funds, your keys, and your
 - Linux x86_64, `glibc >= 2.34` (Ubuntu 22.04+, Debian 12+, RHEL 9+), 8 cores / 16 GB RAM recommended (graph pregen takes ~2 min per graph on 8 cores), 20 GB free disk.
 - Bitcoin Core 28+ synced on **Testnet4** (`-testnet4 -txindex=1`), with a descriptor wallet you control.
 - A synced Falcon PL node (`v2.9.81+`, see [`docs/PUBLIC_NODE.md`](../PUBLIC_NODE.md)) for `falcon-pl-ctl` and local RPC.
-- At least **`5,000 FPL`** on Testnet 2300 for the operator bond, plus Testnet4 BTC liquidity to front withdrawals and pay kickoff/take transaction fees.
+- At least **`5,000 FPL`** on Falcon testnet for the operator bond, plus Testnet4 BTC liquidity to front withdrawals and pay kickoff/take transaction fees.
 - `minisign` (for release signature verification).
 
 ## Installation & Setup

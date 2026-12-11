@@ -1,6 +1,6 @@
-# Falcon PL 2.11.13: next-block pre-pack, timing defaults, lock and timer fixes, bridge-state slimming, gated committee redraw (testnet 2300)
+# Falcon PL 2.11.13: next-block pre-pack, timing defaults, lock and timer fixes, bridge-state slimming, gated committee redraw (Falcon testnet)
 
-> **Release build: activation height 945474 on testnet 2300** (redraw and bridge slim together; set at tip 944994 + 480). Every seat must run 2.11.13 before block 945474.
+> **Release build: activation height 945474 on Falcon testnet** (redraw and bridge slim together; set at tip 944994 + 480). Every seat must run 2.11.13 before block 945474.
 
 **Rolling-upgrade compatible with 2.11.12 while the activation is off.** The
 PR ships one activation height as a placeholder (`u64::MAX` = never) for two
@@ -222,7 +222,7 @@ pub const TESTNET_2300_REDRAW_FROM_HEIGHT: u64 = u64::MAX; // placeholder
 ```
 
 At release-build time:
-1. Read the 2300 tip: `falcon-pl-ctl --addr <seat> status` -> `tip_height`.
+1. Read the Falcon testnet tip: `falcon-pl-ctl --addr <seat> status` -> `tip_height`.
 2. Set the constant to **tip + 400** (about 1 h at 9-10 s blocks), so every
    seat has upgraded before it activates.
    The bridge slim follows automatically

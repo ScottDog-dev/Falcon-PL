@@ -1,4 +1,4 @@
-# Falcon PL 2.11.11: loopback RPC is never paced as a non-seat (testnet 2300)
+# Falcon PL 2.11.11: loopback RPC is never paced as a non-seat (Falcon testnet)
 
 **No activation height. No consensus change. Wire format unchanged.** 2.11.11
 sends the same bytes as 2.11.6–2.11.10 and runs in any mix with them. It fixes

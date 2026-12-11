@@ -54,6 +54,6 @@ falcon-pl-ctl btc-fbtc-pool-abort --keys-dir DIR
 
 Crate tests: `cargo test -p fd-pl --lib fbtc_pool`
 
-Live 2300 mint still follows packed `vault_pub` unless `BITVM2_INSTANCE_SPK` is set on the node (extra mint dest). Do not spend the legacy NUMS Kickoff (~369k) into this script as a “migration” without an explicit go.
+Live Falcon testnet mint still follows packed `vault_pub` unless `BITVM2_INSTANCE_SPK` is set on the node (extra mint dest). Do not spend the legacy NUMS Kickoff (~369k) into this script as a “migration” without an explicit go.
 
 The BitVM2 path that replaces the CSV-anyone pool: **claimer Kickoff dest-lock + setup-once Challenge**. See [BITVM2_ENGINE.md](BITVM2_ENGINE.md). `btc-bitvm2-user-kickoff` does not use setup keys. `btc-bitvm2-presign --wipe` deletes them after the ceremony.

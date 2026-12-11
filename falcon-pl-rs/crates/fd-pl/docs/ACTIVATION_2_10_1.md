@@ -28,7 +28,7 @@ only if a BTC4 competing-branch header is applied.
 
 ## 2.10.2: gate moved 797,000 -> 775,000 (2026-11-01)
 
-The 2300 BTC4 rail has been wedged at 157,549 since before 02:50 GMT 1 Nov:
+The Falcon testnet BTC4 rail has been wedged at 157,549 since before 02:50 GMT 1 Nov:
 a stale 2-header pending fork (157,547..157,548, tip 0000000000afe603..)
 out-works any single canonical header at 157,549, so every seat rejects it
 with "less work than the pending fork" and user BTC4 deposits cannot mint.

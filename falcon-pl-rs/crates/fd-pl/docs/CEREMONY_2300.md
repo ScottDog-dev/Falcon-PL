@@ -1,6 +1,6 @@
-> Live public 2300 mesh reports **product_version 2.9.39** (2026-08-26). Rows below that say 2.9.26/2.9.30 are ceremony/soak notes, not the running tip.
+> Live Falcon testnet mesh reports **product_version 2.9.39** (2026-08-26). Rows below that say 2.9.26/2.9.30 are ceremony/soak notes, not the running tip.
 
-# Public testnet ceremony (network_id **2300**)
+# Public testnet ceremony (Falcon testnet, chain ID **2300**)
 
 **Do not flip 2200.** Private soak stays on 2200 until operators stop it on purpose. Public is a **new genesis**.
 
@@ -19,7 +19,7 @@
 
 Still optional before a loud announce: 24 h on **public params** (7d epoch, first_claim=8), formal packer-kill drill, spike > 25 tps.
 
-## Operator steps (2300)
+## Operator steps (Falcon testnet)
 
 1. `cargo build -p fd-pl --release` at **2.9.30** (crate = `PRODUCT_VERSION`).
 2. New empty root, e.g. `$HOME/falcon-pl-public-testnet-2300`.
@@ -36,5 +36,5 @@ Still optional before a loud announce: 24 h on **public params** (7d epoch, firs
 - `network_id=2200` on a public advertise
 - `--scheme hmac` without `--allow-dev-crypto`
 - Admin WireMsg on the TCP listen port
-- Loading a 2200 snapshot into 2300
+- Loading a 2200 snapshot into Falcon testnet (chain ID 2300)
 - Two vals on a 2-core public seat

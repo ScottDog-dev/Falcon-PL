@@ -1,4 +1,4 @@
-# Falcon PL 2.11.9: a slow peer no longer resets the session (testnet 2300)
+# Falcon PL 2.11.9: a slow peer no longer resets the session (Falcon testnet)
 
 **No activation height. No consensus change. Wire format unchanged.** The
 bytes on the wire are the same as 2.11.6–2.11.8 (plain NDJSON, or

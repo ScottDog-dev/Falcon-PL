@@ -1,6 +1,6 @@
 # BTC4 BitVM2 Bridge + Operator Network: Ledger Integration (LIVE Since Height `692,000`)
 
-The Bitcoin Testnet4 (`BTC4`) BitVM2 bridge, operator registry, graph binding rules, SPV disprove slashing, and 5% operator emission share are **active on public testnet 2300 since height `692,000`** (`v2.9.80` / `v2.9.81`):
+The Bitcoin Testnet4 (`BTC4`) BitVM2 bridge, operator registry, graph binding rules, SPV disprove slashing, and 5% operator emission share are **active on Falcon testnet since height `692,000`** (`v2.9.80` / `v2.9.81`):
 
 ```rust
 // crates/fd-pl/src/params_v2.rs
@@ -9,7 +9,7 @@ pub const TESTNET_2300_BITVM2_M1_FROM_HEIGHT: u64 = TESTNET_2300_BRIDGE_FROM_HEI
 pub const TESTNET_2300_OPERATOR_REWARDS_FROM_HEIGHT: u64 = TESTNET_2300_BRIDGE_FROM_HEIGHT;
 ```
 
-On network 2300, environment overrides are ignored; off-2300 (regtest/dev), `FPL_BRIDGE_FROM_HEIGHT` (or `FPL_BITVM2_M1_FROM_HEIGHT`) configures the activation height. Below height `692,000`, all operator/M1 transaction types were refused at apply and settlement remained byte-identical to prior history.
+On Falcon testnet, environment overrides are ignored; off Falcon testnet (regtest/dev), `FPL_BRIDGE_FROM_HEIGHT` (or `FPL_BITVM2_M1_FROM_HEIGHT`) configures the activation height. Below height `692,000`, all operator/M1 transaction types were refused at apply and settlement remained byte-identical to prior history.
 
 Falcon PL holds no BTC and no operator keys: independent operators front withdrawals from their own Bitcoin Testnet4 wallets and are reimbursed via presigned BitVM2 graphs.
 
