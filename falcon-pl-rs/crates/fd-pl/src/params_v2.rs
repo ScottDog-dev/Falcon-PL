@@ -71,6 +71,47 @@ pub fn network_catchup_miss_from_height(network_id: u32) -> u64 {
     }
     env_u64("FPL_CATCHUP_MISS_FROM_HEIGHT").unwrap_or(u64::MAX)
 }
+
+/// 2.11.27 voting-seat miss rule. From its activation height a round-0 miss
+/// is charged toward [`MISSED_TURNS_INACTIVE`] only when the seat has neither
+/// packed nor been in a parent certificate for more than this many blocks.
+/// A seat that is still voting but a block or two behind (so it may not pack
+/// on its turn) just loses that turn and stays in the lottery. 16 fits the
+/// committee cadence: 6 of ~10 eligible seats are drawn per height, so a
+/// voting seat is in a certificate every ~1.7 blocks; 16 blocks with none
+/// means it has stopped voting. (11 Dec 2026: v3 voted 300-630 times an
+/// hour while lagging and was still marked inactive under the old rule.)
+pub const VOTE_MISS_GRACE: u64 = 16;
+/// Far-behind excuse under the voting-seat rule (replaces
+/// [`CATCHUP_MISS_WINDOW`] from the activation height). Misses are charged
+/// only while `VOTE_MISS_GRACE < height - last_active_height <= VOTE_MISS_WINDOW`.
+/// A seat that dies at the tip is charged for ~1,008 blocks: ~100 round-0
+/// draws with 10 equal-odds seats (40 with 25), so it still reaches 20
+/// misses; low-bond seats get the same odds (equal lottery from `H_act`).
+pub const VOTE_MISS_WINDOW: u64 = 1_024;
+
+/// First height of the voting-seat miss rule on 2300. Consensus: changes
+/// `missed_turns` / `inactive` in the state root, so every packing seat
+/// must run this binary before it. Below it the 2.11.26 rule (441_000
+/// catch-up rule, 256-block window) applies unchanged. Chosen 11 Dec 2026
+/// at tip ~1,307,300 (~800 blocks/hour), ~4-5 days of margin; re-check
+/// against the live tip at release and raise it if the roll is later.
+pub const TESTNET_2300_VOTE_MISS_FROM_HEIGHT: u64 = 1_400_000;
+
+/// Voting-seat miss rule height for `network_id`: 2300 baked, other
+/// networks env `FPL_VOTE_MISS_FROM_HEIGHT` (devnets), else off (`u64::MAX`).
+/// Needs the catch-up rule (`last_active_height`) to be on as well.
+pub fn network_vote_miss_from_height(network_id: u32) -> u64 {
+    if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return TESTNET_2300_VOTE_MISS_FROM_HEIGHT;
+    }
+    env_u64("FPL_VOTE_MISS_FROM_HEIGHT").unwrap_or(u64::MAX)
+}
+
+/// 2.11.27 node-local auto-reactivate (not consensus): blocks an inactive,
+/// unjailed seat must stay caught up before it sends its own `Reactivate`,
+/// and the minimum gap between attempts.
+pub const AUTO_REACTIVATE_COOLOFF_BLOCKS: u64 = 600;
 /// sealed_at may be at most this far ahead of the checker's local clock.
 pub const SEALED_AT_MAX_AHEAD_MS: u64 = 5_000;
 /// ...except a step of up to this much over the parent is always allowed

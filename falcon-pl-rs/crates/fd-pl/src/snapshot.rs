@@ -577,6 +577,7 @@ impl Node {
         let presence_from_height = crate::params_v2::network_presence_from_height(cfg.network_id);
         let catchup_miss_from_height =
             crate::params_v2::network_catchup_miss_from_height(cfg.network_id);
+        let vote_miss_from_height = crate::params_v2::network_vote_miss_from_height(cfg.network_id);
         let seat_key_registry = crate::params_v2::network_seat_keys(cfg.network_id);
         // Set-but-malformed env fails the load (and so startup) instead of
         // silently leaving the seat without a V3 address.
@@ -760,6 +761,7 @@ impl Node {
             rewards_v2_epoch,
             presence_from_height,
             catchup_miss_from_height,
+            vote_miss_from_height,
             seat_key_registry,
             last_settle: None,
             eth_v3_bridge,
