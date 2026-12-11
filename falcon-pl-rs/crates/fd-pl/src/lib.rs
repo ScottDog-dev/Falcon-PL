@@ -1584,6 +1584,37 @@ pub fn seat_sender(validator: &str) -> String {
     format!("{validator}{SEAT_SENDER_SUFFIX}")
 }
 
+/// 2.11.27 node-local auto-reactivate state (one per node, not consensus).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AutoReactivate {
+    /// Local tip when this node was first seen caught up while its seat is
+    /// inactive and unjailed. Cleared when it falls behind or is not inactive.
+    pub caught_up_since: Option<u64>,
+    /// Local tip of the last attempt (submitted or refused). At most one
+    /// attempt per cool-off, so a failing attempt never tight-loops.
+    pub last_attempt: Option<u64>,
+}
+
+/// What [`Node::auto_reactivate_tick`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoReactivateOutcome {
+    /// Nothing to do (rule closed, not a bonded seat, active or jailed).
+    Idle(&'static str),
+    /// Inactive but behind the tip: the cool-off restarts once caught up.
+    Lagging,
+    /// Caught up for `up` of `need` blocks.
+    CoolingOff { up: u64, need: u64 },
+    /// An attempt was made `since` blocks ago (< `need`).
+    Backoff { since: u64, need: u64 },
+    /// A tx from the seat account is already in the mempool.
+    Pending,
+    /// Could not submit (no key, key mismatch, fee balance, refused). Logged
+    /// once; the next try is a full cool-off later.
+    Skipped(String),
+    /// `Reactivate` submitted to the local mempool (tx id).
+    Submitted(String),
+}
+
 /// Seat id when `account` is a seat sender (`"<id>#seat"`).
 pub fn seat_of_sender(account: &str) -> Option<&str> {
     account.strip_suffix(SEAT_SENDER_SUFFIX).filter(|s| !s.is_empty())
@@ -4210,6 +4241,9 @@ pub struct Node {
     pub presence_from_height: u64,
     /// Catch-up miss rule. `u64::MAX` = off. Runtime only, same on every seat.
     pub catchup_miss_from_height: u64,
+    /// 2.11.27 voting-seat miss rule. `u64::MAX` = off. Runtime only, same
+    /// on every seat (baked for 2300). Not snapshotted.
+    pub vote_miss_from_height: u64,
     /// v2.9.62 A13: registered keys of legacy (pre-BondV2) seats. Runtime
     /// only, identical on every seat (baked for 2300). Empty = not enforced.
     pub seat_key_registry: BTreeMap<String, String>,
@@ -4337,6 +4371,7 @@ impl Node {
         let rewards_v2_epoch = params_v2::network_rewards_v2_epoch(cfg.network_id);
         let presence_from_height = params_v2::network_presence_from_height(cfg.network_id);
         let catchup_miss_from_height = params_v2::network_catchup_miss_from_height(cfg.network_id);
+        let vote_miss_from_height = params_v2::network_vote_miss_from_height(cfg.network_id);
         let seat_key_registry = params_v2::network_seat_keys(cfg.network_id);
         let eth_v3_bridge = eth_v3_bridge_or_panic(crate::evm_spv::sepolia_qc_v3_bridge_addr());
         Self {
@@ -4512,6 +4547,7 @@ impl Node {
             rewards_v2_epoch,
             presence_from_height,
             catchup_miss_from_height,
+            vote_miss_from_height,
             seat_key_registry,
             last_settle: None,
             eth_v3_bridge,
@@ -4671,6 +4707,25 @@ impl Node {
             return height >= from.saturating_add(window);
         }
         height.saturating_sub(v.last_active_height) > window
+    }
+
+    /// 2.11.27: voting-seat miss rule applies to the ledger at `height`
+    /// (needs the catch-up rule too: it reads `last_active_height`).
+    fn vote_miss_at(&self, height: u64) -> bool {
+        self.vote_miss_from_height != u64::MAX
+            && height >= self.vote_miss_from_height
+            && self.catchup_miss_at(height)
+    }
+
+    /// 2.11.27: under the voting-seat rule a round-0 miss is charged only
+    /// when the seat last packed or voted more than [`params_v2::VOTE_MISS_GRACE`]
+    /// blocks ago but no more than [`params_v2::VOTE_MISS_WINDOW`] (further
+    /// back it is still catching up). `from` is the catch-up rule height; a
+    /// seat not seen since then (`last_active_height == 0`) counts from it.
+    fn vote_miss_charged(v: &ValidatorInfo, height: u64, from: u64) -> bool {
+        let last = if v.last_active_height == 0 { from } else { v.last_active_height };
+        let gap = height.saturating_sub(last);
+        gap > crate::params_v2::VOTE_MISS_GRACE && gap <= crate::params_v2::VOTE_MISS_WINDOW
     }
 
     /// Uptime floor and the post-jail earn streak apply at `height`.
@@ -5233,6 +5288,87 @@ impl Node {
     /// - From `H_act` (A11): the round-0 seat's `missed_turns` resets when it
     ///   sealed, else +1; at 20 it goes inactive unless that would leave fewer
     ///   than 6 eligible seats.
+    /// 2.11.27 auto-reactivate (node-local, no activation height). When this
+    /// node's own seat is `inactive`, not jailed, bonded, and the node has been
+    /// caught up to the network tip for `cooloff` blocks, submit
+    /// `Reactivate{validator: id}` signed by the seat's own account
+    /// (`tx.account == id`). At most one attempt per `cooloff` blocks. Never
+    /// fires for an active seat (that would set `earn_locked` again) or a
+    /// jailed one (that needs `Unjail`). Missing key, an on-chain account key
+    /// that differs from the seat key, or too little fee balance are reported
+    /// as [`AutoReactivateOutcome::Skipped`], never a panic or a retry loop.
+    pub fn auto_reactivate_tick(&mut self, st: &mut AutoReactivate, cooloff: u64) -> AutoReactivateOutcome {
+        if !self.rv2_open() {
+            st.caught_up_since = None;
+            return AutoReactivateOutcome::Idle("rewards-v2 not open");
+        }
+        let id = self.id.clone();
+        let Some(v) = self.validators.get(&id) else {
+            st.caught_up_since = None;
+            return AutoReactivateOutcome::Idle("not a seat");
+        };
+        if v.jailed {
+            st.caught_up_since = None;
+            return AutoReactivateOutcome::Idle("jailed");
+        }
+        if !v.inactive {
+            st.caught_up_since = None;
+            return AutoReactivateOutcome::Idle("active");
+        }
+        if v.bond == 0 || (v.v2_seat && v.bond < crate::params_v2::MIN_BOND_V2) {
+            st.caught_up_since = None;
+            return AutoReactivateOutcome::Idle("not bonded");
+        }
+        if self.still_lagging() || !self.peers_have_spoken() {
+            st.caught_up_since = None;
+            return AutoReactivateOutcome::Lagging;
+        }
+        let tip = self.tip_height;
+        let since = *st.caught_up_since.get_or_insert(tip);
+        let up = tip.saturating_sub(since);
+        if up < cooloff {
+            return AutoReactivateOutcome::CoolingOff { up, need: cooloff };
+        }
+        if let Some(a) = st.last_attempt {
+            let ago = tip.saturating_sub(a);
+            if ago < cooloff {
+                return AutoReactivateOutcome::Backoff { since: ago, need: cooloff };
+            }
+        }
+        if self.mempool.iter_candidates().any(|t| t.account == id) {
+            return AutoReactivateOutcome::Pending;
+        }
+        st.last_attempt = Some(tip);
+        let Some(ring_pk) = self.keys.public_hex(&id) else {
+            return AutoReactivateOutcome::Skipped(format!("no key for {id} in the key ring"));
+        };
+        if let Some(chain_pk) = self.account_public_key(&id) {
+            if !crate::crypto::hex_eq(&chain_pk, &ring_pk) {
+                return AutoReactivateOutcome::Skipped(format!(
+                    "account {id} has a different on-chain key from the seat key; send Reactivate from the wallet or bond owner (falcon-pl-ctl reactivate)"
+                ));
+            }
+        }
+        let fee = self.current_min_fee();
+        let acct = self.state.get(&id);
+        if acct.balance < fee {
+            return AutoReactivateOutcome::Skipped(format!(
+                "account {id} balance {} is below the {fee} FPL fee; fund {id} to auto-reactivate",
+                acct.balance
+            ));
+        }
+        let body = TxBody::Reactivate { validator: id.clone() };
+        let tx = match Tx::sign_body(&self.keys, &id, acct.sequence, "", 0, fee, self.cfg.network_id, body) {
+            Ok(t) => t,
+            Err(e) => return AutoReactivateOutcome::Skipped(format!("cannot sign Reactivate: {e}")),
+        };
+        let tx_id = tx.tx_id.clone();
+        match self.submit_tx(tx) {
+            Ok(_) => AutoReactivateOutcome::Submitted(tx_id),
+            Err(e) => AutoReactivateOutcome::Skipped(format!("Reactivate refused: {e}")),
+        }
+    }
+
     fn rv2_ledger_hook(
         &self,
         vals: &mut BTreeMap<String, ValidatorInfo>,
@@ -5266,6 +5402,7 @@ impl Node {
             }
         }
         let catchup_rule = self.catchup_miss_at(height);
+        let vote_rule = self.vote_miss_at(height);
         if let Some(r0) = round0 {
             if r0 == packer {
                 if let Some(v) = vals.get_mut(r0) {
@@ -5277,7 +5414,11 @@ impl Node {
             } else {
                 let eligible = vals.values().filter(|v| v.lottery_weight() > 0.0).count();
                 if let Some(v) = vals.get_mut(r0) {
-                    let excused = catchup_rule && Self::miss_excused(v, height, self.catchup_miss_from_height);
+                    let excused = if vote_rule {
+                        !Self::vote_miss_charged(v, height, self.catchup_miss_from_height)
+                    } else {
+                        catchup_rule && Self::miss_excused(v, height, self.catchup_miss_from_height)
+                    };
                     if !v.inactive && !v.jailed && !excused {
                         v.missed_turns = v.missed_turns.saturating_add(1);
                         if u64::from(v.missed_turns) >= crate::params_v2::MISSED_TURNS_INACTIVE
@@ -5299,6 +5440,12 @@ impl Node {
                 }
                 let Some(v) = vals.get_mut(&id) else { continue };
                 v.last_active_height = height;
+                // 2.11.27 voting-seat rule: a pack or a counted vote ends the
+                // run of charged misses (`missed_turns` counts consecutive
+                // silent turns), so a voting seat never drifts to 20.
+                if vote_rule {
+                    v.missed_turns = 0;
+                }
                 if !v.jailed && v.inactive {
                     v.inactive = false;
                     v.missed_turns = 0;
@@ -26440,3 +26587,5 @@ mod swap_route_tests;
 mod bitvm2_tree_capacity_tests;
 #[cfg(test)]
 mod round_split_tests;
+#[cfg(test)]
+mod vote_miss_tests;
