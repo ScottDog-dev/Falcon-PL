@@ -271,3 +271,83 @@ Merkle hashing on the GPU stays at 12–27× faster than the CPU (section 7).
 1. **Proof-size work first** (merkle caps, blowup sweep, multi-transaction fact registry), measured on the toy AIR. About 1 week.
 2. **The Falcon AIR:** Keccak-f permutation, mod-q NTT multiply, norm bound, decoding, committee checks. Then measure prove time and RAM on CPU and with GPU NTT/Merkle. About 3–5 weeks.
 
+
+
+## 12. M2b: proof size, blowup sweep, staged submit, prover RAM (13 Dec 2026)
+
+Code is in `tools/pq-stark/m2b`: the Rust prover v0.2 and `StarkVerifierV3.sol`. It is the same toy AIR, transcript and field as M2. Changes from M2:
+
+- **Merkle multi-proofs** for all trees (trace, composition, every FRI layer). Query leaves are de-duplicated and sorted, and sibling nodes the verifier can compute itself are not sent. The verifier rejects trailing or missing nodes.
+- **Blowup is a deployment parameter** (16, 32 or 64).
+- **Staged submit:**
+  - `submitChunk` verifies one range of queries against the full transcript and records the range in `doneMask[transcript]`.
+  - The header is accepted once every range is covered. Anyone can submit a chunk.
+  - Each chunk carries the small common header: roots, OOD values, final polynomial, nonce.
+  - `verifyTx` is the one-transaction path and requires the full range.
+- **Prover RAM.** The prover no longer keeps:
+  - copies of the leaves;
+  - arrays of domain points or denominators (inversions are batched per 4,096-point chunk);
+  - the composition interpolation (H(z) comes from the AIR formula; `--selfcheck` still interpolates and asserts it in tests);
+  - the DEEP values (computed inside the first FRI fold).
+
+**Tests:** 13 of 13 pass, covering:
+- the honest proof;
+- a wrong public output;
+- a tampered OOD value, trace value, trace node, composition value, FRI value or FRI node;
+- a bad nonce;
+- a partial range submitted as full;
+- an invalid trace, rejected at `final`;
+- staged: two chunks accept, one chunk alone does not, and a tampered chunk is rejected.
+
+**Security profiles.** Both use 20 bits of grinding.
+- Provable ~100 bits: Q·log2(blowup)/2 + 20 ≥ 100.
+- Conjectured ~100 bits: Q·log2(blowup) + 20 ≥ 100.
+
+All rows below were measured on local anvil (`--hardfork prague`) with real transactions. "Fits one tx" means calldata at most 128 KB (131,072 B) **and** gas at most 2^24 (16,777,216).
+
+### Provable ~100 bits
+
+| Rows T | Blowup | Queries | Proof bytes | Calldata (1 tx) | Fits one tx | Gas, 1 tx | Gas, 2-tx staged (total) | Prove time | Prover peak RAM |
+|---|---|---|---|---|---|---|---|---|---|
+| 2^16 | 16 | 40 | 108,552 | 109,060 | yes | 9,280,033 | 9,066,991 (4,555,713 + 4,511,278) | 0.52 s | 262 MB |
+| 2^16 | 32 | 32 | 93,992 | 94,500 | yes | 7,627,933 | – | 0.63 s | 380 MB |
+| 2^16 | 64 | 27 | 84,616 | 85,124 | yes | 6,609,375 | – | 1.10 s | 623 MB |
+| 2^18 | 16 | 40 | 122,920 | 123,428 | yes (tight) | 10,773,468 | 10,647,703 | 0.88 s | 628 MB |
+| 2^18 | 32 | 32 | 103,528 | 104,036 | yes | 8,653,630 | – | 1.62 s | 1.1 GB |
+| 2^18 | 64 | 27 | 95,560 | 96,068 | yes | 7,654,368 | – | 3.14 s | 2.0 GB |
+| 2^20 | 16 | 40 | 148,712 | 149,220 | **no** (calldata) | (12,212,614 on local anvil) | **11,977,692** (5,999,756 + 5,977,936) | 3.34 s | 2.1 GB |
+| 2^20 | 32 | 32 | 127,240 | 127,748 | yes (very tight) | 9,910,270 | 9,829,422 | 6.73 s | 4.0 GB |
+| 2^20 | 64 | 27 | 115,112 | 115,620 | yes | 8,622,534 | 8,606,405 | 13.39 s | 7.7 GB |
+
+### Conjectured ~100 bits
+
+| Rows T | Blowup | Queries | Proof bytes | Calldata | Fits one tx | Gas, 1 tx | Prove time | Prover peak RAM |
+|---|---|---|---|---|---|---|---|---|
+| 2^16 | 16 | 20 | 57,800 | 58,308 | yes | 4,532,807 | 0.45 s | 262 MB |
+| 2^16 | 32 | 16 | 50,088 | 50,596 | yes | 3,797,788 | 0.61 s | 376 MB |
+| 2^16 | 64 | 14 | 46,568 | 47,076 | yes | 3,446,076 | 1.09 s | 615 MB |
+| 2^18 | 16 | 20 | 65,992 | 66,500 | yes | 5,312,741 | 0.87 s | 627 MB |
+| 2^18 | 32 | 16 | 55,304 | 55,812 | yes | 4,275,963 | 1.54 s | 1.1 GB |
+| 2^18 | 64 | 14 | 53,256 | 53,764 | yes | 3,989,837 | 3.19 s | 2.0 GB |
+| 2^20 | 16 | 20 | 79,368 | 79,876 | yes | 5,976,848 | 3.35 s | 2.1 GB |
+| 2^20 | 32 | 16 | 68,360 | 68,868 | yes | 4,945,842 | 6.81 s | 4.0 GB |
+| 2^20 | 64 | 14 | 62,376 | 62,884 | yes | 4,412,655 | 13.36 s | 7.7 GB |
+
+The EIP-7623 floor never applied in any transaction. The per-transaction floors are in the run log.
+
+### Findings
+
+1. **Multi-proofs cut proof size by 24–30%.** At T = 2^16 with 40 queries, the proof went from 148,136 to 108,552 bytes; at T = 2^20, from 196,040 to 148,712 bytes.
+   - Verify **gas went up** about 15–25% (for example 7,805,448 → 9,280,033), because the multi-proof, sort and slot lookups are plain Solidity with memory arrays.
+   - Rewriting `_multi`/`_sortUnique` in assembly is the next gas step. Not measured yet.
+2. **Higher blowup** cuts both proof size and gas at the same security level, at the cost of prover time and RAM. Blowup 64 versus 16 gives about 20–30% fewer bytes and about 25–30% less gas, with about 4× the prove time.
+3. **Staged submit works and costs no more in total.** Two chunks came to 0.2–2% *less* total gas than one transaction, because the quadratic memory cost per transaction is smaller. Each chunk is about 58–80 KB and about 4.5–6.0M gas. This is the path for the provable profile once the real Falcon AIR adds columns.
+4. **Prover RAM is about 5× lower.** At T = 2^20 with blowup 16 it went from 10.5 GB to 2.1 GB (`VmHWM`), and prove time from 5.9 s to 3.3 s.
+5. **Both profiles fit under the 2^24 gas cap** everywhere measured. Gas is still 2.1–7.6× today's 1,609,061 on the toy AIR.
+
+### Recommendation, to be confirmed on the real AIR in M3
+
+- **Provable profile:** blowup 32–64, plus a 2–3 transaction staged submit (worst measured chunk about 80 KB and about 6M gas).
+- **Conjectured profile:** blowup 32, one transaction.
+- Next gas work, in this order: an assembly multi-proof, one batched inversion per transaction instead of one per query, and calldata packing.
+
