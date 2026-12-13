@@ -1036,3 +1036,18 @@ were restored from the dump's I line (tools: /workspace/pqw4/fixfin.py, not comm
 with the fixed binary.
 
 **Next:** B (iz_t, igz_t, kappa_t as product-checked hints), then C (leaf accumulation and e == fin(y^8)).
+
+**Addendum: (a) b64 at 3 tx (measured after the first slice 7 commit).**
+
+| profile | config | inner blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (a) provable | b64 Q27, 3 chunks | 11,214 (16,384) | 2^21 | 406.3 (416.8) | 19.39 GB | 3 | 20,624,222 | 6,876,012 | 363,084 B (121,316 B) |
+
+- Every verify transaction had status 1, and only the third chunk emitted Accepted.
+- Compared with section 22, (a) costs +3,534,447 gas (+20.7%) and +64,448 B of calldata.
+- Each chunk is still under 128 KiB, with 9,756 B of headroom at the largest.
+- On each of the 3 (a) chunks, the honest, tampered, binding, challenge and wrong-inner-fin tests pass (21/21 per chunk).
+  The wrong-inner-fin test is the full-size wrong-fin tamper.
+- The full-size (a) prover cheat with a wrong fin (`--cheat 6`) was stopped by PID to leave time for the honest (a) run,
+  so it was **not** measured. Wrong-fin is covered at full size by the public-fin tamper above, and at fixture size by
+  the prover cheat.
