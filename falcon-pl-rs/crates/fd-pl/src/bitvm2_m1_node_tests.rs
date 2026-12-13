@@ -19,6 +19,7 @@ fn node() -> Node {
 
 fn attest() -> crate::bridge::Bitvm2AttestV2 {
     crate::bridge::Bitvm2AttestV2 {
+        proof_system: String::new(),
         note_id: "n".into(),
         claim_txid_hex: "cc".repeat(32),
         checkpoint_height: 63,

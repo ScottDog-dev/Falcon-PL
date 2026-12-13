@@ -108,6 +108,9 @@ pub struct Bitvm2Claim {
     pub claim_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub statement_digest_hex: String,
+    /// Empty = Groth16/BN254 attest (M1). `native-v1` = checked by the ledger itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proof_system: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proof_hex: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -180,4 +183,31 @@ pub fn verify_attest(
         public_hex,
         statement_digest_hex,
     )
+}
+
+/// `Bitvm2AttestV2.proof_system` for the PQ native attest (phase 2a): no proof bytes;
+/// the ledger checks the claim leaf is in its own claim tree, the final checkpoint and
+/// the SPV payout. Only hashes (SHA-256 SPV, the ledger's own state); no pairing.
+pub const BITVM2_PROOF_NATIVE_V1: &str = "native-v1";
+
+/// Statement digest recorded for a native attest (SHA-256, domain separated).
+pub fn native_attest_digest_hex(
+    note_id: &str,
+    dest_h160: &[u8],
+    amount: u64,
+    checkpoint_height: u64,
+    header: &[u8],
+    pegout_internal: &[u8],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"fpl-bitvm2-native-attest-v1|");
+    h.update((note_id.len() as u32).to_be_bytes());
+    h.update(note_id.as_bytes());
+    h.update(dest_h160);
+    h.update(amount.to_be_bytes());
+    h.update(checkpoint_height.to_be_bytes());
+    h.update(header);
+    h.update(pegout_internal);
+    hex::encode(h.finalize())
 }

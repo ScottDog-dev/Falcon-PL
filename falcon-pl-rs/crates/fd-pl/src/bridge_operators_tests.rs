@@ -180,6 +180,7 @@ fn bridge_e2e_register_attest_finalize_disprove_slash_settle() {
     )
     .unwrap();
     let attest = Bitvm2AttestV2 {
+        proof_system: String::new(),
         note_id: note.clone(),
         claim_txid_hex: "cc".repeat(32),
         checkpoint_height: ckpt_h,
@@ -549,6 +550,7 @@ fn m1_attest_with_snarkjs_proof_and_imported_vk() {
     let public_be: Vec<Vec<u8>> = public_hex.iter().map(|h| hex::decode(h).unwrap()).collect();
     let digest = hex::encode(fd_pl_bitvm2::statement_digest(&hex::decode(&proof_hex).unwrap(), &public_be));
     let attest = |proof_hex: String| Bitvm2AttestV2 {
+        proof_system: String::new(),
         note_id: note.clone(),
         claim_txid_hex: "cc".repeat(32),
         checkpoint_height: 127,
@@ -627,4 +629,73 @@ fn withdraw_vk_is_testnet4_only() {
     let n = Node::new("v1", ChainConfig { network_id: crate::NETWORK_ID_PUBLIC_TESTNET_2300, ..ChainConfig::default() },
         KeyRing::new(CryptoScheme::HmacDev), &[]);
     assert_eq!(n.bitvm2_vk, vk);
+}
+
+
+/// PQ phase 2a: `proof_system: native-v1` attest. No Groth16 VK and no proof bytes: the
+/// ledger checks the claim leaf in its own tree, the final checkpoint and the SPV payout.
+/// Refused before its height gate, with proof bytes, or when the leaf is not in the tree;
+/// a native claim cannot be "disproved" on the ledger (nothing pairing-based to re-check).
+#[test]
+fn native_attest_pq_no_groth16() {
+    let (note, dest, amount, pegout_raw, _txid, _input) = snarkjs_attest_statement();
+    let k = ring();
+    let mut n = node(&k);
+    n.bitvm2_m1_from_height = 0;
+    n.tip_height = 300;
+    n.bitvm2_vk = Vec::new(); // no BN254 key at all
+    {
+        let r = n.bridge.rail_mut(RAIL_BTC).unwrap();
+        r.open_bitvm2_withdraw(&note, "alice", &dest, amount, 100).unwrap();
+        r.record_fpl_checkpoint(128, &"ab".repeat(32));
+    }
+    mine(&mut n, &pegout_raw, 200, 205);
+    let attest = || Bitvm2AttestV2 {
+        note_id: note.clone(),
+        claim_txid_hex: "cc".repeat(32),
+        checkpoint_height: 127,
+        btc_height: 200,
+        pegout_raw_tx_hex: hex::encode(&pegout_raw),
+        proof_system: crate::bitvm2_exit::BITVM2_PROOF_NATIVE_V1.into(),
+        ..Default::default()
+    };
+    // gate off (default u64::MAX off the Falcon testnet unless configured)
+    n.bitvm2_native_attest_from_height = u64::MAX;
+    let e = send(&mut n, &k, "op1", 0, TxBody::Bitvm2AttestV2 { attest: attest() }).unwrap_err();
+    assert!(e.contains("activation height"), "{e}");
+    n.bitvm2_native_attest_from_height = 0;
+    // unknown proof system
+    let mut bad = attest();
+    bad.proof_system = "stark-x".into();
+    assert!(send(&mut n, &k, "op1", 0, TxBody::Bitvm2AttestV2 { attest: bad }).unwrap_err().contains("unknown proof_system"));
+    // native must not carry proof bytes
+    let mut bad = attest();
+    bad.proof_hex = "00".into();
+    assert!(send(&mut n, &k, "op1", 0, TxBody::Bitvm2AttestV2 { attest: bad }).unwrap_err().contains("no proof"));
+    // leaf must be in the ledger claim tree
+    let leaves = n.bridge.rail(RAIL_BTC).unwrap().bitvm2_claim_leaves.clone();
+    n.bridge.rail_mut(RAIL_BTC).unwrap().bitvm2_claim_leaves.clear();
+    assert!(send(&mut n, &k, "op1", 0, TxBody::Bitvm2AttestV2 { attest: attest() }).unwrap_err().contains("claim tree"));
+    n.bridge.rail_mut(RAIL_BTC).unwrap().bitvm2_claim_leaves = leaves;
+    // Groth16 path still refused without a VK (unchanged)
+    let mut g = attest();
+    g.proof_system = String::new();
+    assert!(send(&mut n, &k, "op1", 0, TxBody::Bitvm2AttestV2 { attest: g }).is_err());
+    // accepted
+    send(&mut n, &k, "op1", 0, TxBody::Bitvm2AttestV2 { attest: attest() }).unwrap();
+    let c = n.bridge.rail(RAIL_BTC).unwrap().bitvm2_claims[&note].clone();
+    assert_eq!(c.status, crate::bitvm2_exit::Bitvm2Status::ClaimPosted);
+    assert_eq!(c.proof_system, "native-v1");
+    assert_eq!(c.statement_digest_hex.len(), 64);
+    assert!(c.proof_hex.is_empty() && c.public_hex.is_empty());
+    let e = n.bridge.rail_mut(RAIL_BTC).unwrap().disprove_bitvm2_v2(&note, &[1u8]).unwrap_err();
+    assert!(e.contains("nothing to disprove"), "{e}");
+}
+
+#[test]
+fn native_attest_off_on_falcon_testnet_by_default() {
+    assert_eq!(crate::params_v2::bitvm2_native_attest_from_height(crate::NETWORK_ID_PUBLIC_TESTNET_2300), u64::MAX);
+    // the body field is optional: old Groth16 bodies serialize exactly as before
+    let a = Bitvm2AttestV2::default();
+    assert!(!serde_json::to_string(&a).unwrap().contains("proof_system"));
 }

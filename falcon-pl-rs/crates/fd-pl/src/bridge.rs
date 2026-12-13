@@ -441,6 +441,10 @@ pub struct Bitvm2AttestV2 {
     pub proof_hex: String,
     pub public_hex: Vec<String>,
     pub statement_digest_hex: String,
+    /// Empty = Groth16/BN254 (M1). `native-v1` (PQ phase 2a, height-gated in the node):
+    /// proof_hex / public_hex / statement_digest_hex must be empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proof_system: String,
 }
 
 impl RailState {
@@ -2098,6 +2102,7 @@ impl RailState {
         self.bitvm2_claim_root = crate::bitvm2_exit::mimc_root_from_leaves(&self.bitvm2_claim_leaves)?;
         let leaf_hex = crate::bitvm2_exit::mimc_leaf_hex(note_id, &dest_h160, amount);
         let claim = crate::bitvm2_exit::Bitvm2Claim {
+            proof_system: String::new(),
             note_id: note_id.to_string(),
             from: from.to_string(),
             dest: dest.to_string(),
@@ -2221,7 +2226,11 @@ impl RailState {
         vk_bytes: &[u8],
         applying_height: u64,
     ) -> Result<(), String> {
-        if vk_bytes.is_empty() {
+        let native = a.proof_system == crate::bitvm2_exit::BITVM2_PROOF_NATIVE_V1;
+        if !native && !a.proof_system.is_empty() {
+            return Err(format!("bitvm2 attest: unknown proof_system {}", a.proof_system));
+        }
+        if !native && vk_bytes.is_empty() {
             return Err("bitvm2 v2: no ceremony verifying key in this release".into());
         }
         let c = self
@@ -2305,7 +2314,24 @@ impl RailState {
         }
         let pegout = crate::bitvm2_exit::pegout_txid_bytes(&pegout_display)?;
         let header = crate::bitvm2_exit::checkpoint_header_hash(a.checkpoint_height, &ckpt_hash);
-        crate::bitvm2_exit::verify_withdraw_attest_vk_bytes(
+        let digest = if native {
+            if !a.proof_hex.is_empty() || !a.public_hex.is_empty() || !a.statement_digest_hex.is_empty() {
+                return Err("native attest carries no proof".into());
+            }
+            let leaf = c.mimc_leaf_hex.to_ascii_lowercase();
+            if leaf.is_empty() || !self.bitvm2_claim_leaves.iter().any(|l| l.eq_ignore_ascii_case(&leaf)) {
+                return Err("claim leaf not in the ledger claim tree".into());
+            }
+            crate::bitvm2_exit::native_attest_digest_hex(
+                &a.note_id,
+                &dest_h160[..],
+                c.amount,
+                a.checkpoint_height,
+                &header[..],
+                &pegout[..],
+            )
+        } else {
+            crate::bitvm2_exit::verify_withdraw_attest_vk_bytes(
             vk_bytes,
             &a.note_id,
             &dest_h160,
@@ -2318,6 +2344,8 @@ impl RailState {
             &a.public_hex,
             &a.statement_digest_hex,
         )?;
+            a.statement_digest_hex.clone()
+        };
         self.apply_bitvm2_attest(
             &a.note_id,
             operator,
@@ -2325,9 +2353,12 @@ impl RailState {
             &a.claim_txid_hex,
             &a.proof_hex,
             &a.public_hex,
-            &a.statement_digest_hex,
+            &digest,
         )?;
         if let Some(cl) = self.bitvm2_claims.get_mut(&a.note_id) {
+            if native {
+                cl.proof_system = crate::bitvm2_exit::BITVM2_PROOF_NATIVE_V1.to_string();
+            }
             cl.checkpoint_height = a.checkpoint_height;
             cl.pegout_btc_height = a.btc_height;
             cl.attest_height = applying_height;
@@ -2365,6 +2396,9 @@ impl RailState {
             && c.status != crate::bitvm2_exit::Bitvm2Status::ClaimPosted
         {
             return Err("bitvm2 claim not in assert/challenge".into());
+        }
+        if c.proof_system == crate::bitvm2_exit::BITVM2_PROOF_NATIVE_V1 {
+            return Err("native attest: checked by the ledger at attest, nothing to disprove".into());
         }
         if c.checkpoint_height == 0 {
             return Err("claim has no M1 attestation".into());
@@ -4090,6 +4124,7 @@ mod tests {
         )
         .unwrap();
         let attest = Bitvm2AttestV2 {
+            proof_system: String::new(),
             note_id: note.clone(),
             claim_txid_hex: "cc".repeat(32),
             checkpoint_height: ckpt_h,

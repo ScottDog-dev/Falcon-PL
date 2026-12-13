@@ -554,6 +554,7 @@ impl Node {
         let eth_lc_gloas_from_height = crate::network_eth_lc_gloas_from_height(cfg.network_id);
         let eth_v3_from_height = crate::network_eth_v3_from_height(cfg.network_id);
         let bitvm2_m1_from_height = crate::params_v2::bitvm2_m1_from_height(cfg.network_id);
+        let bitvm2_native_attest_from_height = crate::params_v2::bitvm2_native_attest_from_height(cfg.network_id);
         let bitvm2_vk = crate::bitvm2_exit::withdraw_vk_for_network(cfg.network_id);
         let ring_restore_from_height = crate::params_v2::ring_restore_from_height(cfg.network_id);
         let claim_enroll_from_height = crate::params_v2::claim_enroll_from_height(cfg.network_id);
@@ -736,6 +737,7 @@ impl Node {
             eth_lc_gloas_from_height,
             eth_v3_from_height,
             bitvm2_m1_from_height,
+            bitvm2_native_attest_from_height,
             bitvm2_vk,
             ring_restore_from_height,
             claim_enroll_from_height,

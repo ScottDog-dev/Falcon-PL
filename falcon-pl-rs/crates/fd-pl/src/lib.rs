@@ -4178,6 +4178,8 @@ pub struct Node {
     pub eth_v3_from_height: u64,
     /// M1: [`crate::params_v2::bitvm2_m1_from_height`]; runtime only.
     pub bitvm2_m1_from_height: u64,
+    /// PQ phase 2a: [`crate::params_v2::bitvm2_native_attest_from_height`]; runtime only.
+    pub bitvm2_native_attest_from_height: u64,
     /// M1: compressed Groth16 VK for `Bitvm2AttestV2` (ceremony constant;
     /// tests may override). Runtime only.
     pub bitvm2_vk: Vec<u8>,
@@ -4348,6 +4350,7 @@ impl Node {
         let eth_lc_gloas_from_height = network_eth_lc_gloas_from_height(cfg.network_id);
         let eth_v3_from_height = network_eth_v3_from_height(cfg.network_id);
         let bitvm2_m1_from_height = crate::params_v2::bitvm2_m1_from_height(cfg.network_id);
+        let bitvm2_native_attest_from_height = crate::params_v2::bitvm2_native_attest_from_height(cfg.network_id);
         let bitvm2_vk = crate::bitvm2_exit::withdraw_vk_for_network(cfg.network_id);
         let ring_restore_from_height = crate::params_v2::ring_restore_from_height(cfg.network_id);
         let claim_enroll_from_height = crate::params_v2::claim_enroll_from_height(cfg.network_id);
@@ -4522,6 +4525,7 @@ impl Node {
             eth_lc_gloas_from_height,
             eth_v3_from_height,
             bitvm2_m1_from_height,
+            bitvm2_native_attest_from_height,
             bitvm2_vk,
             ring_restore_from_height,
             claim_enroll_from_height,
@@ -8479,6 +8483,9 @@ impl Node {
         let h = self.tip_height.saturating_add(1);
         if !self.bitvm2_m1_at(h) {
             return Err("Bitvm2AttestV2 before the M1 height".into());
+        }
+        if !attest.proof_system.is_empty() && h < self.bitvm2_native_attest_from_height {
+            return Err("native BitVM2 attest before its activation height".into());
         }
         let vk = self.bitvm2_vk.clone();
         let rail = self.bitvm2_rail_for_note(&attest.note_id);
@@ -16860,6 +16867,7 @@ impl Node {
                     "statement_digest_hex": c.statement_digest_hex,
                     "operator": c.operator,
                     "attest_height": c.attest_height,
+                    "proof_system": c.proof_system,
                 })).collect::<Vec<_>>(),
                 "bitvm_claims": r.bitvm_claims.values().map(|c| serde_json::json!({
                     "note_id": c.note_id,
