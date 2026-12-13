@@ -16867,6 +16867,7 @@ impl Node {
                     "statement_digest_hex": c.statement_digest_hex,
                     "operator": c.operator,
                     "attest_height": c.attest_height,
+                    "proof_system": c.proof_system,
                 })).collect::<Vec<_>>(),
                 "bitvm_claims": r.bitvm_claims.values().map(|c| serde_json::json!({
                     "note_id": c.note_id,

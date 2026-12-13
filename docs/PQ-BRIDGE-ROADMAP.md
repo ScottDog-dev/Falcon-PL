@@ -286,8 +286,108 @@ From about 10 claims per header, the per-claim `openClaim` + `take` cost (237,27
 
 ### 8.5 Next step
 
+Steps 1 and 2 were done in pass 2; see section 9.
+
 1. **ETH header STARK prototype (2b).** Prove "4 distinct Falcon-512 signatures from the committee tree over the v2 statement, plus the next committee root" as **one** proof per header, with a RISC Zero or SP1 STARK receipt (no Groth16 wrap).
    - Measure proving time, memory and receipt size against the 4 × 810 s Groth16 numbers above.
    - Then measure the gas of an on-chain FRI/STARK verifier on anvil and compare it with 1,609,061. That number decides between a STARK header and the hybrid direct-Falcon V4 (phase 3).
 2. **BTC4 native attest on a dev network** (`FPL_BITVM2_NATIVE_ATTEST_FROM_HEIGHT`): run the regtest peg-out → native attest flow end to end, then propose a Falcon testnet activation height.
 3. **V4 relayer fee and `openClaims` batching.** Implement them in the next contract together with whichever header check wins step 1, and measure them on anvil.
+
+## 9. Pass 2 of the PQ hardening work (13 Dec 2026): ETH header candidates measured, native BTC attest run end to end
+
+All numbers below are from local runs on the test machine (local anvil/forge and regtest, dev network only). Nothing was deployed to a real chain, and no bridge was upgraded.
+
+### 9.1 Option (b): verify Falcon-512 directly in the contract
+
+- Verifier: ZKNox **ETHFALCON** (`github.com/ZKNoxHQ/ETHFALCON`, commit `16df086`). It is the only credible public Solidity Falcon verifier. It is **experimental and unaudited**, and its README says "DO NOT USE IN PRODUCTION".
+- Harness: `tools/pq-eth-proto/ethfalcon/FplCommitteeGas.t.sol`. Copy it into the ETHFALCON `test/` folder and run `forge test --match-path test/FplCommitteeGas.t.sol -vv`. It verifies **our own 4 committee signatures** (the same local throwaway committee and v2 header statement used for the Groth16 run in 8.3), in NIST encoding with SHAKE256 hash-to-point. No re-signing is needed: our signatures are standard NIST Falcon-512.
+- Gas is measured with `gasleft()` around the work inside forge (solc 0.8.25, optimizer 10,000 runs, cancun). It excludes the 21,000 base cost and calldata.
+
+| Path (4 signatures, our real sigs) | Gas per sig | Gas for 4 |
+|---|---|---|
+| Decode pk and sig, NTT the key, verify | 4,738,231 – 4,752,640 | **18,983,284** |
+| Same, but the key's NTT is precomputed (stored at rotation) | 4,265,670 – 4,277,244 | **17,086,261** |
+| Library benchmark, verify only on precompacted input (KAT vector) | 3,782,791 | ~15.1M (×4) |
+| Library "EVM" variant: keccak hash-to-point, a *different* scheme | 1,432,038 | ~5.7M (×4) |
+
+- Correctness checks passed: a tampered header byte is rejected, and a wrong signer's key is rejected.
+- **Verdict:** NIST Falcon direct verification costs about **17.1M–19.0M gas per header, or 10.6–11.8× today's 1,609,061**. That is above the EIP-7825 per-transaction gas cap of 16,777,216 (2^24), so 4 signatures do not fit in one transaction. They could be split across transactions, or a keccak-variant second signature could be used (about 5.7M, but validators would have to sign a non-standard variant too). Either way the verifier is unaudited.
+
+### 9.2 Option (a): one STARK per header (RISC Zero, no Groth16 wrap)
+
+- Prototype: `tools/pq-eth-proto/fplqc` (RISC Zero 3.1.0, CPU prover).
+  - The guest reads the v2 statement, the 6 committee public keys and 4 (index, signature) pairs.
+  - It verifies every signature with our own Falcon-512 verify code (copied verbatim from `fd-pl-snark/src/falcon/native.rs`, without the arkworks parts), refuses duplicate signers, and requires at least 4.
+  - It commits `(statement, sha256(committee pks), signer bitmap)` to the journal.
+- Measured:
+  - Execution: **17,866,864 user cycles, 18 segments**, 0.20 s to execute.
+  - A tampered statement makes the guest panic ("bad falcon sig"), so no proof can be produced.
+  - Proving (succinct STARK receipt, CPU, 32 threads): **1,281.6 s wall (21 min 22 s)**, total 18,874,368 cycles, peak memory **about 9.6 GB** (`/usr/bin/time` max RSS 9,638,144 kB). Receipt **224,234 bytes** (seal 222,668 bytes, journal 504 bytes); local verify 10.3 ms. The machine was also running the light regtest flow in 9.4 at the time. Compare: Groth16 today is 4 proofs × ~810 s single-threaded, ~5.7 GB each, 1,867 bytes per proof.
+- **Not measured (unknown):** the gas of an on-chain STARK verifier.
+  - RISC Zero and SP1 only ship EVM verifiers for the **Groth16-wrapped** receipt, and that wrap is exactly the non-PQ part we want to remove.
+  - No maintained, audited EVM verifier exists for their raw STARK/FRI receipts.
+  - A lower bound from calldata alone: posting the 222,668-byte seal costs at least **~3.56M gas** in calldata at 16 gas per non-zero byte (and up to ~8.9M under the EIP-7623 floor of 40 gas per byte), before any verification work. That alone is already 2.2× or more of today's 1,609,061. Recursion or compression to a smaller STARK could shrink this, but that was not measured.
+- Cost of building it: writing and auditing a FRI verifier for the RISC Zero recursion circuit in Solidity, plus keeping it in step with RISC Zero releases. That is weeks of specialist work plus an audit, not a one-pass item.
+
+### 9.3 Recommendation for the ETH header
+
+| | Today (Groth16 ×4) | (b) direct Falcon | (a) STARK, no wrap |
+|---|---|---|---|
+| Gas per header | 1,609,061 (measured) | 17.1M–19.0M (measured, forge) | unknown; calldata floor in 9.2 |
+| Off-chain prove time | 4 × ~810 s | none | see 9.2 |
+| PQ | no (BN254) | yes | yes (hash-based) |
+| Audited verifier | our circuit, local ceremony | no (ETHFALCON is experimental) | none exists |
+
+- Neither option is ready to ship.
+- **(a)** is the right long-term target. It gives one small public input per header, and the per-claim cost stays as in 8.4. But its verifier does not exist yet.
+- **(b)** is measurable today, but it breaks the per-transaction gas cap and is 11× the current cost.
+- Suggested order:
+  1. Keep V3 Groth16 on real chains (no upgrade, as agreed).
+  2. Watch for a Falcon verify precompile (e.g. the EIP-7619 proposal) or an audited ETHFALCON. Either one would make (b) viable; re-measure then.
+  3. In parallel, keep the RISC Zero guest above as the reference statement, so that whichever STARK verifier appears first can be plugged in.
+
+### 9.4 BTC4 native attest: end to end on regtest + local dev node
+
+Setup:
+- Build `target-pq` (this branch), dev network 2399.
+- Env: `FPL_BITVM2_NATIVE_ATTEST_FROM_HEIGHT=1`, `BTC_EXIT_MODE=bitvm2`, no withdraw VK set.
+- Script: `btc/run-native.sh` in the local test env.
+- Flow: register operator, then peg-in 0.3 BTC, `rail-withdraw` 0.1, operator payout, `rail-bitvm2-pegout`, Falcon checkpoint, native attest.
+
+| Step | Run 1 | Run 2 |
+|---|---|---|
+| Withdraw → operator payout with 7 confirmations | 17.3 s | 17.4 s |
+| Wait for the Falcon checkpoint covering the claim (filler txs on an idle dev node) | 173 s (161 pays) | 173 s (161 pays) |
+| Build the native attest body (no proving at all) | 0.07 s, 810 bytes | same |
+| Submit → `claim_posted` | ≤ 6.1 s | **1.34 s** |
+| Total, withdraw → `claim_posted` | 197.6 s | 199.0 s |
+
+- The Groth16 path for the same step (pass 4) needed a 1.06 s snarkjs prove, a trusted setup and a BN254 VK. The native path needs none of them.
+- Run 2 submitted the negative cases first:
+  - a native body that carries a `proof_hex`;
+  - an unknown `proof_system` ("stark-v9").
+  - Both were admitted to the pool but refused when applied: the claim stayed `pegout_posted` with attest height 0.
+- Only the clean native body moved the claim to `claim_posted` (attest height 68).
+- A replay of the same native attest afterwards changed nothing.
+- The status JSON did not expose `proof_system`, so this pass adds `"proof_system"` to the `bitvm2_claims` status output (`lib.rs`).
+- The checkpoint wait is the dominant time. It depends on block production on the dev node, not on the attest.
+
+### 9.5 Answer to "who pays the fee, and how much gas is a normal tx"
+
+- A plain ETH transfer costs **21,000 gas**.
+- One header (1,609,061 gas) is about **77 plain transfers**.
+- A user's own `openClaim` + `take` (194,745 + 42,529 = **237,274 gas**) is about 11 transfers. That is in the range of a typical DeFi swap.
+- Who pays:
+  - The relayer that submits the header pays the 1.61M gas up front. Anyone can be that relayer.
+  - It recovers the cost through the small per-claim `relayFee` that each user signs into their withdrawal (design in 8.4).
+  - Each user also pays their own `openClaim`/`take` gas.
+  - With batches of 10–100 claims per header, the all-in cost per user is about 398k–253k gas (8.4).
+  - Under (b) the header would cost about 17–19M, which is about 11× more per user, and it does not fit in one transaction.
+
+### 9.6 What's left
+
+1. An on-chain STARK verifier for (a). It must be built or sourced, then audited. This is multi-week.
+2. Bring the RISC Zero prove time down (GPU prover, or fewer cycles: an NTT multiply instead of the O(n²) schoolbook multiply in `poly_mul_negacyclic`).
+3. Propose a Falcon testnet activation height for the native BTC attest (it stays off on the Falcon testnet by default).
+4. V4 relayer fee and `openClaims` batching, on anvil.
