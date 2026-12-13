@@ -1098,3 +1098,10 @@ the prove times are clean wall-clock.
 - Full size, on the (b) chunks: the honest, staged, tampered, binding, challenge, public-root and inner-fin tests pass
   (24/24).
 - Full size, on each of the 3 (a) chunks: the same set passes (23/23 per chunk).
+- Full-size prover cheats. Both ran only after the honest runs had finished.
+  - (b): `--cheat 5` (one flipped bit in the y product), 2 chunks. The prover reported h_low=false, and the verifier
+    rejected both chunks.
+  - (a): `--cheat 6` (wrong public fin), 3 chunks. The prover reported h_low=false, and the verifier rejected all 3 chunks.
+
+**Next:** B (iz_t, igz_t, kappa_t as product-checked hints). B will add witness columns, and the 21,340 B of headroom in
+(a) is the budget for B and C together.
