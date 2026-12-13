@@ -16,7 +16,7 @@ fn round(s: [F; 3], r: usize, rk: &[[F; 3]]) -> [F; 3] { let k = &rk[r]; let mut
     if is_full(r) { t = [cube(t[0]), cube(t[1]), cube(t[2])]; } else { t[2] = cube(t[2]); } mds(t) }
 fn pf(h: &str) -> F { let h = h.trim_start_matches("0x"); let h = format!("{:0>64}", h); let mut l = [0u64; 4];
     for i in 0..4 { l[3 - i] = u64::from_str_radix(&h[16 * i..16 * i + 16], 16).unwrap(); } F(l).mul(r2()) }
-const NW: usize = 11; const NP: usize = 12; const NC: usize = NW + NP; const NA: usize = 41;
+const NW: usize = 11; const NP: usize = 12; const NC: usize = NW + NP; const NA: usize = 45;
 // column indices
 const S0: usize = 0; const A0: usize = 3; const A1: usize = 4; const DD: usize = 5; const IX: usize = 6; const VV: usize = 7; const AC: usize = 8;
 const YY: usize = 9; const Y8: usize = 10;
@@ -26,7 +26,7 @@ const YY: usize = 9; const Y8: usize = 10;
 const NEW: usize = 11; const ABS: usize = 12; const PATH: usize = 13; const TR: usize = 14; const FORK: usize = 15; const RNG: usize = 16; const EB: usize = 17; const SV: usize = 18;
 const WW: usize = 19; const W8: usize = 20; const HS: usize = 21; const FN: usize = 22;
 /// pb = [R0 R1 R2 HF H0], k3 = 1 + 2^D + 2^2D
-fn cons(c: &[F], n: &[F], p: &[F; 7], pb: &[F; 5], k3: F, al: &[F], rho: F) -> F {
+fn cons(c: &[F], n: &[F], p: &[F; 13], pb: &[F; 5], k3: F, al: &[F], rho: F, ch: &[F; 4]) -> F {
     let (full, act, last) = (p[3], p[4], p[5]); let idle = one().sub(act).sub(last); let nl = one().sub(last); let nf = one().sub(full);
     let t = [c[0].add(p[0]), c[1].add(p[1]), c[2].add(p[2])];
     let m = mds([full.mul(cube(t[0])).add(nf.mul(t[0])), full.mul(cube(t[1])).add(nf.mul(t[1])), cube(t[2])]);
@@ -66,7 +66,15 @@ fn cons(c: &[F], n: &[F], p: &[F; 7], pb: &[F; 5], k3: F, al: &[F], rho: F) -> F
         F::default(),
         c[FN].mul(nl).mul(n[AC].sub(c[AC])),
         last.mul(n[FN]).mul(n[AC].sub(c[AC].mul(rho).mul(two.sub(n[FN]))).sub(n[A0]))];
-    for k in 0..8 { acc = acc.add(al[33 + k].mul(w[k])); } acc }
+    for k in 0..8 { acc = acc.add(al[33 + k].mul(w[k])); }
+    // slice 9 (step 2B): DEEP/fold hints in the Horner block. VV rows 0..7 = iz_t, 8..15 = igz_t, 16..23 = kappa_t;
+    // A0 = 1/y, A1 = 1/y^8 (block constants). Periodic p[7..12] = PS PQS S12 PK SK SU. ch = [Z, wi*Z, B0, B0^8].
+    let (hs, vv, a0, a1) = (c[HS], c[VV], c[A0], c[A1]); let inv8 = fe(8).inv();
+    let u = [hs.mul(vv.mul(c[YY].mul(p[7]).sub(ch[0].mul(p[8]))).sub(p[9])),
+        hs.mul(vv.mul(ch[2].mul(a0).mul(p[10]).sub(p[11])).sub(inv8.mul(p[11]).mul(ch[3].mul(a1).sub(one())))),
+        hs.mul(p[12]).mul(a0.mul(c[YY]).sub(one())),
+        hs.mul(p[12]).mul(a1.mul(c[Y8]).sub(one()))];
+    for k in 0..4 { acc = acc.add(al[41 + k].mul(u[k])); } acc }
 fn bnd(c: &[F], pb: &[F; 5], al: &[F]) -> F { al[28].mul(c[0].sub(pb[4])).add(al[29].mul(c[1].sub(c[A0]))).add(al[30].mul(c[2].sub(fe(2)))).add(al[31].mul(c[IX])).add(al[32].mul(c[A0].sub(pb[0]))) }
 fn canon_bits(x: F) -> Vec<u8> { let c = x.canon(); let mut b = vec![0u8; 256]; for i in 0..256 { b[i] = ((c[i / 64] >> (i % 64)) & 1) as u8; } b } // LSB first
 fn main() {
@@ -110,8 +118,13 @@ fn main() {
     for r in 0..91 { for k in 0..3 { pvals[k][r] = rk[r][k]; } pvals[3][r] = if is_full(r) { one() } else { F::default() }; pvals[4][r] = one(); }
     pvals[5][127] = one();
     let mut fpv = vec![F::default(); 128]; let lf = fin.len(); for r in 0..lf { fpv[r] = fin[lf - 1 - r]; } pvals.push(fpv);
+    let zeta = root_of_unity(3); let wi = root_of_unity(9); let zch = pall[7]; let b0ch = pall[9];
+    let chv = [zch, wi.mul(zch), b0ch, b0ch.pow_u(8)];
+    { let mut ps = vec![F::default(); 128]; let mut pq = vec![F::default(); 128]; let mut s12 = vec![F::default(); 128]; let mut pk = vec![F::default(); 128]; let mut sk = vec![F::default(); 128]; let mut su = vec![F::default(); 128];
+      for t in 0..8 { let zt = zeta.pow_u(t as u64); ps[t] = zt; ps[8 + t] = zt; pq[t] = one(); pq[8 + t] = wi; s12[t] = one(); s12[8 + t] = one(); pk[16 + t] = zt.inv(); sk[16 + t] = one(); }
+      su[24] = one(); for v in [ps, pq, s12, pk, sk, su] { pvals.push(v); } }
     let pco: Vec<Vec<F>> = pvals.iter().map(|v| coset_interp(v, one(), root_of_unity(7))).collect();
-    let wni = root_of_unity(dd as u32 + 3); let (mut tree_id, mut depth, mut yy, mut y8) = (2usize, 0usize, fe(3), fe(6561)); let mut first_main = true;
+    let wni = root_of_unity(dd as u32 + 3); let (mut tree_id, mut depth, mut yy, mut y8) = (2usize, 0usize, fe(3), fe(6561)); let mut first_main = true; let mut first_h = true;
     // pre-pass: the prefix blocks carry the LAST query's y (so the wrap-around row is consistent)
     { let (mut ti, mut dp) = (2usize, 0usize); for b in bk.iter() { let op = b.0; if op == 0 { ti = (ti + 1) % 3; dp = 0; yy = fe(3); y8 = fe(6561); }
         if (op == 2 || op == 3) && ti == 2 { let w = wni.pow_u(1u64 << dp); if op == 3 { yy = yy.mul(w); y8 = y8.mul(w.pow_u(8)); } } if op == 2 || op == 3 { dp += 1; } } } let mut fa = F::default();
@@ -141,14 +154,20 @@ fn main() {
             if bit { yy = yy.mul(wwv); y8 = y8.mul(wwv.pow_u(8)); } }
         if op == 2 || op == 3 { depth += 1; }
         let isfin = bi >= fl0 && bi < ni; if isfin { fa = fa.mul(rho).add(a0); }
+        let mut hint = vec![F::default(); 128];
+        if op == 9 { let r = b0ch.mul(yy.inv()); let inv8 = fe(8).inv();
+            for t in 0..8 { let zt = zeta.pow_u(t as u64); let x = yy.mul(zt); hint[t] = x.sub(chv[0]).inv(); hint[8 + t] = x.sub(chv[1]).inv();
+                let q = r.mul(zt.inv()); let mut sm = F::default(); let mut pw = one(); for _ in 0..8 { sm = sm.add(pw); pw = pw.mul(q); } hint[16 + t] = inv8.mul(sm); }
+            if first_h { if cheat == 7 { hint[0] = hint[0].add(one()); } if cheat == 8 { hint[16] = hint[16].add(one()); } first_h = false; } }
+        let (yi, y8i) = if op == 9 { (yy.inv(), y8.inv()) } else { (F::default(), F::default()) };
         let mut hacc = vec![F::default(); 129]; if op == 9 { for r in 0..128 { hacc[r + 1] = if r < lf { hacc[r].mul(y8).add(fin[lf - 1 - r]) } else { hacc[r] }; } }
         for r in 0..128 { let row = bi * 128 + r; for i in 0..3 { cols[i][row] = st[i]; }
             cols[YY][row] = yy; cols[Y8][row] = y8; pre[WW - NW][row] = wwv; pre[W8 - NW][row] = wwv.pow_u(8);
             if isfin { cols[AC][row] = fa; pre[FN - NW][row] = if bi == fl0 { fe(2) } else { one() }; }
             if op == 9 { cols[AC][row] = hacc[r]; if r < lf { pre[HS - NW][row] = if r == 0 { fe(2) } else { one() }; } }
             if isr { cols[A0][row] = b0[r]; cols[A1][row] = b1[r]; acc = acc.add(acc).add(acc).add(acc).add(b0[r].add(b0[r])).add(b1[r]); cols[AC][row] = acc; pre[SV - NW][row] = svr[r]; }
-            else { cols[A0][row] = a0; cols[A1][row] = a1; pre[SV - NW][row] = svb; }
-            cols[DD][row] = d; cols[IX][row] = ix; cols[VV][row] = v;
+            else if op == 9 { cols[A0][row] = yi; cols[A1][row] = y8i; pre[SV - NW][row] = svb; } else { cols[A0][row] = a0; cols[A1][row] = a1; pre[SV - NW][row] = svb; }
+            cols[DD][row] = d; cols[IX][row] = ix; cols[VV][row] = if op == 9 { hint[r] } else { v };
             let fl = match op { 0 => NEW, 1 => ABS, 2 | 3 => PATH, 4 => TR, 5 => FORK, 8 | 9 => 0, _ => RNG }; if fl > 0 && !(op == 4 && bi == 0) { pre[fl - NW][row] = one(); }
             if (op == 2 || op == 3) && e < 3 { pre[EB - NW][row] = fe(e as u64 + 1); }
             if r < 91 { st = round(st, r, &rk); } }
@@ -169,7 +188,7 @@ fn main() {
     let n8 = 8 * t; let w8 = wn.pow_u((bl / 8) as u64);
     let te: Vec<Vec<F>> = tco.iter().chain(prco.iter()).collect::<Vec<_>>().par_iter().map(|c| coset_eval(c, s, w8, n8)).collect();
     let ep = (t / 128) as u64; let (sp, wp) = (s.pow_u(ep), w8.pow_u(ep));
-    let ptab: Vec<[F; 7]> = (0..1024u64).into_par_iter().map(|q| { let y = sp.mul(wp.pow_u(q)); let mut o = [F::default(); 7]; for k in 0..7 { o[k] = horner(&pco[k], y); } o }).collect();
+    let ptab: Vec<[F; 13]> = (0..1024u64).into_par_iter().map(|q| { let y = sp.mul(wp.pow_u(q)); let mut o = [F::default(); 13]; for k in 0..13 { o[k] = horner(&pco[k], y); } o }).collect();
     let (stt, w8t) = (s.pow_u(t as u64), w8.pow_u(t as u64));
     let zi8: Vec<F> = (0..8u64).map(|q| stt.mul(w8t.pow_u(q)).sub(one()).inv()).collect();
     let bxs: Vec<F> = binds.iter().map(|b| wt.pow_u((b.0 * 128 + b.1) as u64)).collect();
@@ -178,7 +197,7 @@ fn main() {
         let nd = 1 + nbind; for _ in 0..o.len() { den.push(x.sub(one())); for bw in &bxs { den.push(x.sub(*bw)); } x = x.mul(w8); } batch_inv_inplace(&mut den);
         for k in 0..o.len() { let q = q0 + k; let j = (q + 8) % n8;
             let c: Vec<F> = (0..NC).map(|i| te[i][q]).collect(); let nx: Vec<F> = (0..NC).map(|i| te[i][j]).collect();
-            let mut bv = cons(&c, &nx, &ptab[q % 1024], &pb, k3, &alpha, rho).mul(zi8[q % 8]).add(bnd(&c, &pb, &alpha).mul(den[nd * k]));
+            let mut bv = cons(&c, &nx, &ptab[q % 1024], &pb, k3, &alpha, rho, &chv).mul(zi8[q % 8]).add(bnd(&c, &pb, &alpha).mul(den[nd * k]));
             for (i, b) in binds.iter().enumerate() { bv = bv.add(alpha[NA + i].mul(c[b.2].sub(b.4)).mul(den[nd * k + 1 + i])); }
             o[k] = bv; } });
     drop(te);

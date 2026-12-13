@@ -218,4 +218,16 @@ contract StarkVerifierW2Test is LoaderW2 {
         (p, prm) = _load(vm.envOr("STARK_CHEAT6", string("proofs/w2c6.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
+    /// slice 9: prover puts a wrong DEEP inverse hint (iz_0 + 1) in the Horner block
+    function testWrongInverseHintCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT7", string("proofs/w2c7.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+    /// slice 9: prover puts a wrong fold weight hint (kappa_0 + 1)
+    function testWrongKappaHintCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT8", string("proofs/w2c8.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
 }

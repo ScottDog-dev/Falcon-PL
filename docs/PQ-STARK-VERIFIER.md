@@ -1105,3 +1105,47 @@ the prove times are clean wall-clock.
 
 **Next:** B (iz_t, igz_t, kappa_t as product-checked hints). B will add witness columns, and the 21,340 B of headroom in
 (a) is the budget for B and C together.
+
+## 25. M4 slice 9 (step 2B): DEEP inverse and fold-weight hints with product checks, measured
+
+This is sub-slice B of step 2. For every query, the prover now supplies the 24 per-point values that C will need, and
+the circuit checks each one with a single product constraint:
+- iz_t = 1/(x_t - Z) and igz_t = 1/(x_t - wi·Z), for t = 0..7, where x_t = y·zeta^t and wi is the inner trace root;
+- kappa_t, the fold-8 weight of point t, from kappa_t·(r·zeta^(-t) - 1) = (r^8 - 1)/8 with r = B0/y. This is the closed
+  form of fold8's sum over m of (r·zeta^(-t))^m / 8, checked against the inner verifier's fold8.
+
+**No new columns.** The hints live in the existing Horner block of each query, in cells that were free:
+- VV is unconstrained outside range blocks. Rows 0..7 hold iz_t, rows 8..15 hold igz_t, and rows 16..23 hold kappa_t.
+- A0 and A1 are block constants and are not used by any other constraint in the Horner block. They hold 1/y and 1/y^8,
+  checked by A0·y = 1 and A1·y^8 = 1 on row 24. That way r = B0·A0 and r^8 = B0^8·A1 stay at degree 1.
+- The row patterns (zeta^t, zeta^(-t), wi and the row selectors) are 6 sparse **periodic** columns. The verifier
+  evaluates them at z^(T/128) over 25 rows with one batched inversion, so they are not committed and not opened per query.
+- The block selector is HS, the Horner-row flag, which is nonzero only in Horner blocks.
+- There are 4 new transition constraints (alpha 41..44). The highest degree is 3 trace columns + 1 periodic, inside the
+  existing bound. Bindings now start at alpha 45.
+- The proof bytes are unchanged apart from Merkle and FRI variance, so (a) keeps its room for C.
+
+After B, the values that C combines are all proven in the circuit: y, y^8, fin(y^8), iz_t, igz_t, kappa_t, Z, G, B0.
+What is still missing is C: the weighted leaf accumulation and the per-query equation e == fin(y^8).
+
+**Measured on anvil.** All runs used 4 real signatures, inner b64, pow 20, outer pow 20, on the brain with FPL_GPU=1.
+The honest runs ran one at a time, with no other jobs of mine on the brain. The cheats ran afterwards.
+
+| profile | config | inner blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | b64 Q14, 2 chunks | 5,936 (8,192) | 2^20 | 143.5 (145.8) | 8.37 GB | 2 | 10,002,977 | 5,004,775 | 168,040 B (84,132 B) |
+| (a) provable | b64 Q27, 3 chunks | 11,214 (16,384) | 2^21 | 314.1 (322.9) | 16.46 GB | 3 | 19,224,292 | 6,416,803 | 327,532 B (109,636 B) |
+
+- Every verify transaction had status 1, and only the last (a) chunk emitted Accepted.
+- Against section 24, B costs +80,765 gas for (b) (+0.8%) and +164,004 gas for (a) (+0.9%). That is the hint-column
+  evaluation and 4 constraints in each transaction's OOD check.
+- Calldata is unchanged within Merkle and FRI variance. The largest (a) transaction is 109,636 B, which leaves
+  **21,436 B of headroom** under 128 KiB for C.
+- Deploying the verifier costs 5,890,997 gas.
+
+**Tamper tests (forge, 38).**
+- 38/38 pass on the regenerated 2^17 fixture. The new prover cheats are a wrong inverse hint (`--cheat 7`: iz_0 + 1) and
+  a wrong fold-weight hint (`--cheat 8`: kappa_0 + 1). Both report h_low=false and are rejected.
+- Full size: the honest, staged, tampered, binding, challenge, public-root and inner-fin tests pass, 24/24 on the (b)
+  chunks and 23/23 on each (a) chunk.
+

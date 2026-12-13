@@ -77,7 +77,7 @@ __ZFWD__
         bytes32[] friNodes;
         uint256[] innerFin;
     }
-    struct Ch { uint256[41] alpha; uint256[50] gamma; uint256 z; uint256 gz; uint256[] betas; uint256 rho; uint256 finR; }
+    struct Ch { uint256[45] alpha; uint256[50] gamma; uint256 z; uint256 gz; uint256[] betas; uint256 rho; uint256 finR; }
 
     event Accepted(bytes32 session);
     event ChunkVerified(bytes32 session, uint256 k0, uint256 k1);
@@ -144,7 +144,7 @@ __ZFWD__
         c.rho = uint256(keccak256(abi.encodePacked(p.pub, p.innerFin))) & MASK;
         for (uint256 i = 0; i < p.innerFin.length; i++) c.finR = addmod(mulmod(c.finR, c.rho, P), p.innerFin[i], P);
         h = keccak256(abi.encodePacked(logT, p.pub, p.innerFin, rootPre, p.rootTrace));
-        for (uint256 k = 0; k < 41; k++) c.alpha[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
+        for (uint256 k = 0; k < 45; k++) c.alpha[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
         bytes32 h0 = h;
         h = keccak256(abi.encodePacked(h, p.rootComp));
         c.z = uint256(keccak256(abi.encodePacked(h, uint256(100)))) & MASK;
@@ -180,7 +180,7 @@ __ZFWD__
     // ood layout: column i at z = o[i], at g*z = o[20+i], H0..H3 = o[40..43]. Columns: 0 s0 1 s1 2 s2 3 a0 4 a1 5 d 6 ix 7 v 8 acc
     // | 9 new 10 abs 11 path 12 tr 13 fork 14 rng 15 e0 16 e1 17 e2 18 e3 19 sv
     /// rounds (3) + idle copy (3)
-    function _cA(uint256[50] memory o, uint256[6] memory pv, uint256[41] memory al) internal pure returns (uint256 e) {
+    function _cA(uint256[50] memory o, uint256[6] memory pv, uint256[45] memory al) internal pure returns (uint256 e) {
         uint256 full = pv[3]; uint256 nf = addmod(1, P - full, P);
         uint256 s0 = addmod(o[0], pv[0], P); uint256 s1 = addmod(o[1], pv[1], P); uint256 s2 = addmod(o[2], pv[2], P);
         s0 = addmod(mulmod(full, mulmod(mulmod(s0, s0, P), s0, P), P), mulmod(nf, s0, P), P);
@@ -196,7 +196,7 @@ __ZFWD__
     }
 
     /// block-constant inputs, d, ix, v, acc and the bit decomposition (v6..v21)
-    function _cB(uint256[50] memory o, uint256 last, uint256 kk, uint256[41] memory al) internal pure returns (uint256 e) {
+    function _cB(uint256[50] memory o, uint256 last, uint256 kk, uint256[45] memory al) internal pure returns (uint256 e) {
         uint256 nl = _sb(1, last); uint256 rng = o[16]; uint256 nr = _sb(1, rng); uint256 nlr = mulmod(nl, nr, P);
         e = mulmod(al[6], mulmod(nlr, _sb(o[26], o[3]), P), P);
         e = addmod(e, mulmod(al[7], mulmod(nlr, _sb(o[27], o[4]), P), P), P);
@@ -220,7 +220,7 @@ __ZFWD__
     }
 
     /// hand-off by the next block's op (v22..v24)
-    function _cC(uint256[50] memory o, uint256 last, uint256 hf, uint256[41] memory al) internal pure returns (uint256 e) {
+    function _cC(uint256[50] memory o, uint256 last, uint256 hf, uint256[45] memory al) internal pure returns (uint256 e) {
         uint256 nw = o[34]; uint256 ab = o[35]; uint256 pa = o[36]; uint256 tr = o[37]; uint256 fk = o[38]; uint256 dn = o[28]; uint256 nd = _sb(1, dn);
         uint256 x = addmod(mulmod(nw, _sb(o[23], o[26]), P), mulmod(ab, _sb(_sb(o[23], o[0]), o[26]), P), P);
         x = addmod(x, mulmod(pa, addmod(mulmod(nd, _sb(o[23], o[0]), P), mulmod(dn, _sb(o[23], o[26]), P), P), P), P);
@@ -235,7 +235,7 @@ __ZFWD__
     }
 
     /// fork k binding, transcript-input root binding, path-end / HF binding (v25..v27)
-    function _cD(uint256[50] memory o, uint256 last, uint256[10] calldata R, uint256[41] memory al) internal pure returns (uint256 e) {
+    function _cD(uint256[50] memory o, uint256 last, uint256[10] calldata R, uint256[45] memory al) internal pure returns (uint256 e) {
         e = mulmod(al[25], mulmod(o[15], _sb(o[3], o[18]), P), P);
         // slice 8: path-end root by quadratic interpolation over eb in {1,2,3} -> R0, R1, R2 (eb = 0: no binding)
         uint256 eb = o[17]; uint256 m1 = _sb(eb, 1); uint256 m2 = _sb(eb, 2); uint256 m3 = _sb(eb, 3);
@@ -261,7 +261,7 @@ __ZFWD__
 
     /// slice 7 constraints v28..v35 (alpha 33..40): y and y^8 running products, fin Horner, fin binding accumulator.
     /// Columns: 8 acc 9 yy 10 y8 | 22 ww 23 w8 24 yr 25 hs 26 fn 27 z0; next row = o[28 + col].
-    function _cE(uint256[50] memory o, uint256 last, uint256 fp, uint256 rho, uint256[41] memory al) internal pure returns (uint256 e) {
+    function _cE(uint256[50] memory o, uint256 last, uint256 fp, uint256 rho, uint256[45] memory al) internal pure returns (uint256 e) {
         // cols: 8 acc 9 yy 10 y8 11 new | 19 ww 20 w8 21 hs 22 fn; next row = o[23 + col]
         uint256 nl = _sb(1, last); uint256 yrn = o[34]; uint256 nyr = _sb(1, yrn); uint256 dn = o[28];
         e = mulmod(al[33], mulmod(nl, _sb(o[32], o[9]), P), P);
@@ -275,13 +275,48 @@ __ZFWD__
         e = addmod(e, mulmod(al[40], mulmod(mulmod(last, o[45], P), _sb(_sb(o[31], mulmod(mulmod(o[8], rho, P), _sb(2, o[45]), P)), o[26]), P), P), P);
     }
 
+    /// slice 9: sparse periodic hint columns at y = z^(T/128): [PS, PQS, S12, PK, SK, SU] on rows 0..24 (one batched inversion).
+    function _hintPer(uint256 y) internal view returns (uint256[6] memory h) {
+        uint256 w = _expmod(G, (P - 1) >> 7); uint256 wi = _expmod(G, (P - 1) >> 9);
+        uint256[25] memory wr; uint256[25] memory dn; uint256 x = 1; uint256 acc = 1;
+        for (uint256 r = 0; r < 25; r++) { wr[r] = x; dn[r] = acc; acc = mulmod(acc, _sb(y, x), P); x = mulmod(x, w, P); }
+        uint256 inv = _expmod(acc, P - 2);
+        uint256 y128 = y; for (uint256 i = 0; i < 7; i++) y128 = mulmod(y128, y128, P);
+        uint256 sc = mulmod(_sb(y128, 1), _expmod(128, P - 2), P);
+        uint256[25] memory L;
+        for (uint256 r = 25; r > 0; r--) { uint256 k = r - 1; uint256 ik = mulmod(dn[k], inv, P); inv = mulmod(inv, _sb(y, wr[k]), P); L[k] = mulmod(mulmod(wr[k], ik, P), sc, P); }
+        uint256[8] memory zf = [Z0, Z1, Z2, Z3, Z4, Z5, Z6, Z7];
+        uint256[8] memory zi = [ZI0, ZI1, ZI2, ZI3, ZI4, ZI5, ZI6, ZI7];
+        for (uint256 t = 0; t < 8; t++) {
+            h[0] = addmod(h[0], mulmod(addmod(L[t], L[8 + t], P), zf[t], P), P);
+            h[1] = addmod(h[1], addmod(L[t], mulmod(wi, L[8 + t], P), P), P);
+            h[2] = addmod(h[2], addmod(L[t], L[8 + t], P), P);
+            h[3] = addmod(h[3], mulmod(L[16 + t], zi[t], P), P);
+            h[4] = addmod(h[4], L[16 + t], P);
+        }
+        h[5] = L[24];
+    }
+
+    /// slice 9 constraints (alpha 41..44): iz/igz hints (VV rows 0..15), kappa hints (rows 16..23), A0 = 1/y and A1 = 1/y^8.
+    /// cols: 3 a0 4 a1 7 v 9 yy 10 y8 21 hs. zt = Z (pub[7]), b0 = B0 (pub[9]).
+    function _cH(uint256[50] memory o, uint256[6] memory h, uint256 zt, uint256 b0, uint256[45] memory al) internal pure returns (uint256 e) {
+        uint256 hs = o[21]; uint256 vv = o[7];
+        uint256 x = _sb(mulmod(vv, _sb(mulmod(o[9], h[0], P), mulmod(zt, h[1], P)), P), h[2]);
+        e = mulmod(al[41], mulmod(hs, x, P), P);
+        uint256 b8 = _pow8(b0);
+        x = _sb(mulmod(vv, _sb(mulmod(mulmod(b0, o[3], P), h[3], P), h[4]), P), mulmod(mulmod(INV8, h[4], P), _sb(mulmod(b8, o[4], P), 1), P));
+        e = addmod(e, mulmod(al[42], mulmod(hs, x, P), P), P);
+        e = addmod(e, mulmod(al[43], mulmod(mulmod(hs, h[5], P), _sb(mulmod(o[3], o[9], P), 1), P), P), P);
+        e = addmod(e, mulmod(al[44], mulmod(mulmod(hs, h[5], P), _sb(mulmod(o[4], o[10], P), 1), P), P), P);
+    }
+
     /// Sum over bindings of alpha_(33+i) * (col_i(z) - target_i) / (z - omega^row_i).
     function _bindTerms(Proof calldata p, Ch memory c, bytes32 h0) internal view returns (uint256 e) {
         uint256 n = bindX.length;
         for (uint256 i = 0; i < n; i++) {
             uint256 kd = bindKind[i];
             uint256 tg = kd < 10 ? p.pub[kd] : (kd == 254 ? c.finR : bindVal[i]);
-            uint256 a = uint256(keccak256(abi.encodePacked(h0, 41 + i))) & MASK;
+            uint256 a = uint256(keccak256(abi.encodePacked(h0, 45 + i))) & MASK;
             uint256 num = mulmod(a, _sb(p.ood[bindCol[i]], tg), P);
             e = addmod(e, mulmod(num, _expmod(_sb(c.z, bindX[i]), P - 2), P), P);
         }
@@ -297,6 +332,7 @@ __ZFWD__
         uint256[50] memory o = p.ood;
         uint256 e = addmod(addmod(_cA(o, pv, c.alpha), _cB(o, pv[5], k3, c.alpha), P), addmod(_cC(o, pv[5], p.pub[3], c.alpha), _cD(o, pv[5], p.pub, c.alpha), P), P);
         e = addmod(e, _cE(o, pv[5], _finPer(p.innerFin, y), c.rho, c.alpha), P);
+        e = addmod(e, _cH(o, _hintPer(y), p.pub[7], p.pub[9], c.alpha), P);
         e = mulmod(e, _expmod(addmod(zT, P - 1, P), P - 2), P);
         uint256 b = addmod(mulmod(c.alpha[28], _sb(o[0], p.pub[4]), P), mulmod(c.alpha[29], _sb(o[1], o[3]), P), P);
         b = addmod(b, addmod(mulmod(c.alpha[30], _sb(o[2], 2), P), addmod(mulmod(c.alpha[31], o[6], P), mulmod(c.alpha[32], _sb(o[3], p.pub[0]), P), P), P), P);
