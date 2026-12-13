@@ -351,3 +351,67 @@ The EIP-7623 floor never applied in any transaction. The per-transaction floors 
 - **Conjectured profile:** blowup 32, one transaction.
 - Next gas work, in this order: an assembly multi-proof, one batched inversion per transaction instead of one per query, and calldata packing.
 
+
+
+## 13. M2c gas cuts and M3 slice 1 (Falcon ring/range/norm AIR)
+
+### 13.1 What changed in the verifier (StarkVerifierV4)
+- The multiproof walk and sort/dedupe are in assembly.
+- Layer 0 does one batched inversion per transaction (all DEEP denominators together).
+- Calldata packing: FRI leaf values that the verifier already knows from the previous layer are not sent. They are inserted and bound by the Merkle hash. The prover (m2c, v0.3) omits them.
+- The Proof struct and the public API (verify, verifyTx, submitChunk, accepted) are unchanged from V3.
+- All 13 forge tests pass. Tampered FRI values now fail at "merkle fri". At 2^10 b16 Q40, in-EVM verify gas went from 4,667,339 to 3,148,001.
+
+### 13.2 Measured on local anvil (all receipts status 1; 20-bit grinding)
+Profiles: (a) provable ~100-bit, submitted as a 2-tx staged submit; (b) conjectured ~100-bit, submitted in 1 tx. Reference: 1,609,061 gas is the current native-attest header gas.
+
+| Rows | Profile | Blowup/Q | Txs | Gas total (per tx) | Calldata B (per tx) | vs M2b 1-tx gas | x 1,609,061 | Prove s | Peak RAM |
+|---|---|---|---|---|---|---|---|---|---|
+| 2^18 | (a) provable | b32 Q32 | 2 | 6,963,624 (3,443,686 + 3,519,938) | 54,308 + 55,172 | 8,653,630 | 4.3x | 1.68 | 1.1 GB |
+| 2^18 | (a) provable | b64 Q27 | 2 | 6,167,059 (2,990,648 + 3,176,411) | 48,900 + 51,556 | 7,654,368 | 3.8x | 3.18 | 2.0 GB |
+| 2^18 | (b) conjectured | b32 Q16 | 1 | 3,420,781 | 54,308 | 4,275,963 (-20.0%) | 2.1x | 1.57 | 1.1 GB |
+| 2^18 | (b) conjectured | b64 Q14 | 1 | 3,192,102 | 52,420 | 3,989,837 (-20.0%) | 2.0x | 3.16 | 2.0 GB |
+| 2^20 | (a) provable | b32 Q32 | 2 | 7,932,033 (4,001,884 + 3,930,149) | 66,820 + 65,156 | 9,910,270 | 4.9x | 6.75 | 4.0 GB |
+| 2^20 | (a) provable | b64 Q27 | 2 | 6,915,040 (3,336,265 + 3,578,775) | 57,476 + 61,604 | 8,622,534 | 4.3x | 13.39 | 7.7 GB |
+| 2^20 | (b) conjectured | b32 Q16 | 1 | 3,978,977 | 66,820 | 4,945,842 (-19.5%) | 2.5x | 6.74 | 4.0 GB |
+| 2^20 | (b) conjectured | b64 Q14 | 1 | 3,549,911 | 61,092 | 4,412,655 (-19.6%) | 2.2x | 13.33 | 7.7 GB |
+
+The provable profile in 1 tx (V4) for comparison: 2^18 b32 6,878,597 gas / 100,996 B (-20.5% vs M2b); 2^18 b64 6,072,776 / 93,476 (-20.7%); 2^20 b32 7,910,676 / 123,652 (-20.2%); 2^20 b64 6,855,695 / 112,164 (-20.5%). The staged 2-tx submit costs +0.3% to +1.2% gas in total, and each tx stays below 4.1M gas and 67 KB. The EIP-7623 calldata floor never bound. The calldata packing saved about 2.5-3% of bytes. Most of the gas cut came from the assembly and the single inversion.
+
+### 13.3 M3 slice 1: Falcon ring equation + range + norm (tools/pq-stark/m3)
+- This is a 2-phase (RAP) AIR. There are 512 rows per signature (row i = coefficient i). It proves s1 + s2*h - c = q*k + (x^512+1)*m over Z at a random r drawn after the main commitment. Horner accumulators in aux columns do the evaluation. h and c are public, so the verifier evaluates H(r) and C(r) itself.
+- Range checks use bits: s1 and s2 are 14-bit, k is 24-bit. m needs no range check, because the polynomial identity over F_p with small-coefficient integer terms forces a zero integer remainder. The norm accumulator N and a 26-bit slack prove L2BOUND - N >= 0.
+- Size: 83 main columns + 5 aux columns per signature, and 121 constraints of max degree 2.
+- Tests run against our Rust Falcon verify (a copy of fd-pl-snark native.rs) on the real 4-of-6 committee signatures over the real header message. All 10 pass:
+  - 4 honest signatures are accepted.
+  - These are rejected: wrong message, tampered s2, s1 shifted by q (ring-valid but out of range), norm bound one below ||s||^2, and wrong public key.
+  - The bound set exactly at ||s||^2 is accepted.
+- Composition degree test: the honest trace gives deg H < 2T (deg_ok). A cheat trace gives 15,360 non-zero high coefficients.
+
+Measured on brain CPU: LDE + main/aux Merkle commits + composition evaluation + degree check. DEEP/FRI is not yet run for this AIR.
+
+| Sigs | Columns (main+aux) | Rows | LDE size | Time | Peak RAM |
+|---|---|---|---|---|---|
+| 1 | 83+5 | 512 | 16,384 (b32) | 0.06 s | 58 MB |
+| 4 | 332+20 | 512 | 16,384 (b32) | 0.15 s | 198 MB |
+| 4 | 332+20 | 512 | 32,768 (b64) | 0.28 s | 389 MB |
+
+GPU: not run for this slice. At 2^14-2^15 per column, the v2 NTT kernels are below the size where they won the CPU race (they won from 2^20). The plug-in points are the per-column coset NTT and the Merkle leaf hashing.
+
+### 13.4 Key finding: trace width vs on-chain openings
+The layer-0 leaf holds 8 coset points x all columns. With 352 columns, that is 8 x 352 x 32 B = 90 KB per query, which already exceeds the 128 KB per-tx budget at Q=2. So a wide Falcon AIR cannot be verified directly on chain with this leaf layout.
+
+Options, with estimates only:
+1. Narrow the AIR with logUp lookup range checks instead of bit columns. This gives roughly 15-20 columns per signature, still about 20 KB per query.
+2. Recursion: an outer narrow STARK (our measured V4 verifier shape) proves the verification of the wide inner proof. The on-chain cost then stays at the 13.2 numbers.
+
+Recommendation: option 2, plus option 1 to keep the inner prover cheap.
+
+### 13.5 Full-circuit extrapolation (ESTIMATE, not measured)
+Per 4-of-6 header:
+- SHAKE256 HashToPoint is about 12 Keccak-f permutations per signature, so about 48 permutations. At 24 rows each that is about 1,152 rows, at about 2,600 columns with a bitwise Keccak AIR.
+- Rejection sampling and compaction: about 717 rows x about 30 columns per signature.
+- Signature decompression: about 5.3k bit-rows per signature.
+- This slice: 512 rows x 88 columns per signature.
+
+Total: about 2^12-2^13 rows x about 3,000 columns, which is about 1-2 x 10^7 cells, or about 60-110x this slice. Linear scaling of the measured slice gives about 10-30 s CPU for commit and composition. RAM would be about 12-40 GB if all LDE columns are held, so column-batched streaming (the M2b technique) is needed to stay under about 4 GB. A Keccak lookup AIR would cut the column count. The outer recursion proof adds about one toy-AIR proof at 2^18-2^20 rows: 1.6-13 s and 1-8 GB as measured in 13.2.
