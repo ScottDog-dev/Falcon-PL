@@ -20,7 +20,7 @@ contract LoaderW2 is Test {
         string memory j = vm.readFile(f);
         uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
-        for (uint256 i = 0; i < 10; i++) p.pub[i] = pub[i];
+        for (uint256 i = 0; i < 15; i++) p.pub[i] = pub[i];
         for (uint256 i = 0; i < 69; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
@@ -189,7 +189,19 @@ contract StarkVerifierW2Test is LoaderW2 {
         StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bw, bindC);
         vm.expectRevert(); v.verify(p);
     }
-    function testBindingsPresent() public { _s(); assertGe(bindW.length, 14); }
+    function testBindingsPresent() public { _s(); assertGe(bindW.length, 28); }
+    /// slice 12 (D1): inner challenge states HR0 / HR1 and the derived ch0, ch1, alpha are each bound to a fixed cell
+    function testWrongChallengeHR0Rejected() public { _wrongPub(10); }
+    function testWrongChallengeHR1Rejected() public { _wrongPub(11); }
+    function testWrongChallengeCh0Rejected() public { _wrongPub(12); }
+    function testWrongChallengeCh1Rejected() public { _wrongPub(13); }
+    function testWrongChallengeAlphaRejected() public { _wrongPub(14); }
+    /// prover feeds a wrong inner logup challenge (ch0 + 1): the ch0 fork block no longer ends at pub[12]
+    function testWrongInnerChallengeCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT12", string("proofs/w2c12.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
     /// prover feeds a wrong in-circuit challenge (Z + 1): the fork block no longer ends at pub[7]
     function testWrongChallengeCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;

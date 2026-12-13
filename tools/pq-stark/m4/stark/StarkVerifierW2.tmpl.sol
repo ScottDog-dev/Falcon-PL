@@ -2,6 +2,7 @@
 pragma solidity ^0.8.25;
 
 /// @title StarkVerifierW2 (Falcon PQ STARK, M4 slice 5: wired outer circuit + in-circuit inner transcript and query indices)
+/// @notice slice 12 (D1): pub[10..14] = HR0, HR1, ch0, ch1, alpha (inner logup / composition challenges, fork-bound in the circuit).
 /// @notice pub = [R0, R1, R2, HF, H0]: inner roots, inner final transcript hash, inner transcript seed. The circuit replays the
 ///         inner Poseidon transcript H0 -> HF, checks the inner PoW (HF < 2^(256-pow)), derives each query index from
 ///         hash2(HF, k) and binds it to the Merkle direction bits of the three inner paths. Witness 9 cols, setup 11 cols.
@@ -52,7 +53,7 @@ __ZFWD__
     uint256 public immutable k3;
 
     mapping(bytes32 => uint256) public doneMask;
-    /// Fixed-row bindings of the challenge slice: col(omega^row) = pub[kind] (kind < 10) or bindVal (kind 255).
+    /// Fixed-row bindings of the challenge slice: col(omega^row) = pub[kind] (kind < 15) or bindVal (kind 255).
     /// The layout is fixed by the deployer with the proof shape (like rootPre), never chosen by the prover.
     uint256[] public bindX;
     uint256[] public bindCol;
@@ -60,7 +61,7 @@ __ZFWD__
     uint256[] public bindVal;
 
     struct Proof {
-        uint256[10] pub;
+        uint256[15] pub;
         bytes32 rootTrace;
         bytes32 rootComp;
         uint256[69] ood;
@@ -102,7 +103,7 @@ __ZFWD__
         require(_bind.length == _bindC.length && _bind.length <= 64, "bind");
         for (uint256 i = 0; i < _bind.length; i++) {
             uint256 r = _bind[i] >> 72; uint256 col = (_bind[i] >> 64) & 0xff; uint256 kd = (_bind[i] >> 56) & 0xff;
-            require(r > 0 && r < t && col < 23 && (kd < 10 || kd >= 254) && _bindC[i] < P, "bind");
+            require(r > 0 && r < t && col < 23 && (kd < 15 || kd >= 254) && _bindC[i] < P, "bind");
             bindX.push(_expmod(wt, r)); bindCol.push(col); bindKind.push(kd); bindVal.push(_bindC[i]);
         }
     }
@@ -139,7 +140,7 @@ __ZFWD__
     function _transcript(Proof calldata p, Ch memory c) internal view returns (bytes32 h) {
         uint256 L = nFolds;
         require(p.friRoots.length == L - 1 && p.finalCoeffs.length == finalLen, "shape");
-        for (uint256 i = 0; i < 10; i++) require(p.pub[i] < P, "pub");
+        for (uint256 i = 0; i < 15; i++) require(p.pub[i] < P, "pub");
         for (uint256 i = 0; i < 69; i++) require(p.ood[i] < P, "ood range");
         c.betas = new uint256[](L);
         require(p.innerFin.length >= 1 && p.innerFin.length <= 127, "fin len");
@@ -239,7 +240,7 @@ __ZFWD__
     }
 
     /// fork k binding, transcript-input root binding, path-end / HF binding (v25..v27)
-    function _cD(uint256[69] memory o, uint256 last, uint256[10] calldata R, uint256[62] memory al) internal pure returns (uint256 e) {
+    function _cD(uint256[69] memory o, uint256 last, uint256[15] calldata R, uint256[62] memory al) internal pure returns (uint256 e) {
         e = mulmod(al[25], mulmod(o[15], _sb(o[3], o[18]), P), P);
         // slice 8: path-end root by quadratic interpolation over eb in {1,2,3} -> R0, R1, R2 (eb = 0: no binding)
         uint256 eb = o[17]; uint256 m1 = _sb(eb, 1); uint256 m2 = _sb(eb, 2); uint256 m3 = _sb(eb, 3);
@@ -314,53 +315,12 @@ __ZFWD__
         e = addmod(e, mulmod(al[44], mulmod(mulmod(hs, h[5], P), _sb(mulmod(o[4], o[10], P), 1), P), P), P);
     }
 
-    /// slice 10 (C1) constraints (alpha 45..54). ood 50..54 = RG KZ KG KX KN at z, 55..57 = KZ KG KN at gz,
-    /// 58 / 59 = VV at g^8 z / g^16 z, 60 / 61 / 62 = RG at g^8 z / g^16 z / g^24 z. g = G (pub[8]). Rows 0..7 selector from the hint periodics.
-    /// slice 10/11 constraints (alpha 45..55). Register period 32: RG rows 0..7 = c1*lambda_t, 8..15 = c2*lambda_t,
-    /// 16..23 = G*mu_t, 24..31 = nu_t, with c1 = G^(5+2aw), c2 = G^5. ood 50..54 = RG KZ KG KX KN at z, 55..57 = KZ KG KN at gz,
-    /// 58 / 59 = VV at g^8 z / g^16 z, 60 / 61 / 62 / 63 = RG at g^8 z / g^16 z / g^24 z / g^32 z. g = G (pub[8]).
-    function _cK(uint256[69] memory o, uint256 mask, uint256 last, uint256 g, uint256 c1, uint256[62] memory al) internal pure returns (uint256 e) {
-        uint256 g8 = mulmod(o[21], mask, P);
-        uint256 lam = mulmod(o[59], addmod(o[7], mulmod(g, o[58], P), P), P);
-        uint256 g2 = mulmod(g, g, P); uint256 g5 = mulmod(mulmod(g2, g2, P), g, P);
-        e = mulmod(al[45], mulmod(_sb(1, o[53]), _sb(o[63], o[50]), P), P);
-        e = addmod(e, mulmod(al[46], mulmod(g8, _sb(o[50], mulmod(c1, lam, P)), P), P), P);
-        e = addmod(e, mulmod(al[47], mulmod(g8, _sb(o[60], mulmod(g5, lam, P)), P), P), P);
-        e = addmod(e, mulmod(al[48], mulmod(g8, _sb(o[61], mulmod(mulmod(g, o[59], P), o[7], P)), P), P), P);
-        e = addmod(e, mulmod(al[49], mulmod(g8, _sb(o[62], mulmod(o[59], o[58], P)), P), P), P);
-        e = addmod(e, mulmod(al[50], mulmod(mulmod(last, o[57], P), _sb(_sb(o[31], mulmod(mulmod(o[8], g2, P), _sb(2, o[57]), P)), o[26]), P), P), P);
-        e = addmod(e, mulmod(al[51], mulmod(mulmod(o[54], _sb(1, last), P), _sb(o[31], o[8]), P), P), P);
-        uint256 kx = o[53]; uint256 kk = mulmod(kx, _sb(kx, 1), P);
-        e = addmod(e, mulmod(al[52], mulmod(mulmod(kk, _sb(kx, 3), P), _sb(o[51], mulmod(g, o[8], P)), P), P), P);
-        e = addmod(e, mulmod(al[53], mulmod(mulmod(kk, _sb(kx, 2), P), _sb(o[52], mulmod(g5, o[8], P)), P), P), P);
-        e = addmod(e, mulmod(al[54], _sb(o[55], o[51]), P), P);
-        e = addmod(e, mulmod(al[55], _sb(o[56], o[52]), P), P);
-    }
-
-    /// slice 11 (C2) constraints (alpha 56..61): leaf Horner HH (o 64 / gz 67), accumulator EA (o 65 / gz 68), ES (o 66).
-    /// cols: 3 a0 4 a1 8 acc 11 new 12 abs 18 sv 21 hs 50 rg 51 kz 52 kg 53 kx 61 rg(+16) 62 rg(+24); next row = o[23 + col].
-    function _cL(uint256[69] memory o, uint256 mask, uint256 last, uint256 g, uint256[62] memory al) internal view returns (uint256 e) {
-        uint256 hh = o[64]; uint256 es = o[66];
-        uint256 g2 = mulmod(g, g, P);
-        e = mulmod(al[56], mulmod(mulmod(addmod(o[11], o[12], P), _sb(1, last), P), _sb(o[67], hh), P), P);
-        uint256 x = _sb(_sb(_sb(o[67], mulmod(mulmod(hh, mulmod(g2, g2, P), P), _sb(1, o[41]), P)), mulmod(g2, o[26], P)), o[27]);
-        e = addmod(e, mulmod(al[57], mulmod(mulmod(last, addmod(o[34], o[35], P), P), x, P), P), P);
-        uint256 kx = o[53];
-        uint256 s1 = mulmod(mulmod(mulmod(kx, _sb(kx, 2), P), _sb(kx, 3), P), INV2, P);
-        e = addmod(e, mulmod(al[58], _sb(_sb(o[68], mulmod(o[65], _sb(1, s1), P)), mulmod(mulmod(es, o[50], P), hh, P)), P), P);
-        e = addmod(e, mulmod(al[59], mulmod(mulmod(o[21], _sb(o[21], 1), P), hh, P), P), P);
-        uint256 t = addmod(mulmod(mulmod(o[51], _expmod(g, P - 2), P), o[61], P), mulmod(mulmod(g, o[52], P), o[62], P), P);
-        x = _sb(_sb(o[67], hh), mulmod(mask, t, P));
-        e = addmod(e, mulmod(al[60], mulmod(mulmod(o[21], _sb(3, o[21]), P), x, P), P), P);
-        e = addmod(e, mulmod(al[61], mulmod(mulmod(es, _sb(es, 1), P), _sb(_sb(o[65], hh), o[31]), P), P), P);
-    }
-
     /// Sum over bindings of alpha_(33+i) * (col_i(z) - target_i) / (z - omega^row_i).
     function _bindTerms(Proof calldata p, Ch memory c, bytes32 h0) internal view returns (uint256 e) {
         uint256 n = bindX.length;
         for (uint256 i = 0; i < n; i++) {
             uint256 kd = bindKind[i];
-            uint256 tg = kd < 10 ? p.pub[kd] : (kd == 254 ? c.finR : bindVal[i]);
+            uint256 tg = kd < 15 ? p.pub[kd] : (kd == 254 ? c.finR : bindVal[i]);
             uint256 a = uint256(keccak256(abi.encodePacked(h0, 62 + i))) & MASK;
             uint256 num = mulmod(a, _sb(p.ood[bindCol[i]], tg), P);
             e = addmod(e, mulmod(num, _expmod(_sb(c.z, bindX[i]), P - 2), P), P);
@@ -380,8 +340,8 @@ __ZFWD__
         { uint256[6] memory hp = _hintPer(y); e = addmod(e, _cH(o, hp, p.pub[7], p.pub[9], c.alpha), P);
           uint256 wi = _expmod(G, (P - 1) >> 9);
           uint256 mask = mulmod(_sb(mulmod(wi, hp[2], P), hp[1]), _expmod(_sb(wi, 1), P - 2), P);
-          e = addmod(e, _cK(o, mask, pv[5], p.pub[8], _expmod(p.pub[8], 5 + 2 * awInner), c.alpha), P);
-          e = addmod(e, _cL(o, mask, pv[5], p.pub[8], c.alpha), P); }
+          e = addmod(e, StarkW2Ood.cK(o, mask, pv[5], p.pub[8], _expmod(p.pub[8], 5 + 2 * awInner), c.alpha), P);
+          e = addmod(e, StarkW2Ood.cL(o, mask, pv[5], p.pub[8], c.alpha), P); }
         e = mulmod(e, _expmod(addmod(zT, P - 1, P), P - 2), P);
         uint256 b = addmod(mulmod(c.alpha[28], _sb(o[0], p.pub[4]), P), mulmod(c.alpha[29], _sb(o[1], o[3]), P), P);
         b = addmod(b, addmod(mulmod(c.alpha[30], _sb(o[2], 2), P), addmod(mulmod(c.alpha[31], o[6], P), mulmod(c.alpha[32], _sb(o[3], p.pub[0]), P), P), P), P);
@@ -701,4 +661,58 @@ __ZFWD__
         require(ok, "modexp");
         r = abi.decode(res, (uint256));
     }
+}
+
+/// EIP-170 split (slice 12): the slice 10/11 OOD constraint groups live in a linked library (one DELEGATECALL each per
+/// verification, not per query), so the verifier's runtime stays under 24,576 B.
+library StarkW2Ood {
+    uint256 internal constant P = 0x800000000000011000000000000000000000000000000000000000000000001;
+    uint256 internal constant INV2 = 0x400000000000008800000000000000000000000000000000000000000000001;
+    function _sb(uint256 a, uint256 b) internal pure returns (uint256) { return addmod(a, P - b, P); }
+    function _expmod(uint256 b, uint256 e) internal view returns (uint256 r) {
+        (bool ok, bytes memory res) = address(5).staticcall(abi.encodePacked(uint256(32), uint256(32), uint256(32), b, e, P));
+        require(ok, "modexp");
+        r = abi.decode(res, (uint256));
+    }
+    /// slice 10 (C1) constraints (alpha 45..54). ood 50..54 = RG KZ KG KX KN at z, 55..57 = KZ KG KN at gz,
+    /// 58 / 59 = VV at g^8 z / g^16 z, 60 / 61 / 62 = RG at g^8 z / g^16 z / g^24 z. g = G (pub[8]). Rows 0..7 selector from the hint periodics.
+    /// slice 10/11 constraints (alpha 45..55). Register period 32: RG rows 0..7 = c1*lambda_t, 8..15 = c2*lambda_t,
+    /// 16..23 = G*mu_t, 24..31 = nu_t, with c1 = G^(5+2aw), c2 = G^5. ood 50..54 = RG KZ KG KX KN at z, 55..57 = KZ KG KN at gz,
+    /// 58 / 59 = VV at g^8 z / g^16 z, 60 / 61 / 62 / 63 = RG at g^8 z / g^16 z / g^24 z / g^32 z. g = G (pub[8]).
+    function cK(uint256[69] memory o, uint256 mask, uint256 last, uint256 g, uint256 c1, uint256[62] memory al) public pure returns (uint256 e) {
+        uint256 g8 = mulmod(o[21], mask, P);
+        uint256 lam = mulmod(o[59], addmod(o[7], mulmod(g, o[58], P), P), P);
+        uint256 g2 = mulmod(g, g, P); uint256 g5 = mulmod(mulmod(g2, g2, P), g, P);
+        e = mulmod(al[45], mulmod(_sb(1, o[53]), _sb(o[63], o[50]), P), P);
+        e = addmod(e, mulmod(al[46], mulmod(g8, _sb(o[50], mulmod(c1, lam, P)), P), P), P);
+        e = addmod(e, mulmod(al[47], mulmod(g8, _sb(o[60], mulmod(g5, lam, P)), P), P), P);
+        e = addmod(e, mulmod(al[48], mulmod(g8, _sb(o[61], mulmod(mulmod(g, o[59], P), o[7], P)), P), P), P);
+        e = addmod(e, mulmod(al[49], mulmod(g8, _sb(o[62], mulmod(o[59], o[58], P)), P), P), P);
+        e = addmod(e, mulmod(al[50], mulmod(mulmod(last, o[57], P), _sb(_sb(o[31], mulmod(mulmod(o[8], g2, P), _sb(2, o[57]), P)), o[26]), P), P), P);
+        e = addmod(e, mulmod(al[51], mulmod(mulmod(o[54], _sb(1, last), P), _sb(o[31], o[8]), P), P), P);
+        uint256 kx = o[53]; uint256 kk = mulmod(kx, _sb(kx, 1), P);
+        e = addmod(e, mulmod(al[52], mulmod(mulmod(kk, _sb(kx, 3), P), _sb(o[51], mulmod(g, o[8], P)), P), P), P);
+        e = addmod(e, mulmod(al[53], mulmod(mulmod(kk, _sb(kx, 2), P), _sb(o[52], mulmod(g5, o[8], P)), P), P), P);
+        e = addmod(e, mulmod(al[54], _sb(o[55], o[51]), P), P);
+        e = addmod(e, mulmod(al[55], _sb(o[56], o[52]), P), P);
+    }
+
+    /// slice 11 (C2) constraints (alpha 56..61): leaf Horner HH (o 64 / gz 67), accumulator EA (o 65 / gz 68), ES (o 66).
+    /// cols: 3 a0 4 a1 8 acc 11 new 12 abs 18 sv 21 hs 50 rg 51 kz 52 kg 53 kx 61 rg(+16) 62 rg(+24); next row = o[23 + col].
+    function cL(uint256[69] memory o, uint256 mask, uint256 last, uint256 g, uint256[62] memory al) public view returns (uint256 e) {
+        uint256 hh = o[64]; uint256 es = o[66];
+        uint256 g2 = mulmod(g, g, P);
+        e = mulmod(al[56], mulmod(mulmod(addmod(o[11], o[12], P), _sb(1, last), P), _sb(o[67], hh), P), P);
+        uint256 x = _sb(_sb(_sb(o[67], mulmod(mulmod(hh, mulmod(g2, g2, P), P), _sb(1, o[41]), P)), mulmod(g2, o[26], P)), o[27]);
+        e = addmod(e, mulmod(al[57], mulmod(mulmod(last, addmod(o[34], o[35], P), P), x, P), P), P);
+        uint256 kx = o[53];
+        uint256 s1 = mulmod(mulmod(mulmod(kx, _sb(kx, 2), P), _sb(kx, 3), P), INV2, P);
+        e = addmod(e, mulmod(al[58], _sb(_sb(o[68], mulmod(o[65], _sb(1, s1), P)), mulmod(mulmod(es, o[50], P), hh, P)), P), P);
+        e = addmod(e, mulmod(al[59], mulmod(mulmod(o[21], _sb(o[21], 1), P), hh, P), P), P);
+        uint256 t = addmod(mulmod(mulmod(o[51], _expmod(g, P - 2), P), o[61], P), mulmod(mulmod(g, o[52], P), o[62], P), P);
+        x = _sb(_sb(o[67], hh), mulmod(mask, t, P));
+        e = addmod(e, mulmod(al[60], mulmod(mulmod(o[21], _sb(3, o[21]), P), x, P), P), P);
+        e = addmod(e, mulmod(al[61], mulmod(mulmod(es, _sb(es, 1), P), _sb(_sb(o[65], hh), o[31]), P), P), P);
+    }
+
 }

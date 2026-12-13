@@ -141,19 +141,21 @@ fn nb(n: u64) -> Vec<u8> { if unsafe { POSEIDON } { u256(n).to_vec() } else { n.
 /// e = root/HF binding index (9 = none); sv = per-block setup value (path weight 2^(tD+depth), fork k), "-" for range blocks.
 fn dump2(air: &dyn Air, p: &Proof) -> String {
     let dm = dom(p.lb); let dd = dm.c0.trailing_zeros() as usize; let r: Vec<F> = p.roots.iter().map(poseidon::h2f).collect();
-    let hh0 = h0(air, p.lb, p.nq, p.pow); let mut h = kc(&[&hh0, &p.roots[0]]); h = kc(&[&h, &p.roots[1]]); h = kc(&[&h, &p.roots[2]]);
+    let hh0 = h0(air, p.lb, p.nq, p.pow); let mut h = kc(&[&hh0, &p.roots[0]]); let hr0 = h; h = kc(&[&h, &p.roots[1]]); let hr1 = h; h = kc(&[&h, &p.roots[2]]);
+    // M4 slice 12 (D1): inner logup challenges ch0 = fh(HR0,1), ch1 = fh(HR0,2) and composition alpha = fh(HR1,3), bound in the circuit by fork blocks
+    let (c0v, c1v, alv) = (fh(&hr0, 1), fh(&hr0, 2), fh(&hr1, 3));
     let hr2 = h; let zc = fh(&h, 4);
     let ov: Vec<F> = p.oz.iter().chain(&p.hz).chain(&p.ogz).cloned().collect(); h = tabs(&h, &ov);
     let hood = h; let gc = fh(&h, 1000); let b0c = fh(&h, 5);
     for rt in &p.fri_roots { h = kc(&[&h, rt]); } h = tabs(&h, &p.fin); h = kc(&[&h, &nb(p.nonce)]); let hf = poseidon::h2f(&h);
-    let z = F::default(); let mut o = format!("H {} {} {} {} {} {}\nP {} {} {} {} {} {} {} {} {} {}\n", dd, p.pow, p.nq, air.mw() + (air.mw() & 1), air.aw() + (air.aw() & 1), air.aw(), r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex(),
-        poseidon::h2f(&hr2).hex(), poseidon::h2f(&hood).hex(), zc.hex(), gc.hex(), b0c.hex());
+    let z = F::default(); let mut o = format!("H {} {} {} {} {} {}\nP {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n", dd, p.pow, p.nq, air.mw() + (air.mw() & 1), air.aw() + (air.aw() & 1), air.aw(), r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex(),
+        poseidon::h2f(&hr2).hex(), poseidon::h2f(&hood).hex(), zc.hex(), gc.hex(), b0c.hex(), poseidon::h2f(&hr0).hex(), poseidon::h2f(&hr1).hex(), c0v.hex(), c1v.hex(), alv.hex());
     // bindings "B block row col pubidx" / constants "C block row col value"; challenge forks are appended after the queries
     let nblk = 3 + ov.len() + p.fri_roots.len() + p.fin.len() + 2 + p.q.iter().map(|q| { let f = |v: usize| (v + 2) / 2; f(q.mv.len()) + f(q.av.len()) + f(q.cv.len()) + q.mp.len() + q.ap.len() + q.cp.len() + 3 }).sum::<usize>();
     // slice 7: inner final-polynomial coefficients (Horner order of horner(): fin[k] * x^k), one Horner block per query
     o.push_str(&format!("I {}\n", p.fin.iter().map(|v| v.hex()).collect::<Vec<_>>().join(" ")));
-    o.push_str(&format!("B 2 127 0 5\nB {} 127 0 6\n", 2 + ov.len()));
-    for (i, (src, k, dst)) in [(5usize, 4u64, 7usize), (6, 1000, 8), (6, 5, 9)].iter().enumerate() { let b = nblk + i;
+    o.push_str(&format!("B 0 127 0 10\nB 1 127 0 11\nB 2 127 0 5\nB {} 127 0 6\n", 2 + ov.len()));
+    for (i, (src, k, dst)) in [(5usize, 4u64, 7usize), (6, 1000, 8), (6, 5, 9), (10, 1, 12), (10, 2, 13), (11, 3, 14)].iter().enumerate() { let b = nblk + i;
         o.push_str(&format!("B {b} 0 0 {src}\nC {b} 0 1 {}\nC {b} 0 2 {}\nB {b} 127 0 {dst}\n", fe(*k).hex(), fe(2).hex())); }
     let mut bl = |op: usize, e: usize, sv: String, a0: F, a1: F| { o.push_str(&format!("{} {} {} {} {}\n", op, e, sv, a0.hex(), a1.hex())); };
     bl(4, 9, "0".into(), r[0], z); bl(4, 1, "0".into(), r[1], z); bl(4, 2, "0".into(), r[2], z);
@@ -164,7 +166,7 @@ fn dump2(air: &dyn Air, p: &Proof) -> String {
             for (bi, ch) in v.chunks(2).enumerate() { bl(if bi == 0 { 0 } else { 1 }, 9, "0".into(), ch[0], ch[1]); }
             for (d, sib) in path.iter().enumerate() { let w = fe(2).pow_u((t * dd + d) as u64); bl(if (q.j >> d) & 1 == 0 { 2 } else { 3 }, if d + 1 == path.len() { t } else { 9 }, w.hex(), poseidon::h2f(sib), z); } }
         bl(5, 9, fe(k as u64).hex(), fe(k as u64), z); bl(7, 9, "-".into(), z, z); bl(9, 9, "0".into(), z, z); }
-    for k in [4u64, 1000, 5] { bl(8, 9, "0".into(), fe(k), z); }
+    for k in [4u64, 1000, 5, 1, 2, 3] { bl(8, 9, "0".into(), fe(k), z); }
     o }
 fn pfind<P: Fn(&u64) -> bool + Sync>(f: P) -> Option<u64> { let mut b = 0u64; loop { if let Some(x) = (b..b + 65536).into_par_iter().find_first(|x| f(x)) { return Some(x); } b += 65536; } }
 /// slice 10/11: pad a tree to an even width with a LEADING zero column (each point's values start at an even position,

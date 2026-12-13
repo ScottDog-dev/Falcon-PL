@@ -1296,3 +1296,41 @@ at the inner OOD point, that is, the inner verifier's "ood" step: comp_at(z) == 
    section 22), plus the public-signature term pubs(sigs, ch0), z^NN, and the vanishing and boundary quotients at z.
 4. **Measure the size.** Its cost is per proof, not per query (one gate block set per proof), so it should add rows rather than
    per-query bytes. The per-transaction calldata impact still has to be measured.
+
+## 28. M4 slice 12 (step D1): inner challenges ch0, ch1 and alpha in the circuit, and the EIP-170 split, measured on the small fixture
+
+**Ring/norm gate block split.** The remaining work, the inner verifier's "ood" step comp_at(z) == hz0 + z^NN·hz1 in the circuit, is split into:
+- **D1 (this slice):** the inner logup challenges ch0 = fh(HR0, 1), ch1 = fh(HR0, 2) and the composition challenge alpha = fh(HR1, 3), derived in the circuit from the inner transcript.
+- **D1b:** the public-signature term pubs(sigs, ch0) (per signature: h(ch0), c(ch0), bound; plus ch0^512 + 1) and z^NN. Both are per-proof scalars. z^NN and ch0^512 + 1 are 9 squarings each in the verifier, from the bound pubs Z and ch0. The per-signature Horner terms need the signature data (h, c) on-chain and bound to H0. H0 is a Poseidon hash over 8,224 bytes today, which would be far too expensive to recompute in Solidity. The plan is to make the inner seed h0 a Keccak hash reduced into the field (the outer circuit only starts from pub[4], so this costs nothing in the circuit), check it in the verifier, and run the Horner terms there. The calldata (about 8.2 KB) goes in one staged transaction, not in every chunk. Not built or measured yet.
+- **D2:** the gate block that evaluates the inner bits and logup AIR over oz/ogz (89 columns at z and g·z) and checks comp_at(z) against hz0 + z^NN·hz1.
+- **D3:** the copy argument.
+
+**Copy-argument choice (D3).** Re-absorb the gate-input cells into a second Poseidon sponge and bind its digest to HOOD (pub[6]). The circuit already has the sponge, block-chaining and fixed-row binding machinery, so this adds no new argument type, no extra challenge round and no extra committed column. A logUp/permutation argument would need a challenge drawn after commitment, plus a new running-sum column with its own OOD values.
+
+**Circuit change (D1).** It uses the same mechanism as section 22. pub grows from 10 to 15: pub[10..14] = HR0, HR1, ch0, ch1, alpha.
+- HR0 and HR1 (the transcript state after absorbing R0, and after R1) are bound to row 127, column 0 of transcript blocks 0 and 1.
+- Three fork blocks were added at the end: (HR0, 1) -> ch0, (HR0, 2) -> ch1, (HR1, 3) -> alpha. Each fork block has a first-row state binding, the k and capacity constants, and a last-row output binding.
+- Result: 3 new blocks (the small fixture goes from 662 to 665 blocks, still padded to 1,024), 14 new fixed-row bindings, no new columns and no new constraint types. The verifier now accepts binding kinds up to 14.
+
+**EIP-170 split.** The slice 10/11 OOD constraint groups (cK, cL) moved into a linked library, StarkW2Ood. Each is called once per verification, not per query.
+- Verifier runtime: 23,950 B (626 B under the 24,576 B limit). Library: 2,742 B.
+- It was deployed and verified on anvil WITHOUT --code-size-limit or --disable-code-size-limit.
+- Before the split, the D1 verifier was 25,466 B. Setting optimizer_runs to 1 alone made it 25,513 B, so that did not help.
+
+**Measured (small 2^17 fixture only: inner b64 Q1 pow 8, outer b16 Q16 pow 8, anvil, 2 chunks).** Baseline = the section 27 contract with the section 27 fixture chunks. After = D1 plus the split, with the regenerated fixture.
+
+| | verify gas total | per tx | calldata total (per tx) | verifier deploy gas |
+|---|---|---|---|---|
+| section 27 | 12,448,125 | 6,242,196 / 6,205,929 | 201,704 B (101,220 / 100,484) | 6,931,924 |
+| D1 + split | 12,953,699 | 6,488,553 / 6,465,146 | 203,048 B (101,732 / 101,316) | 7,570,816 + 646,470 library |
+
+- That is +505,574 gas (+4.1%) and +1,344 B of calldata over 2 transactions. D1 and the split were not measured separately.
+- Single-transaction small honest proof: 11,766,047 gas, 193,092 B, status 1.
+- **Full-size (a) and (b) were NOT measured in this pass.** The brain had only 26 to 27 GB available, because qwen4:office was loaded again by another client and gpt-oss:120b is serving the researcher. The rule for this pass was to keep about 25 GB free, so no full-size prove ran. The full-size (a) wrong-fin cheat (--cheat 6) from section 27 is also still outstanding. Expect about 160 B of extra header per chunk (5 more pub words), plus the binding words in the header. Whether (a) still fits in 3 chunks (2,588 B of room) must be measured.
+
+**Tamper tests (forge).** 49/49 pass on the regenerated 2^17 fixture (43 earlier tests plus 6 new):
+- wrong HR0, HR1, ch0, ch1 or alpha public (each rejected)
+- a prover cheat that feeds ch0 + 1 (the dump's pub[12] changed): the prover reports h_low=false and the verifier rejects it.
+
+All 11 earlier prover cheats were regenerated against the new layout. Each reports h_low=false and is rejected, and the staged 2-chunk honest proof is accepted.
+
