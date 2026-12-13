@@ -22,15 +22,29 @@ pub const BITVM2_WITHDRAW_VK_HEX: &str = "e2f26dbea299f5223b646cb1fb33eadb059d94
 /// sha256 of the decoded `BITVM2_WITHDRAW_VK_HEX` bytes (published with the transcript).
 pub const BITVM2_WITHDRAW_VK_SHA256: &str = "4a1cabbccc33907e7bb20aa9a4ca3681920daab53a3a0e781e80ff403d5b4763";
 
-/// M1 withdraw VK for `network_id`: the testnet key above on the public
-/// testnet (BTC testnet4 rail, network 2300) only; empty everywhere else, so
-/// `Bitvm2AttestV2` is refused off testnet4 (mainnet needs the multi-party key).
+/// Env var naming the withdraw VK (compressed hex, the same form as BITVM2_WITHDRAW_VK_HEX)
+/// for a network other than 2300, e.g. a private or local network with its own setup.
+/// Every node of that network must start with the same value (it is read once at start-up).
+pub const BITVM2_WITHDRAW_VK_ENV: &str = "FPL_BITVM2_WITHDRAW_VK_HEX";
+
+/// M1 withdraw VK for network_id. Network 2300 always uses the testnet key above (no override:
+/// live behaviour is fixed). Any other network uses FPL_BITVM2_WITHDRAW_VK_HEX if set, else
+/// none (empty: Bitvm2AttestV2 is refused, as before; mainnet needs the multi-party key).
 pub fn withdraw_vk_for_network(network_id: u32) -> Vec<u8> {
+    withdraw_vk_from(network_id, std::env::var(BITVM2_WITHDRAW_VK_ENV).ok().as_deref())
+}
+
+/// withdraw_vk_for_network with the configured hex passed in (testable, no env).
+/// A configured value that is not valid hex yields no key (attest refused), never a panic.
+pub fn withdraw_vk_from(network_id: u32, configured_hex: Option<&str>) -> Vec<u8> {
     if network_id == crate::NETWORK_ID_PUBLIC_TESTNET_2300 {
-        hex::decode(BITVM2_WITHDRAW_VK_HEX).unwrap_or_default()
-    } else {
-        Vec::new()
+        return hex::decode(BITVM2_WITHDRAW_VK_HEX).unwrap_or_default();
     }
+    configured_hex
+        .map(|h| h.trim().trim_start_matches("0x"))
+        .filter(|h| !h.is_empty())
+        .and_then(|h| hex::decode(h).ok())
+        .unwrap_or_default()
 }
 
 /// Every this many FPL ledgers (from M1 activation) the BTC rail records the
@@ -180,4 +194,29 @@ pub fn verify_attest(
         public_hex,
         statement_digest_hex,
     )
+}
+
+#[cfg(test)]
+mod withdraw_vk_per_network_tests {
+    use super::*;
+
+    #[test]
+    fn network_2300_always_uses_the_testnet_key() {
+        let want = hex::decode(BITVM2_WITHDRAW_VK_HEX).unwrap();
+        let n = crate::NETWORK_ID_PUBLIC_TESTNET_2300;
+        assert_eq!(withdraw_vk_from(n, None), want);
+        // A configured key never overrides the live testnet.
+        assert_eq!(withdraw_vk_from(n, Some("00ff")), want);
+    }
+
+    #[test]
+    fn other_networks_use_their_configured_key_or_none() {
+        assert!(withdraw_vk_from(2399, None).is_empty());
+        assert!(withdraw_vk_from(2399, Some("")).is_empty());
+        assert!(withdraw_vk_from(2399, Some("not-hex")).is_empty());
+        assert_eq!(withdraw_vk_from(2399, Some(" 0xA0b1 ")), vec![0xa0, 0xb1]);
+        assert_eq!(withdraw_vk_from(1, Some("c0de")), vec![0xc0, 0xde]);
+        // The 2300 key is not used off 2300 unless that network configures it itself.
+        assert!(withdraw_vk_from(crate::NETWORK_ID_PRIVATE_V22, None).is_empty());
+    }
 }

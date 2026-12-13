@@ -751,32 +751,54 @@ pub const HELLO_ERR_PRODUCT_VERSION: &str = "product_version mismatch";
 #[cfg(test)]
 pub(crate) static ROOT_CROSSCHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Public zero-point: status/account JSON subtract these so explorers read 0
-/// until new peg-ins. Ledger totals are unchanged.
-fn display_rail_minted(asset: &str, minted: u64) -> u64 {
+/// Public zero-point for the live Falcon testnet (network 2300) only. Status/account JSON
+/// subtract these so explorers read 0 for the historical pre-release test peg-ins and burns
+/// that are still in the 2300 ledger (added in the v2.9.81 public review release, 00785b0).
+/// Ledger totals are unchanged. On any other network id the raw values are shown, so a
+/// private or local network never reports numbers lower than what was actually minted.
+pub const DISPLAY_ZERO_2300_BTC_MINTED: u64 = 193_000;
+pub const DISPLAY_ZERO_2300_ETH_MINTED: u64 = 6_100_000_000_000_000;
+pub const DISPLAY_ZERO_2300_USDC_MINTED: u64 = 2_000_000;
+pub const DISPLAY_ZERO_2300_BTC_BURNED: u64 = 50_000;
+pub const DISPLAY_ZERO_2300_ETH_BURNED: u64 = 6_000_000_000_000_000;
+pub const DISPLAY_ZERO_2300_USDC_BURNED: u64 = 2_000_000;
+/// 2300 only: the "dave" test account's historical BTC/ETH test balance.
+pub const DISPLAY_ZERO_2300_DAVE_BTC: u64 = 143_000;
+pub const DISPLAY_ZERO_2300_DAVE_ETH: u64 = 100_000_000_000_000;
+
+fn display_rail_minted(network_id: u32, asset: &str, minted: u64) -> u64 {
+    if network_id != NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return minted;
+    }
     let z = match asset {
-        "BTC" => 193_000,
-        "ETH" => 6_100_000_000_000_000,
-        "USDC" => 2_000_000,
+        "BTC" => DISPLAY_ZERO_2300_BTC_MINTED,
+        "ETH" => DISPLAY_ZERO_2300_ETH_MINTED,
+        "USDC" => DISPLAY_ZERO_2300_USDC_MINTED,
         _ => 0,
     };
     minted.saturating_sub(z)
 }
 
-fn display_rail_burned(asset: &str, burned: u64) -> u64 {
+fn display_rail_burned(network_id: u32, asset: &str, burned: u64) -> u64 {
+    if network_id != NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return burned;
+    }
     let z = match asset {
-        "BTC" => 50_000,
-        "ETH" => 6_000_000_000_000_000,
-        "USDC" => 2_000_000,
+        "BTC" => DISPLAY_ZERO_2300_BTC_BURNED,
+        "ETH" => DISPLAY_ZERO_2300_ETH_BURNED,
+        "USDC" => DISPLAY_ZERO_2300_USDC_BURNED,
         _ => 0,
     };
     burned.saturating_sub(z)
 }
 
-fn display_asset(account: &str, asset: &str, raw: u64) -> u64 {
+fn display_asset(network_id: u32, account: &str, asset: &str, raw: u64) -> u64 {
+    if network_id != NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return raw;
+    }
     let z = match (account, asset) {
-        ("dave", "BTC") => 143_000,
-        ("dave", "ETH") => 100_000_000_000_000,
+        ("dave", "BTC") => DISPLAY_ZERO_2300_DAVE_BTC,
+        ("dave", "ETH") => DISPLAY_ZERO_2300_DAVE_ETH,
         _ => 0,
     };
     raw.saturating_sub(z)
@@ -8057,7 +8079,7 @@ impl Node {
             let tip = self.bridge.rail(asset)?.tip_height;
             self.bridge
                 .rail_mut(asset)?
-                .verify_and_mint(amount, &proof, tip, Some(to))?;
+                .verify_and_mint_on(self.cfg.network_id, amount, &proof, tip, Some(to))?;
         }
         if asset == crate::bridge::RAIL_BTC {
             let vout = if proof.raw_tx.is_empty() {
@@ -16514,7 +16536,7 @@ impl Node {
                 .unwrap_or(0),
             "assets": assets
                 .iter()
-                .map(|(k, v)| (k.clone(), display_asset(account, k, *v)))
+                .map(|(k, v)| (k.clone(), display_asset(self.cfg.network_id, account, k, *v)))
                 .collect::<BTreeMap<_, _>>(),
             "external_addrs": a.external_addrs,
             "lp": self.defi.pools.values().filter_map(|p| {
@@ -16804,8 +16826,8 @@ impl Node {
                     "hash": hdr.hash,
                 })).collect::<Vec<_>>(),
                 "tip_merkle_root": r.tip_merkle_root,
-                "total_minted": display_rail_minted(k, r.total_minted),
-                "total_burned": display_rail_burned(k, r.total_burned),
+                "total_minted": display_rail_minted(self.cfg.network_id, k, r.total_minted),
+                "total_burned": display_rail_burned(self.cfg.network_id, k, r.total_burned),
                 "lock_id": r.lock_id,
                 "min_confirmations": r.min_confirmations,
                 "spent_deposits": r.spent_deposits.iter().cloned().collect::<Vec<_>>(),
@@ -26589,3 +26611,24 @@ mod bitvm2_tree_capacity_tests;
 mod round_split_tests;
 #[cfg(test)]
 mod vote_miss_tests;
+
+#[cfg(test)]
+mod display_zero_point_tests {
+    use super::*;
+
+    #[test]
+    fn display_offsets_apply_only_on_2300() {
+        let n = NETWORK_ID_PUBLIC_TESTNET_2300;
+        assert_eq!(display_rail_minted(n, "BTC", 25_000_000), 25_000_000 - DISPLAY_ZERO_2300_BTC_MINTED);
+        assert_eq!(display_rail_burned(n, "BTC", 60_000), 10_000);
+        assert_eq!(display_asset(n, "dave", "BTC", 143_001), 1);
+        assert_eq!(display_asset(n, "alice", "BTC", 5), 5);
+        assert_eq!(display_rail_minted(n, "BTC", 1), 0, "saturates, never wraps");
+        for other in [2200u32, 2399, 1] {
+            assert_eq!(display_rail_minted(other, "BTC", 25_000_000), 25_000_000);
+            assert_eq!(display_rail_minted(other, "ETH", 7), 7);
+            assert_eq!(display_rail_burned(other, "USDC", 3), 3);
+            assert_eq!(display_asset(other, "dave", "BTC", 143_000), 143_000);
+        }
+    }
+}
