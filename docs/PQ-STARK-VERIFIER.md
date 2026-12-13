@@ -157,7 +157,7 @@ That costs extra storage writes and a multi-block submit, so it is a fallback on
 ## 9. Milestones and effort (honest estimates, one engineer)
 
 1. **M1: FRI + Merkle verifier** (this PR). Done: tamper tests and anvil gas measured.
-2. **M2: STARK core.**
+2. **M2: STARK core.** Done (see section 11; the toy AIR is proven end to end, and gas, calldata and prove time are measured).
    - Trace and composition commitments, DEEP/out-of-domain check, and a constraint-evaluation interface.
    - A toy AIR (Fibonacci, then a range check).
    - A Rust prover replacing the Python reference, CPU-parallel.
@@ -187,3 +187,87 @@ Total: about **2–3 months** of engineering before the audit starts.
 - **Parameters:** query count, blowup, grinding, and the field and hash choices. The conjectured and provable bit levels are to be confirmed independently.
 - **Prover/verifier agreement:** differential tests and fuzzing.
 - **Bridge integration:** header chaining, committee rotation, and the relayer fee.
+
+
+## 11. M2: full STARK core, measured (13 Dec 2026)
+
+Built on top of M1, in `tools/pq-stark/m2`:
+
+- **Rust prover** (`m2/prover`): our own Stark252 Montgomery field, NTT and LDE, Keccak Merkle, composition polynomial, DEEP/OOD and FRI, parallelised with rayon. Self-checks:
+  - the composition polynomial must have degree < T;
+  - the final FRI polynomial must fit its length.
+- **Solidity verifier** (`m2/stark/src/StarkVerifier.sol`), checking in order:
+  - trace commitment;
+  - transcript challenges;
+  - the AIR at the out-of-domain point z (transition constraints with the vanishing-polynomial quotient, plus boundary constraints);
+  - the DEEP composition at each query's 8 coset points, with one batched inversion per query;
+  - FRI from layer 1 onwards;
+  - proof-of-work;
+  - the final polynomial.
+- **Toy AIR:** 2 columns, T rows, a degree-2 transition (a' = b; b' = a·b + a + b), and boundary values a0, b0 and bLast.
+
+**Tests:** 9 of 9 pass with fixtures at T = 2^10, and again at T = 2^16 (Q = 40).
+- The honest proof verifies.
+- Each of these is rejected:
+  - a wrong public output;
+  - a tampered OOD value;
+  - a tampered trace, composition or FRI value;
+  - a tampered path node;
+  - a bad proof-of-work nonce;
+  - **a trace that breaks the AIR** (one cell changed, committed honestly, OOD value forged to pass the OOD check). FRI rejects it at `final`.
+
+**Measured on anvil** (`--hardfork prague`, real transactions). Blowup 16, fold 8, 20-bit grinding. The prover ran on the brain's CPU with 32 threads.
+
+| Trace rows T | Profile | Queries | Proof bytes | Calldata bytes | tx gasUsed | EIP-7623 floor | Prove time | Prover peak RAM |
+|---|---|---|---|---|---|---|---|---|
+| 2^12 | provable ~100 | 40 | 89,448 | 89,892 | **6,326,400** | 3,588,000 | 0.24 s | 45 MB |
+| 2^12 | conjectured ~100 | 20 | 45,928 | 46,372 | **3,197,402** | 1,853,920 | 0.21 s | 44 MB |
+| 2^16 | provable ~100 | 40 | 148,136 | 148,580 | **7,805,448** | 5,924,180 | 0.62 s | 688 MB |
+| 2^16 | conjectured ~100 | 20 | 74,536 | 74,980 | **3,924,065** | 2,992,360 | 0.62 s | 687 MB |
+| 2^20 | provable ~100 | 40 | 196,040 | 196,484 | **9,768,210** | 7,834,640 | 5.85 s | 10.5 GB |
+| 2^20 | conjectured ~100 | 20 | 98,760 | 99,204 | **4,908,775** | 3,959,700 | 5.90 s | 10.4 GB |
+
+- Prove time includes the grinding search, which took about 0.2 s.
+- The prover is unoptimised for memory: it keeps several full copies of the LDE domain. The 10.5 GB at 2^20 is that, not an inherent cost.
+- In-EVM verify gas (forge, excluding calldata and base cost): 4,085,366 at T = 2^10 (Q = 40), and 5,780,126 at T = 2^16 (Q = 40).
+
+**What this means:**
+
+1. **Gas** fits the 2^24 per-transaction cap in every case, but even the toy circuit is 2.0–6.1× today's 1,609,061. The EIP-7623 floor never applied.
+2. **Calldata is the binding constraint.** The provable-100 profile (40 queries) passes 128 KB at T = 2^16, with only 2 columns. The Falcon AIR will have many more columns, and the verifier needs every column's value at every query point.
+   - So **provable-100 in one transaction is not realistic** for the real statement.
+   - The conjectured-100 profile (20 queries) is about 75–99 KB here and will also grow with columns.
+3. Levers, in order of expected effect (none measured yet):
+   - **Merkle caps / shared upper levels** across queries.
+   - **Higher blowup** (32–64) with fewer queries. Provable bits per query go from 2 to 2.5–3, at the cost of prover time.
+   - **Column batching** (commit to a random linear combination where the AIR allows it).
+   - **Multi-transaction submit** (StarkEx-style fact registration of trace/FRI decommitments, then a final transaction). This is now the default plan for the provable profile.
+   - Blobs (EIP-4844) are not an option: the EVM can only read them through KZG point evaluation, which is not post-quantum.
+4. **Prover:** 2^20 rows in about 6 s on CPU for the toy circuit. That makes the "a few minutes per header" target look realistic for a Falcon AIR of 2^16–2^18 rows × ~100–300 columns. This is an **estimate**, to be measured in M3.
+
+### 11.1 GPU NTT v2 (AMD 8060S, HIP)
+
+The v1 kernel did one global pass per stage plus a separate bit-reversal pass. v2:
+- fuses the bit-reversal into a shared-memory (LDS) kernel that runs the first 10 stages per 1,024-element tile;
+- then runs radix-4 global passes, two stages each.
+
+GPU output matched the CPU byte-for-byte in every run (`gpu/results-v2.txt`, two runs each):
+
+| Size | CPU (32 threads) | GPU v1 | GPU v2 | v2 vs CPU |
+|---|---|---|---|---|
+| 2^20 | 0.035–0.040 s | 0.0095 s | 0.0060–0.0061 s | 5.8–6.7× |
+| 2^22 | 0.085–0.096 s | 0.080–0.090 s | 0.053–0.060 s | 1.4–1.8× |
+| 2^24 | 0.51–0.58 s | 1.02–1.45 s | 0.40 s | 1.3–1.5× |
+
+At 2^22–2^24 the global passes are still memory-bound. Next steps (not yet built):
+- a second LDS kernel for stages 10–19 with coalesced, strided tiles (four-step NTT);
+- per-stage contiguous twiddle tables;
+- keeping data on the GPU across the prover's steps (LDE → composition → Merkle), so that the upload and download (0.06–0.09 s each at 2^24) are paid once.
+
+Merkle hashing on the GPU stays at 12–27× faster than the CPU (section 7).
+
+### 11.2 Next milestone (M3) and effort
+
+1. **Proof-size work first** (merkle caps, blowup sweep, multi-transaction fact registry), measured on the toy AIR. About 1 week.
+2. **The Falcon AIR:** Keccak-f permutation, mod-q NTT multiply, norm bound, decoding, committee checks. Then measure prove time and RAM on CPU and with GPU NTT/Merkle. About 3–5 weeks.
+

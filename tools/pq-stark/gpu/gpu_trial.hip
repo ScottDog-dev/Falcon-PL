@@ -72,6 +72,31 @@ __global__ void k_stage(Fe* a, const Fe* tw, size_t n, size_t half) {
   size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (t >= n / 2) return;
   size_t k = t % half, s = (t / half) * 2 * half; Fe w = tw[k * (n / (2 * half))];
   Fe u = a[s + k], v = mul(a[s + k + half], w); a[s + k] = add(u, v); a[s + k + half] = sub(u, v); }
+
+// ---- v2 NTT: bit-reversal fused into an LDS kernel that does the first 10 stages, then radix-4 global passes ----
+#define LDS_LOG 10
+__global__ void __launch_bounds__(512) k_lds(const Fe* __restrict__ src, Fe* __restrict__ dst, const Fe* __restrict__ tw, size_t n, int lg) {
+  __shared__ Fe sh[1 << LDS_LOG];
+  size_t base = (size_t)blockIdx.x << LDS_LOG; int tid = threadIdx.x;
+  for (int e = tid; e < (1 << LDS_LOG); e += 512) { size_t i = base + e; size_t j = __brevll(i) >> (64 - lg); sh[e] = src[j]; }
+  __syncthreads();
+  for (int half = 1; half < (1 << LDS_LOG); half <<= 1) {
+    int k = tid % half, s = (tid / half) * 2 * half; Fe w = tw[(size_t)k * (n / (2 * (size_t)half))];
+    Fe u = sh[s + k], v = mul(sh[s + k + half], w); sh[s + k] = add(u, v); sh[s + k + half] = sub(u, v);
+    __syncthreads();
+  }
+  for (int e = tid; e < (1 << LDS_LOG); e += 512) dst[base + e] = sh[e];
+}
+__global__ void k_r4(Fe* a, const Fe* __restrict__ tw, size_t n, size_t h) {
+  size_t t = blockIdx.x * (size_t)blockDim.x + threadIdx.x; if (t >= n / 4) return;
+  size_t k = t % h, b = (t / h) * 4 * h + k;
+  Fe w1 = tw[k * (n / (2 * h))], w2 = tw[k * (n / (4 * h))], w3 = tw[(k + h) * (n / (4 * h))];
+  Fe x0 = a[b], x1 = a[b + h], x2 = a[b + 2 * h], x3 = a[b + 3 * h];
+  Fe v = mul(x1, w1); Fe y0 = add(x0, v), y1 = sub(x0, v);
+  v = mul(x3, w1); Fe y2 = add(x2, v), y3 = sub(x2, v);
+  v = mul(y2, w2); a[b] = add(y0, v); a[b + 2 * h] = sub(y0, v);
+  v = mul(y3, w3); a[b + h] = add(y1, v); a[b + 3 * h] = sub(y1, v);
+}
 // ---------------- host helpers ----------------
 static Fe fe_small(u64 x) { Fe r = {{x, 0, 0, 0}}; return r; }
 static Fe R2;
@@ -127,6 +152,19 @@ int main(int argc, char** argv) {
     k_leaf<<<(nl + B - 1) / B, B>>>(da, dh1, nl); size_t m = nl; u64 *src = dh1, *dst = dh2;
     while (m > 1) { k_node<<<(m / 2 + B - 1) / B, B>>>(src, dst, m / 2); std::swap(src, dst); m /= 2; }
     CK(hipDeviceSynchronize()); double g3 = now();
+    // v2 NTT on a second buffer (input = original a), output must equal the CPU result
+    Fe* db; CK(hipMalloc(&db, n * sizeof(Fe))); Fe* dsrc; CK(hipMalloc(&dsrc, n * sizeof(Fe)));
+    CK(hipMemcpy(dsrc, a.data(), n * sizeof(Fe), hipMemcpyHostToDevice)); CK(hipDeviceSynchronize());
+    double v0 = now();
+    k_lds<<<n >> LDS_LOG, 512>>>(dsrc, db, dtw, n, lg);
+    size_t hh = 1 << LDS_LOG; int rem = lg - LDS_LOG;
+    while (rem >= 2) { k_r4<<<(n / 4 + B - 1) / B, B>>>(db, dtw, n, hh); hh <<= 2; rem -= 2; }
+    if (rem == 1) { k_stage<<<(n / 2 + B - 1) / B, B>>>(db, dtw, n, hh); }
+    CK(hipDeviceSynchronize()); double v1 = now();
+    std::vector<Fe> gv2(n); CK(hipMemcpy(gv2.data(), db, n * sizeof(Fe), hipMemcpyDeviceToHost));
+    bool same2 = memcmp(gv2.data(), c.data(), n * sizeof(Fe)) == 0;
+    printf("RESULT_V2 logN=%d CPU_ntt_s=%.4f GPU_v1_ntt_s=%.4f GPU_v2_ntt_s=%.4f v2_speedup_vs_cpu=%.1fx match=%s\n", lg, t1 - t0, g2 - g1, v1 - v0, (t1 - t0) / (v1 - v0), same2 ? "yes" : "NO");
+    hipFree(db); hipFree(dsrc);
     std::vector<Fe> gres(n); u64 rg[4]; CK(hipMemcpy(gres.data(), da, n * sizeof(Fe), hipMemcpyDeviceToHost)); CK(hipMemcpy(rg, src, 32, hipMemcpyDeviceToHost)); double g4 = now();
     bool same = memcmp(gres.data(), c.data(), n * sizeof(Fe)) == 0 && memcmp(rg, rc, 32) == 0;
     // sanity: NTT of a constant-1 vector is n at index 0 and 0 elsewhere (checked on CPU result path for small sizes)
