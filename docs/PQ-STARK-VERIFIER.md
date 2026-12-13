@@ -546,3 +546,51 @@ ESTIMATE (not measured) for the real outer verifier:
 - Two more things must be added: the wiring of permutation inputs and outputs (Merkle path links, leaf sponge chaining) by a permutation/lookup argument, and the inner verifier's field arithmetic (DEEP over 89 columns x 8 points, folds and OOD per query). By operation count that is about 10-25% more rows; it should stay within 2^21 for (a) and could push (b) from 2^20 to 2^21.
 
 Not done this slice: the Solidity verifier for the Poseidon outer AIR, I/O wiring, the in-circuit DEEP/FRI arithmetic, Keccak DEEP/FRI, and the hash-to-point-to-c cross-piece lookup.
+
+
+## 16. M4 slice 1: on-chain verifier for the Poseidon outer AIR (StarkVerifierP)
+
+The code is in tools/pq-stark/m4 (prover/ = fpl-stark-pos, stark/ = StarkVerifierP template, tests, SendP script).
+
+### 16.1 Design
+- AIR: 3 Poseidon state columns, 128 rows per permutation (91 rounds + 37 idle), one constraint per column: act * (s' - MDS(sbox(s + rk))) = 0 over all rows (divisor x^T - 1).
+- Round keys, the full-round flag and the active flag are 5 periodic columns (period 128). Both sides evaluate them as p_k(x^(T/128)) from 5 x 128 fixed coefficients.
+- On chain, those coefficients live in a separate data contract (20,481 bytes of code). The verifier reads them with EXTCODECOPY and checks the code size at deployment. In production its code hash would be pinned as a constant.
+- Composition degree is < 4T, split as H0..H3. The OOD check is H0 + z^T H1 + z^2T H2 + z^3T H3 == act(z) * sum alpha_i C_i(z) / (z^T - 1).
+- Transcript, DEEP (3 columns at z and gz, plus 4 composition parts), FRI fold 8, packed FRI values, multiproofs and staged submit are the same as V4.
+
+### 16.2 Tests
+14/14 forge tests PASS. They cover:
+- the honest proof;
+- a wrong public input;
+- tampered OOD, trace value, trace node, comp value, FRI value and FRI node;
+- a bad nonce;
+- a partial range submitted as full;
+- an invalid trace (cheating prover);
+- staged chunks accepted, and a staged tampered chunk rejected;
+- wrong periodic data contract rejected ("ood").
+
+### 16.3 Measured on local anvil (all receipts status 1; 20-bit PoW; brain CPU)
+Each row is a proof of Poseidon permutations at the sizes the inner verifier needs (section 15.2). The permutation inputs are synthetic: there is no I/O wiring yet.
+
+| Profile | Rows (perms) | Blowup/Q | Txs | Verify gas total (per tx) | Calldata B (per tx) | Proof bytes | Prove s | Peak RAM |
+|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | 2^20 (8,192) | b32 Q16 | 1 | 5,008,521 | 83,236 | 82,728 | 20.2 | 11.3 GB |
+| (b) conjectured | 2^20 (8,192) | b64 Q14 | 1 | 4,475,754 | 75,492 | 74,984 | 40.4 | 22.2 GB |
+| (a) provable | 2^21 (16,384) | b32 Q32 | 2 | 10,685,335 (5,344,916 + 5,340,419) | 86,660 + 86,788 | 86,152 + 86,280 | 39.6 | 22.5 GB |
+| (a) provable | 2^21 | b64 Q27 | - | not run | - | - | - | estimate about 45 GB |
+
+- (a) b64 was not run. The brain had about 25 GB available because Ollama holds most of the RAM, and Ollama was not touched.
+- One-time deployments: the periodic data contract costs 4,479,328 gas and the verifier 3,093,797-3,093,808 gas.
+- Compared with the toy-AIR proxy (section 15.3), the real Poseidon-AIR verifier costs:
+  - (b): +26% gas (b32) and +26% (b64);
+  - (a) b32: +24%.
+  - The causes are the wider trace and composition leaves (24 + 32 values per leaf instead of 2 + 8 per point x 8) and the periodic evaluation.
+- Prover cost is now a real concern for the outer layer: 20-40 s and 11-23 GB per proof on CPU. The obvious levers are the GPU NTT/Merkle kernels at these sizes (2^25-2^27 LDE, where our kernels won) and streaming the composition parts.
+
+### 16.4 Not done yet (step 2)
+- I/O wiring: binding permutation inputs and outputs to Merkle paths, leaf sponges and the transcript.
+- In-circuit DEEP/FRI field arithmetic.
+- A full outer proof of a real ring/norm inner proof.
+
+ESTIMATE: wiring adds a permutation/lookup argument (about 3-6 more columns) and the arithmetic adds about 10-25% rows. At the 2^21 row count, (b) would likely move from 1 tx to 2 txs, or would need b64.
