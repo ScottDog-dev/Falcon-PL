@@ -5,10 +5,11 @@
 //!   LookupAir - range checks by a logUp lookup into a shared 9-bit table (0..511), inverse columns paired
 //! Generic 2-phase (RAP) STARK prover + Rust verifier: main commit -> challenges (r, beta) -> aux commit ->
 //! composition (split H0 + x^T H1) -> OOD at z, gz -> DEEP -> FRI (fold 8) -> PoW -> queries (single Merkle paths).
-//! Also: keccak.rs (Keccak-f piece for SHAKE256 hash-to-point). Local test only.
+//! Also: poseidon.rs (Starknet Poseidon + AIR; FPL_HASH=poseidon switches Merkle/transcript to it), keccak.rs (Keccak-f piece for SHAKE256 hash-to-point). Local test only.
 include!("field_inc.rs");
 mod falcon;
 mod keccak;
+mod poseidon;
 const QI: i64 = 12289; const NN: usize = 512; const L2: i64 = 34_034_726;
 fn fi(x: i64) -> F { if x >= 0 { fe(x as u64) } else { F::default().sub(fe(x.unsigned_abs())) } }
 fn fh(h: &H32, k: u64) -> F { from_hash(&kc(&[h, &u256(k)])) }
@@ -120,6 +121,7 @@ fn h0(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> H32 { kc(&[b"fpl-m3-ring",
 fn nfolds() -> usize { let mut nf = 0usize; while (NN >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; } nf }
 fn z8() -> ([F; 8], [F; 8], F) { let zeta = root_of_unity(3); let zi = zeta.inv(); let mut a = [one(); 8]; let mut b = [one(); 8]; for k in 1..8 { a[k] = a[k - 1].mul(zi); b[k] = b[k - 1].mul(zeta); } (a, b, fe(8).inv()) }
 fn qidx(h: &H32, k: usize, c0: usize) -> usize { (u64::from_be_bytes(kc(&[h, &u256(k as u64)])[24..].try_into().unwrap()) as usize) & (c0 - 1) }
+fn pfind<P: Fn(&u64) -> bool + Sync>(f: P) -> Option<u64> { let mut b = 0u64; loop { if let Some(x) = (b..b + 65536).into_par_iter().find_first(|x| f(x)) { return Some(x); } b += 65536; } }
 fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     let dm = dom(lb); let (n, c0, s, wn, wt) = (dm.n, dm.c0, dm.s, dm.wn, dm.wt); let bl = 1usize << lb;
     let interp_lde = |cols: &Vec<Vec<F>>| -> (Vec<Vec<F>>, Vec<Vec<F>>) { let co: Vec<Vec<F>> = cols.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); let l = co.par_iter().map(|c| coset_eval(c, s, wn, n)).collect(); (co, l) };
@@ -148,7 +150,7 @@ fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
         let nx = fold_layer(&cur, sc, wc, beta, &zinv8, inv8); sc = sc.pow_u(8); wc = wc.pow_u(8); trees.push(tr); layers.push(std::mem::replace(&mut cur, nx)); }
     let dl = NN >> (LOG_FOLD as usize * nf); let fc = coset_interp(&cur, sc, wc); let fin = fc[..dl].to_vec();
     let mut fb = h.to_vec(); for v in &fin { fb.extend_from_slice(&v.be()); } h = kc(&[&fb]);
-    let nonce: u64 = (0u64..).find(|nn| { let hp = kc(&[&h, &nn.to_be_bytes()]); pow == 0 || (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pow)) == 0 }).unwrap();
+    let nonce: u64 = pfind(|nn: &u64| { let hp = kc(&[&h, &nn.to_be_bytes()]); pow == 0 || (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pow)) == 0 }).unwrap();
     h = kc(&[&h, &nonce.to_be_bytes()]);
     let mr: Vec<&[F]> = ml.iter().map(|c| &c[..]).collect(); let ar: Vec<&[F]> = al.iter().map(|c| &c[..]).collect();
     let q = (0..nq).map(|k| { let j = qidx(&h, k, c0); let mut fri = vec![]; let mut jj = j;
@@ -201,7 +203,8 @@ fn to_sig(pk: &[u8], sig: &[u8], msg: &[u8]) -> Sig { let h = falcon::decode_pk(
     Sig { h: h.iter().map(|&x| x as i64).collect(), c: c.iter().map(|&x| x as i64).collect(), s1: s1.iter().map(|&x| x as i64).collect(), s2: s2.iter().map(|&x| x as i64).collect(), bound: L2 } }
 fn mk(kind: &str, s: Vec<Sig>) -> Box<dyn Air> { if kind == "bits" { Box::new(BitAir { s }) } else { Box::new(LookupAir { s }) } }
 fn main() {
-    init_r2(); let args: Vec<String> = std::env::args().collect(); let (msg, v) = load(); let sigs: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
+    init_r2(); unsafe { POSEIDON = std::env::var("FPL_HASH").map(|v| v == "poseidon").unwrap_or(false); } let args: Vec<String> = std::env::args().collect(); let (msg, v) = load(); let sigs: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
+    if args[1] == "poseidon" { if args[2] == "test" { let f = poseidon::run_tests(); println!("tests_failed={f}"); if f > 0 { std::process::exit(1); } } else { println!("{}", poseidon::bench(args[3].parse().unwrap(), args[4].parse().unwrap())); } return; }
     if args[1] == "keccak" { // keccak test | keccak bench <lb>
         let mut input = Vec::new(); let sig0 = &v[0].1; let (nonce, _) = falcon::decode_sig(sig0).unwrap(); input.extend_from_slice(&nonce); input.extend_from_slice(&msg);
         let want = falcon::shake256(&input, falcon::H2P_BYTES); let inp = keccak::inp_bits(&input);
@@ -243,7 +246,7 @@ fn main() {
     // bench <bits|logup> <logBlowup> <Q> <pow> <nsigs>
     let kind = args[2].as_str(); let lb: u32 = args[3].parse().unwrap(); let nq: usize = args[4].parse().unwrap(); let pow: u32 = args[5].parse().unwrap(); let ns: usize = args[6].parse().unwrap();
     let air = mk(kind, (0..ns).map(|i| sigs[i % 4].clone()).collect()); let t0 = Instant::now(); let (p, dok) = prove(air.as_ref(), lb, nq, pow); let tp = t0.elapsed().as_secs_f64();
-    let t1 = Instant::now(); let ok = verify(air.as_ref(), &p).is_ok(); let tv = t1.elapsed().as_secs_f64(); let per_q = (p.bytes() - 32 * (3 + p.oz.len() * 2 + 2 + p.fri_roots.len() + p.fin.len()) - 8) / nq;
+    poseidon::PERMS.store(0, std::sync::atomic::Ordering::Relaxed); KBLK.store(0, std::sync::atomic::Ordering::Relaxed); let t1 = Instant::now(); let ok = verify(air.as_ref(), &p).is_ok(); let tv = t1.elapsed().as_secs_f64(); println!("{{\"hash\":\"{}\",\"verify_poseidon_perms\":{},\"verify_keccak_blocks\":{}}}", if unsafe { POSEIDON } { "poseidon" } else { "keccak" }, poseidon::PERMS.load(std::sync::atomic::Ordering::Relaxed), KBLK.load(std::sync::atomic::Ordering::Relaxed)); let per_q = (p.bytes() - 32 * (3 + p.oz.len() * 2 + 2 + p.fri_roots.len() + p.fin.len()) - 8) / nq;
     println!("{{\"air\":\"{kind}\",\"sigs\":{ns},\"rows\":{NN},\"main_cols\":{},\"aux_cols\":{},\"lb\":{lb},\"Q\":{nq},\"pow\":{pow},\"deg_ok\":{dok},\"verified\":{ok},\"proof_bytes\":{},\"bytes_per_query\":{per_q},\"layer0_leaf_bytes\":{},\"prove_s\":{tp:.3},\"verify_s\":{tv:.3},\"peak_rss_mb\":{}}}",
         air.mw(), air.aw(), p.bytes(), 32 * 8 * (air.mw() + air.aw() + 2), rss_kb() / 1024);
 }

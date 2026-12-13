@@ -492,3 +492,57 @@ Tests (all PASS):
 - Estimate: verifying the logUp inner proof needs about 23 KB / 136 B = about 170 Keccak-f per query just for layer-0 leaves. At Q=32 that is about 6,000 permutations, about 1.4 x 10^5 bitwise rows x 3,520 columns, which is too wide for an outer layer.
 - Design consequence: the inner proof should use an algebraic hash (Poseidon2-style over Stark252) for its Merkle trees and transcript. Keccak stays only in the outer proof that Ethereum checks.
 - Next step: Poseidon2 AIR plus inner commitments switched over, then the outer verifier AIR.
+
+
+## 15. M3 slice 3: Poseidon over Stark252, inner proof switched to it, outer-layer sizing
+
+### 15.1 Poseidon piece (tools/pq-stark/m3/prover/src/poseidon.rs)
+- I used Starknet Poseidon (the Hades permutation: width 3, rate 2, 8 full + 83 partial rounds, x^3 S-box, MDS [[3,1,1],[1,-1,1],[1,1,-2]]). Stark252 is exactly the Starknet field, so the production parameters apply unchanged.
+- The round keys come from poseidon-py poseidon_params.txt. Poseidon2 was asked for, but I found no published Poseidon2 instance with test vectors for this field, so I used the Starknet instance, which has reference vectors and production use.
+- Tests: 24/24 PASS.
+  - 5 random permutation vectors, 6 poseidon_hash vectors (including hash(1,2)) and 8 poseidon_hash_many vectors (lengths 0-7) all equal the poseidon-py reference (the CryptoExperts C implementation).
+  - AIR checks: honest trace 0 violations; output rows equal perm(); tampered partial-round state, tampered output and a wrong round-type flag are all rejected.
+- AIR layout: one row per round, 92 rows per permutation. It uses 3 state columns plus 5 preprocessed columns (3 round keys, a full-round flag, an active flag), with 3 constraints of degree 5.
+- Security assumptions, stated plainly:
+  - Collision and preimage resistance rest on the Hades/Poseidon design analysis and Starknet's production use. There is no proof.
+  - The sponge capacity is 1 element (about 251 bits), and Merkle nodes are a 1-element truncated output, so generic collision security is about 125 bits.
+  - Algebraic cryptanalysis of Poseidon is an active research area, and the published attacks so far are on reduced-round or small-field instances.
+  - Our byte encoding is our own design and not reviewed. Field-element inputs are hashed directly; labels, nonces and raw bytes are length-tagged into 31-byte chunks and wrapped as hash2(marker, ...).
+  - This should be reviewed before anything is relied on.
+
+### 15.2 Inner proof with Poseidon Merkle trees and transcript (FPL_HASH=poseidon)
+All 54 ring/norm tests from section 14 pass again in Poseidon mode, including the cheating-prover and tamper cases. Measured for 4 signatures with the logUp AIR, 20-bit PoW:
+
+| Profile | Blowup/Q | Proof bytes | Prove s (Keccak / Poseidon) | Rust verify s (K / P) | Hash work to verify (Keccak blocks / Poseidon perms) |
+|---|---|---|---|---|---|
+| (a) provable | b32 Q32 | 787,176 | 0.19 / 0.31 | 0.006 / 0.067 | 6,951 / 13,327 |
+| (a) provable | b64 Q27 | 668,008 | 0.15 / 0.62 | 0.004 / 0.058 | 5,997 / 11,403 |
+| (b) conjectured | b32 Q16 | 397,544 | 0.13 / 0.29 | 0.002 / 0.035 | 3,639 / 6,911 |
+| (b) conjectured | b64 Q14 | 350,184 | 0.21 / 0.59 | 0.002 / 0.032 | 3,267 / 6,151 |
+
+Peak RAM is 58-115 MB in both modes. Prove times include the PoW grind.
+
+### 15.3 Outer layer: hash sub-circuit measured; the full outer verifier is not built
+The outer circuit's dominant work is the Poseidon permutations that the inner verifier performs (15.2). Measured Poseidon AIR (LDE at blowup 8 for the degree-5 composition, then commit + composition + degree check, brain CPU):
+
+| Permutations | Rows | LDE | Time | Peak RAM | Covers |
+|---|---|---|---|---|---|
+| 1,024 | 2^17 | 2^20 | 0.62 s | 0.49 GB | - |
+| 4,096 | 2^19 | 2^22 | 2.56 s | 1.67 GB | - |
+| 8,192 | 2^20 | 2^23 | 5.31 s | 3.33 GB | (b) conjectured inner (6,151-6,911 perms) |
+| 16,384 | 2^21 | 2^24 | 11.52 s | 6.49 GB | (a) provable inner (11,403-13,327 perms) |
+
+On-chain gas, measured on local anvil. This is a proxy: our V4 verifier on the 2-column toy AIR at the same row count. A verifier contract for the Poseidon outer AIR is not written yet.
+
+| Outer rows | Profile | Txs | Gas total (per tx) | Calldata B | Proxy prove s / RAM (toy AIR) |
+|---|---|---|---|---|---|
+| 2^21 | (a) provable b32 Q32 | 2 | 8,631,464 (4,317,403 + 4,314,061) | 70,308 + 70,660 | 13.0 s / 7.8 GB |
+| 2^21 | (a) provable b64 Q27 | 2 | 7,504,994 (3,631,798 + 3,873,196) | 61,508 + 65,508 | 28.1 s / 15.3 GB |
+| 2^20 | (b) conjectured b32 Q16 | 1 | 3,978,977 | 66,820 | 6.7 s / 4.0 GB (section 13) |
+| 2^20 | (b) conjectured b64 Q14 | 1 | 3,549,911 | 61,092 | 13.3 s / 7.7 GB (section 13) |
+
+ESTIMATE (not measured) for the real outer verifier:
+- It has 3 state + 5 preprocessed columns versus the toy's 2. The extra layer-0 opening is about 8 x 6 x 32 B, roughly 1.5 KB per query, which adds roughly 10-20% calldata and gas.
+- Two more things must be added: the wiring of permutation inputs and outputs (Merkle path links, leaf sponge chaining) by a permutation/lookup argument, and the inner verifier's field arithmetic (DEEP over 89 columns x 8 points, folds and OOD per query). By operation count that is about 10-25% more rows; it should stay within 2^21 for (a) and could push (b) from 2^20 to 2^21.
+
+Not done this slice: the Solidity verifier for the Poseidon outer AIR, I/O wiring, the in-circuit DEEP/FRI arithmetic, Keccak DEEP/FRI, and the hash-to-point-to-c cross-piece lookup.

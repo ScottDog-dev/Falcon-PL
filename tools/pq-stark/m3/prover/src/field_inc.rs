@@ -47,7 +47,10 @@ fn from_hash(h: &H32) -> F { let mut l = [0u64; 4]; for i in 0..4 { l[i] = u64::
 fn root_of_unity(lg: u32) -> F { let pm1 = [0u64, 0, 0, 0x0800000000000011]; let mut e = [0u64; 4];
     for i in 0..4 { let lo = pm1[i] >> lg; let hi = if i < 3 && lg > 0 { pm1[i + 1] << (64 - lg) } else { 0 }; e[i] = lo | hi; } fe(3).pow(&e) }
 fn u256(x: u64) -> H32 { let mut o = [0u8; 32]; o[24..].copy_from_slice(&x.to_be_bytes()); o }
-fn kc(parts: &[&[u8]]) -> H32 { let mut k = Keccak256::new(); for p in parts { k.update(p); } k.finalize().into() }
+static mut POSEIDON: bool = false;
+static KBLK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn kc_k(parts: &[&[u8]]) -> H32 { let mut k = Keccak256::new(); let mut n = 0; for p in parts { k.update(p); n += p.len(); } KBLK.fetch_add((n / 136 + 1) as u64, std::sync::atomic::Ordering::Relaxed); k.finalize().into() }
+fn kc(parts: &[&[u8]]) -> H32 { if unsafe { POSEIDON } { poseidon::kc_p(parts) } else { kc_k(parts) } }
 fn ntt(a: &mut [F], w: F) {
     let n = a.len(); let lg = n.trailing_zeros();
     for i in 0..n { let j = i.reverse_bits() >> (usize::BITS - lg); if i < j { a.swap(i, j); } }
