@@ -49,9 +49,15 @@ __ZFWD__
     uint256 public immutable k3;
 
     mapping(bytes32 => uint256) public doneMask;
+    /// Fixed-row bindings of the challenge slice: col(omega^row) = pub[kind] (kind < 10) or bindVal (kind 255).
+    /// The layout is fixed by the deployer with the proof shape (like rootPre), never chosen by the prover.
+    uint256[] public bindX;
+    uint256[] public bindCol;
+    uint256[] public bindKind;
+    uint256[] public bindVal;
 
     struct Proof {
-        uint256[5] pub;
+        uint256[10] pub;
         bytes32 rootTrace;
         bytes32 rootComp;
         uint256[44] ood;
@@ -74,7 +80,7 @@ __ZFWD__
     event Accepted(bytes32 session);
     event ChunkVerified(bytes32 session, uint256 k0, uint256 k1);
 
-    constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC) {
+    constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC) {
         require(_logT >= 8 && _perA.code.length == 12289 && _perB.code.length == 12289, "per");
         perA = _perA; perB = _perB; rootPre = _rootPre;
         require(_logC >= 4 && _logC <= 40, "logC");
@@ -88,6 +94,12 @@ __ZFWD__
         omegaN = _expmod(G, (P - 1) >> (_logT + _logBlowup));
         uint256 wt = _expmod(G, (P - 1) >> _logT);
         omegaT = wt; gLast = _expmod(wt, P - 2);
+        require(_bind.length == _bindC.length && _bind.length <= 64, "bind");
+        for (uint256 i = 0; i < _bind.length; i++) {
+            uint256 r = _bind[i] >> 72; uint256 col = (_bind[i] >> 64) & 0xff; uint256 kd = (_bind[i] >> 56) & 0xff;
+            require(r > 0 && r < t && col < 20 && (kd < 10 || kd == 255) && _bindC[i] < P, "bind");
+            bindX.push(_expmod(wt, r)); bindCol.push(col); bindKind.push(kd); bindVal.push(_bindC[i]);
+        }
     }
 
     /// Verifies queries [k0, k1) of a proof. Returns the transcript hash (session id).
@@ -122,15 +134,16 @@ __ZFWD__
     function _transcript(Proof calldata p, Ch memory c) internal view returns (bytes32 h) {
         uint256 L = nFolds;
         require(p.friRoots.length == L - 1 && p.finalCoeffs.length == finalLen, "shape");
-        for (uint256 i = 0; i < 5; i++) require(p.pub[i] < P, "pub");
+        for (uint256 i = 0; i < 10; i++) require(p.pub[i] < P, "pub");
         for (uint256 i = 0; i < 44; i++) require(p.ood[i] < P, "ood range");
         c.betas = new uint256[](L);
         h = keccak256(abi.encodePacked(logT, p.pub, rootPre, p.rootTrace));
         for (uint256 k = 0; k < 33; k++) c.alpha[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
+        bytes32 h0 = h;
         h = keccak256(abi.encodePacked(h, p.rootComp));
         c.z = uint256(keccak256(abi.encodePacked(h, uint256(100)))) & MASK;
         c.gz = mulmod(omegaT, c.z, P);
-        _checkOod(p, c);
+        _checkOod(p, c, h0);
         h = keccak256(abi.encodePacked(h, p.ood));
         for (uint256 k = 0; k < 44; k++) c.gamma[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
         c.betas[0] = uint256(keccak256(abi.encodePacked(h, uint256(200)))) & MASK;
@@ -216,7 +229,7 @@ __ZFWD__
     }
 
     /// fork k binding, transcript-input root binding, path-end / HF binding (v25..v27)
-    function _cD(uint256[44] memory o, uint256 last, uint256[5] calldata R, uint256[33] memory al) internal pure returns (uint256 e) {
+    function _cD(uint256[44] memory o, uint256 last, uint256[10] calldata R, uint256[33] memory al) internal pure returns (uint256 e) {
         e = mulmod(al[25], mulmod(o[13], _sb(o[3], o[19]), P), P);
         uint256 x = addmod(addmod(mulmod(o[15], _sb(o[3], R[0]), P), mulmod(o[16], _sb(o[3], R[1]), P), P), mulmod(o[17], _sb(o[3], R[2]), P), P);
         e = addmod(e, mulmod(al[26], mulmod(o[12], x, P), P), P);
@@ -225,7 +238,19 @@ __ZFWD__
         e = addmod(e, mulmod(al[27], mulmod(last, x, P), P), P);
     }
 
-    function _checkOod(Proof calldata p, Ch memory c) internal view {
+    /// Sum over bindings of alpha_(33+i) * (col_i(z) - target_i) / (z - omega^row_i).
+    function _bindTerms(Proof calldata p, Ch memory c, bytes32 h0) internal view returns (uint256 e) {
+        uint256 n = bindX.length;
+        for (uint256 i = 0; i < n; i++) {
+            uint256 kd = bindKind[i];
+            uint256 tg = kd < 10 ? p.pub[kd] : bindVal[i];
+            uint256 a = uint256(keccak256(abi.encodePacked(h0, 33 + i))) & MASK;
+            uint256 num = mulmod(a, _sb(p.ood[bindCol[i]], tg), P);
+            e = addmod(e, mulmod(num, _expmod(_sb(c.z, bindX[i]), P - 2), P), P);
+        }
+    }
+
+    function _checkOod(Proof calldata p, Ch memory c, bytes32 h0) internal view {
         uint256 z = c.z;
         uint256 zT = z;
         for (uint256 i = 0; i < logT; i++) zT = mulmod(zT, zT, P);
@@ -238,6 +263,7 @@ __ZFWD__
         uint256 b = addmod(mulmod(c.alpha[28], _sb(o[0], p.pub[4]), P), mulmod(c.alpha[29], _sb(o[1], o[3]), P), P);
         b = addmod(b, addmod(mulmod(c.alpha[30], _sb(o[2], 2), P), addmod(mulmod(c.alpha[31], o[6], P), mulmod(c.alpha[32], _sb(o[3], p.pub[0]), P), P), P), P);
         e = addmod(e, mulmod(b, _expmod(addmod(z, P - 1, P), P - 2), P), P);
+        e = addmod(e, _bindTerms(p, c, h0), P);
         uint256 hz = addmod(o[40], mulmod(zT, addmod(o[41], mulmod(zT, addmod(o[42], mulmod(zT, o[43], P), P), P), P), P), P);
         require(e == hz, "ood");
     }

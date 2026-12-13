@@ -9,6 +9,8 @@ contract LoaderW2 is Test {
     uint256[] internal perCoB;
     bytes32 internal rootPre;
     uint256 internal logC;
+    uint256[] internal bindW;
+    uint256[] internal bindC;
     function _deployPer(uint256[] memory co) internal returns (address a) {
         bytes memory code = abi.encodePacked(hex"61300180600c6000396000f300", co);
         assembly { a := create(0, add(code, 32), mload(code)) }
@@ -18,12 +20,14 @@ contract LoaderW2 is Test {
         string memory j = vm.readFile(f);
         uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
-        for (uint256 i = 0; i < 5; i++) p.pub[i] = pub[i];
+        for (uint256 i = 0; i < 10; i++) p.pub[i] = pub[i];
         for (uint256 i = 0; i < 44; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
         rootPre = vm.parseJsonBytes32(j, ".rootPre");
         logC = vm.parseJsonUint(j, ".logC");
+        bindW = vm.parseJsonUintArray(j, ".bind");
+        bindC = vm.parseJsonUintArray(j, ".bindConst");
         p.rootTrace = vm.parseJsonBytes32(j, ".rootTrace");
         p.rootComp = vm.parseJsonBytes32(j, ".rootComp");
         p.friRoots = vm.parseJsonBytes32Array(j, ".friRoots");
@@ -41,7 +45,7 @@ contract LoaderW2 is Test {
         prm = [vm.parseJsonUint(j, ".logT"), vm.parseJsonUint(j, ".logBlowup"), vm.parseJsonUint(j, ".nQueries"), vm.parseJsonUint(j, ".powBits")];
     }
     function _deploy(uint256[4] memory prm) internal returns (StarkVerifierW2) {
-        return new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC);
+        return new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bindW, bindC);
     }
 }
 
@@ -63,7 +67,7 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     function testWrongSetupRootRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f());
-        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), bytes32(uint256(rootPre) ^ 1), logC);
+        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), bytes32(uint256(rootPre) ^ 1), logC, bindW, bindC);
         vm.expectRevert(); v.verify(p);
     }
     function testTamperedOodRejected() public {
@@ -150,7 +154,7 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     function testWrongIndexWidthRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f());
-        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC + 1);
+        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC + 1, bindW, bindC);
         vm.expectRevert(); v.verify(p);
     }
     /// prover flipped one Merkle direction bit: the path no longer matches the index derived from the inner transcript
@@ -163,6 +167,32 @@ contract StarkVerifierW2Test is LoaderW2 {
     function testWrongTranscriptInputRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
         (p, prm) = _load(vm.envOr("STARK_CHEAT3", string("proofs/w2c3.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+
+    /// challenge slice: each in-circuit challenge public is bound to a fixed trace cell
+    function _wrongPub(uint256 k) internal {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.pub[k] = addmod(p.pub[k], 1, PP);
+        vm.expectRevert(); v.verify(p);
+    }
+    function testWrongChallengeHR2Rejected() public { _wrongPub(5); }
+    function testWrongChallengeHOODRejected() public { _wrongPub(6); }
+    function testWrongChallengeZRejected() public { _wrongPub(7); }
+    function testWrongChallengeGammaRejected() public { _wrongPub(8); }
+    function testWrongChallengeBeta0Rejected() public { _wrongPub(9); }
+    function testWrongBindingLayoutRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f());
+        uint256[] memory bw = new uint256[](bindW.length);
+        for (uint256 i = 0; i < bw.length; i++) bw[i] = bindW[i];
+        bw[0] = bw[0] + (1 << 72);
+        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bw, bindC);
+        vm.expectRevert(); v.verify(p);
+    }
+    function testBindingsPresent() public { _s(); assertGe(bindW.length, 14); }
+    /// prover feeds a wrong in-circuit challenge (Z + 1): the fork block no longer ends at pub[7]
+    function testWrongChallengeCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT4", string("proofs/w2c4.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 }

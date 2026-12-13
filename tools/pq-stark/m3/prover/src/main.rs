@@ -13,7 +13,12 @@ mod poseidon;
 mod wire;
 const QI: i64 = 12289; const NN: usize = 512; const L2: i64 = 34_034_726;
 fn fi(x: i64) -> F { if x >= 0 { fe(x as u64) } else { F::default().sub(fe(x.unsigned_abs())) } }
-fn fh(h: &H32, k: u64) -> F { from_hash(&kc(&[h, &u256(k)])) }
+/// challenge k from transcript state h. Poseidon mode: the canonical hash2(h, k) output itself (no top-bit mask), so the
+/// outer circuit can bind it with a plain fork block; Keccak mode unchanged.
+fn fh(h: &H32, k: u64) -> F { if unsafe { POSEIDON } { poseidon::h2f(&kc(&[h, &u256(k)])) } else { from_hash(&kc(&[h, &u256(k)])) } }
+/// DEEP weights. Poseidon mode: powers of one challenge, gam[k] = g^(k+1), g = fh(h, 1000); Keccak mode: independent.
+fn gams(h: &H32, n: usize) -> Vec<F> { if unsafe { POSEIDON } { let g = fh(h, 1000); let mut v = vec![]; let mut x = g; for _ in 0..n { v.push(x); x = x.mul(g); } v }
+    else { (0..n).map(|k| fh(h, 1000 + k as u64)).collect() } }
 #[derive(Clone)] struct Sig { h: Vec<i64>, c: Vec<i64>, s1: Vec<i64>, s2: Vec<i64>, bound: i64 }
 fn ring_kmn(sg: &Sig) -> (Vec<i64>, Vec<i64>, Vec<i64>) { // k, m, running norm
     let mut prod = vec![0i64; 2 * NN]; for i in 0..NN { for j in 0..NN { prod[i + j] += sg.s2[i] * sg.h[j]; } }
@@ -134,9 +139,17 @@ fn nb(n: u64) -> Vec<u8> { if unsafe { POSEIDON } { u256(n).to_vec() } else { n.
 fn dump2(air: &dyn Air, p: &Proof) -> String {
     let dm = dom(p.lb); let dd = dm.c0.trailing_zeros() as usize; let r: Vec<F> = p.roots.iter().map(poseidon::h2f).collect();
     let hh0 = h0(air, p.lb, p.nq, p.pow); let mut h = kc(&[&hh0, &p.roots[0]]); h = kc(&[&h, &p.roots[1]]); h = kc(&[&h, &p.roots[2]]);
+    let hr2 = h; let zc = fh(&h, 4);
     let ov: Vec<F> = p.oz.iter().chain(&p.ogz).chain(&p.hz).cloned().collect(); h = tabs(&h, &ov);
+    let hood = h; let gc = fh(&h, 1000); let b0c = fh(&h, 5);
     for rt in &p.fri_roots { h = kc(&[&h, rt]); } h = tabs(&h, &p.fin); h = kc(&[&h, &nb(p.nonce)]); let hf = poseidon::h2f(&h);
-    let z = F::default(); let mut o = format!("H {} {} {}\nP {} {} {} {} {}\n", dd, p.pow, p.nq, r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex());
+    let z = F::default(); let mut o = format!("H {} {} {}\nP {} {} {} {} {} {} {} {} {} {}\n", dd, p.pow, p.nq, r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex(),
+        poseidon::h2f(&hr2).hex(), poseidon::h2f(&hood).hex(), zc.hex(), gc.hex(), b0c.hex());
+    // bindings "B block row col pubidx" / constants "C block row col value"; challenge forks are appended after the queries
+    let nblk = 3 + ov.len() + p.fri_roots.len() + p.fin.len() + 2 + p.q.iter().map(|q| { let f = |v: usize| (v + 2) / 2; f(q.mv.len()) + f(q.av.len()) + f(q.cv.len()) + q.mp.len() + q.ap.len() + q.cp.len() + 2 }).sum::<usize>();
+    o.push_str(&format!("B 2 127 0 5\nB {} 127 0 6\n", 2 + ov.len()));
+    for (i, (src, k, dst)) in [(5usize, 4u64, 7usize), (6, 1000, 8), (6, 5, 9)].iter().enumerate() { let b = nblk + i;
+        o.push_str(&format!("B {b} 0 0 {src}\nC {b} 0 1 {}\nC {b} 0 2 {}\nB {b} 127 0 {dst}\n", fe(*k).hex(), fe(2).hex())); }
     let mut bl = |op: usize, e: usize, sv: String, a0: F, a1: F| { o.push_str(&format!("{} {} {} {} {}\n", op, e, sv, a0.hex(), a1.hex())); };
     bl(4, 9, "0".into(), r[0], z); bl(4, 1, "0".into(), r[1], z); bl(4, 2, "0".into(), r[2], z);
     for v in &ov { bl(4, 9, "0".into(), *v, z); } for rt in &p.fri_roots { bl(4, 9, "0".into(), poseidon::h2f(rt), z); } for v in &p.fin { bl(4, 9, "0".into(), *v, z); }
@@ -146,6 +159,7 @@ fn dump2(air: &dyn Air, p: &Proof) -> String {
             for (bi, ch) in v.chunks(2).enumerate() { bl(if bi == 0 { 0 } else { 1 }, 9, "0".into(), ch[0], ch[1]); }
             for (d, sib) in path.iter().enumerate() { let w = fe(2).pow_u((t * dd + d) as u64); bl(if (q.j >> d) & 1 == 0 { 2 } else { 3 }, if d + 1 == path.len() { t } else { 9 }, w.hex(), poseidon::h2f(sib), z); } }
         bl(5, 9, fe(k as u64).hex(), fe(k as u64), z); bl(7, 9, "-".into(), z, z); }
+    for k in [4u64, 1000, 5] { bl(8, 9, "0".into(), fe(k), z); }
     o }
 fn pfind<P: Fn(&u64) -> bool + Sync>(f: P) -> Option<u64> { let mut b = 0u64; loop { if let Some(x) = (b..b + 65536).into_par_iter().find_first(|x| f(x)) { return Some(x); } b += 65536; } }
 fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
@@ -165,7 +179,7 @@ fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     let oz: Vec<F> = mco.iter().chain(&aco).map(|c| horner(c, z)).collect(); let ogz: Vec<F> = mco.iter().chain(&aco).map(|c| horner(c, gz)).collect();
     let hz = [horner(&h0c, z), horner(&h1c, z)];
     let ov: Vec<F> = oz.iter().chain(&ogz).chain(&hz).cloned().collect(); h = tabs(&h, &ov);
-    let ncol = mw + aw; let gam: Vec<F> = (0..2 * ncol + 2).map(|k| fh(&h, 1000 + k as u64)).collect();
+    let ncol = mw + aw; let gam: Vec<F> = gams(&h, 2 * ncol + 2);
     let dv: Vec<F> = (0..n).into_par_iter().map(|i| { let x = s.mul(wn.pow_u(i as u64)); let (iz, igz) = (x.sub(z).inv(), x.sub(gz).inv());
         let (mut az, mut agz) = (F::default(), F::default());
         for c in 0..ncol { let f = if c < mw { ml[c][i] } else { al[c - mw][i] }; az = az.add(gam[2 * c].mul(f.sub(oz[c]))); agz = agz.add(gam[2 * c + 1].mul(f.sub(ogz[c]))); }
@@ -192,7 +206,7 @@ fn verify(air: &dyn Air, p: &Proof) -> Result<(), &'static str> {
     let cz = comp_at(air, z, dm.gl, &p.oz[..mw], &p.ogz[..mw], &p.oz[mw..], &p.ogz[mw..], &ch, &d, alpha);
     if cz != p.hz[0].add(z.pow_u(NN as u64).mul(p.hz[1])) { return Err("ood"); }
     let ov: Vec<F> = p.oz.iter().chain(&p.ogz).chain(&p.hz).cloned().collect(); h = tabs(&h, &ov);
-    let gam: Vec<F> = (0..2 * ncol + 2).map(|k| fh(&h, 1000 + k as u64)).collect(); let beta0 = fh(&h, 5);
+    let gam: Vec<F> = gams(&h, 2 * ncol + 2); let beta0 = fh(&h, 5);
     let nf = nfolds(); if p.fri_roots.len() != nf - 1 || p.fin.len() != NN >> (LOG_FOLD as usize * nf) { return Err("fri shape"); }
     let mut betas = vec![]; for r in &p.fri_roots { h = kc(&[&h, r]); betas.push(from_hash(&h)); }
     h = tabs(&h, &p.fin);

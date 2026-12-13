@@ -922,3 +922,62 @@ yet. Item 3 (anvil at (b) 2 tx and (a) 3 tx with full-size cheats) has to wait f
 ### Housekeeping in this commit
 - Removed the two Cargo.lock files that slice 5 committed by accident.
 - Removed the FPL_DBG debug hook from wire2_main.rs. The cleaned prover reproduces the fixture proof byte for byte.
+
+## 22. M4 slice 6: inner challenges in the circuit (gamma powers + fixed-row bindings), measured
+
+This pass did step 1 of the section 21 plan: put the challenges in the circuit and switch the inner proof to gamma powers. Step 2 is
+**not done**: DEEP, fold and the final-polynomial check, accumulated in the leaf blocks. The challenges are now proven
+and bound to public values, but no constraint uses them yet. So the outer proof still does **not** check the inner DEEP/FRI
+arithmetic or the ring/norm gates. That means this is still not a complete recursive verification.
+
+**Inner proof change (m3, Poseidon mode only).** In Poseidon mode, each challenge is now one field element, `h2f(keccak(h, k))`, and
+the DEEP batching weights are powers of a single challenge: `gamma_k = g^(k+1)`, with `g = fh(h, 1000)`. Before, each weight
+was a separate hash. With powers, the gz-weight is g times the z-weight, which is what lets the planned linear DEEP/fold
+accumulation work (section 21). The extra soundness loss is at most about (2·ncol+2)/|F|, which is negligible at |F| ≈ 2^251. The
+Keccak mode is unchanged. The inner self-tests still pass (`tests_failed=0` for lb6 Q1, Q14 and Q27).
+
+**Outer circuit.**
+- The public input grows from 5 to 10 values: R0 R1 R2 HF H0, then HR2 HOOD Z G B0.
+- Three new "challenge fork" blocks (op 8, no flag columns) compute `hash2`-style Poseidon forks: `(HR2,4,2) -> Z`,
+  `(HOOD,1000,2) -> G`, `(HOOD,5,2) -> B0`.
+- Fixed-row boundary constraints `alpha_(33+i)·(col_i(x) - target_i)/(x - omega^row_i)` tie the cells together. They bind
+  the transcript chain right after R2 to HR2, the chain right after the OOD values to HOOD, each fork's inputs to the
+  public value or constant, and each fork's output to Z, G or B0. That is 14 bindings in total.
+- No new columns were added, so the bytes opened per query are unchanged.
+- The binding layout (row, column, public index or constant) is fixed at deployment in the verifier's constructor, the
+  same way as rootPre. The prover does not choose it.
+
+**Measured on anvil.** All runs used 4 real signatures, Poseidon/logUp inner proofs at inner b64 with pow 20, and outer pow 20.
+Proving ran on the brain with FPL_GPU=1, with other load on the machine.
+
+| profile | config | inner blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | b64 Q14, 2 chunks | 5,922 (8,192) | 2^20 | 132.9 (135.1) | 7.45 GB | 2 | 8,795,035 | 4,411,037 | 152,296 B (76,356 B) |
+| (a) provable | b64 Q27, 3 chunks | 11,187 (16,384) | 2^21 | 276.3 (284.3) | 14.66 GB | 3 | 17,089,775 | 5,716,564 | 298,636 B (99,748 B) |
+
+- Every verify transaction had status 1. In the (a) run, only the last chunk emitted Accepted.
+- Compared with section 20 at the same configs:
+  - (b): +365,964 gas (+4.3%).
+  - (a): +568,035 gas (+3.4%).
+  - Calldata is about the same.
+- The extra gas comes from the 14 binding terms in the OOD check. Each one costs an SLOAD plus a modexp inverse.
+- Deploying StarkVerifierW2 now costs 4,732,621 gas, up from about 3,523,700, because the binding table is stored.
+- Batch-inverting the binding denominators is an obvious later saving. It was not measured this pass.
+
+**Tamper tests.** forge, test/StarkVerifierW2.t.sol, 33 tests in total:
+- 32/32 pass on the 2^17 fixture.
+- On the full-size (b) chunks, the honest, staged, tampered, binding and challenge tests pass.
+- The new tests reject: a wrong HR2, HOOD, Z, G or B0 public value; a binding layout shifted by one row; and a full prover
+  cheat that feeds a wrong Z into the fork. For that cheat the prover itself reports `h_low=false`, and the verifier rejects it.
+- Full-size cheats:
+  - (b): `--cheat 2` (wrong query index), one transaction, 145,736 B. The prover reported `h_low=false`, and the verifier rejected it.
+  - (a): `--cheat 3` (wrong transcript input), 3 chunks. The prover reported `h_low=false`, and the verifier rejected each of the 3 chunks
+    on its own.
+  - On the 3-chunk (a) proof, `testStagedChunksAccept` correctly reports "not accepted", because it submits only 2 of the 3 chunks.
+    The anvil run above submitted all 3, and only the third chunk emitted Accepted.
+
+**Still open, in order:**
+1. DEEP, fold and the final-polynomial check, accumulated in the leaf blocks, using the section 21 design. That design is
+   now unblocked: Z, G and B0 are proven values in the circuit, and the weights are powers of G.
+2. The ring/norm gate block.
+3. Packing the fixed columns, aiming for 1 tx for (b).
