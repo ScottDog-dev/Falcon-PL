@@ -1,0 +1,189 @@
+# Post-quantum STARK verifier for Falcon ETH headers
+
+Status: **design and milestone 1 (M1)**, 13 Dec 2026. Local anvil only. **Not audited. Not for production.** Today's bridges stay on V3 (Groth16) until this work is complete and has been audited.
+
+Goal: replace the four Groth16/BN254 header proofs (1,609,061 gas per header today) with **one** STARK per header, verified on Ethereum by **our own** contract with no Groth16 wrap. The statement is: at least 4 of the 6 committee members signed the v2 header statement with Falcon-512.
+
+## 1. Targets
+
+| Target | Value | Why |
+|---|---|---|
+| Security | at least 100 bits **conjectured**, with the provable level stated next to it (section 4) | PQ bridge; hash-based only |
+| Verify gas, one transaction | below the 2^24 (16,777,216) per-tx cap; aim for at most 2× today's 1,609,061 | one-transaction header submit |
+| Calldata | at most ~100 KB | The 128 KB tx-size limit in common clients (geth txpool) plus the EIP-7623 floor (section 5) |
+| Prove time | **a few minutes or less** on the brain's CPU (32 threads) | RISC Zero took 1,281.6 s per header (pass 2) |
+| Prover memory | at most 16 GB | RISC Zero peaked at ~9.6 GB; leaves headroom for other work on the brain |
+| GPU | optional speed-up, never required | the brain's GPU is AMD (gfx1151); see section 7 |
+
+## 2. Proof system choice
+
+| Option | Fits one tx? | Prover | Verdict |
+|---|---|---|---|
+| Verify RISC Zero's succinct receipt directly | No. The seal is 222,668 B (measured), above the 128 KB tx-size limit. The receipt uses BabyBear with a degree-4 extension and Poseidon2 Merkle hashing, which is expensive on the EVM. | 1,281.6 s, ~9.6 GB (measured, pass 2) | rejected |
+| Small-field STARK (Plonky3 / Stwo), Keccak commitments | likely, but every field operation in the verifier is a degree-4 extension operation (~16 mulmods) | fast on CPU (32-bit fields) | **fallback**, if M3 misses the prove-time target |
+| **Custom AIR over the Stark252 field (p = 2^251 + 17·2^192 + 1) with Keccak-256 Merkle and FRI** | yes (M1 measurements below) | 256-bit field arithmetic: slower per operation than small fields, but each operation is a single EVM \`mulmod\`, with no extension field and no hash change | **chosen** |
+
+Why Stark252 and Keccak:
+- Field elements fit one EVM word, and \`mulmod\` / \`addmod\` are native.
+- The field has a 2-adicity of 192, so any FFT size we need is available.
+- At 251 bits it is large enough that FRI needs no extension field.
+- Keccak-256 is the cheapest hash on the EVM (opcode \`KECCAK256\`). It is also the hash inside Falcon's SHAKE256, so one Keccak-f AIR component serves both jobs.
+- This is the same field and hash family as StarkWare's Stone/StarkEx verifiers. That track record helps the audit.
+
+The statement (the M3 AIR) is roughly:
+- 4 × Falcon-512 verify:
+  - SHAKE256 hash-to-point, about 12 Keccak-f permutations per signature;
+  - the s2·h multiply mod q = 12289 by NTT;
+  - the norm bound;
+  - signature decoding.
+- Plus the committee commitment and the 4-of-6 distinct-signer check.
+- Public inputs: the statement hash, the committee root, and the next committee root.
+
+## 3. Hash function
+
+- **Keccak-256** is used for Merkle nodes, leaves (8 field elements per leaf, one per FRI coset) and the Fiat-Shamir transcript.
+- Challenges are drawn by masking to 251 bits. This is uniform over [0, 2^251), which is a subset of the field.
+- Merkle nodes are full 32 bytes in M1. Truncating nodes to 160 bits (as StarkEx did) would save about 35% of path calldata but caps collision security at about 80 bits, so it is **not** used.
+
+## 4. Security level, stated honestly
+
+M1 parameters: blowup 16 (rate ρ = 1/16), fold factor 8, **20 queries**, and **20 bits of proof-of-work grinding**.
+
+- **Conjectured:** about Q·log2(1/ρ) + grinding = 20·4 + 20 = **100 bits**. This uses the ethSTARK-style "up to capacity" conjecture.
+  - Recent work (2025) showed that the strongest form of that conjecture fails for some Reed–Solomon parameters. We therefore treat 100 conjectured bits as a floor, not a selling point.
+- **Provable** (Johnson-bound regime): about Q·log2(1/ρ)/2 + grinding = 40 + 20 = **~60 bits** with these parameters.
+  - A provable-100 profile needs about 40 queries at blowup 16, which roughly doubles the query part of gas and calldata.
+  - We will measure that profile and let Scott choose. The default proposal for the audit is the provable-leaning profile if it fits the budget.
+- **Hash:** Keccak-256 gives 128-bit collision resistance classically and about 85 bits against quantum collision search (BHT). The 251-bit field adds negligible soundness error.
+
+## 5. Calldata and gas budget (EIP-7623, tx cap)
+
+- Under EIP-7623 a tx pays max(standard, floor):
+  - standard = 21,000 + 4 gas per calldata token + execution;
+  - floor = 21,000 + 10 gas per token;
+  - tokens = zero bytes + 4 × non-zero bytes.
+- Proof bytes are almost all non-zero, so the floor binds only if execution gas < 6 × tokens. In every M1 run, execution was well above that, so we paid the standard rate (measured below).
+- Budget:
+  - ~100 KB of calldata is ~1.6M gas at the standard rate. The floor (~4M) does not bind while execution exceeds 6 × tokens.
+  - Execution must stay below ~14M gas.
+  - The tx-size limit (128 KB) is the harder constraint, more than gas.
+
+## 6. M1: FRI + Merkle verifier, built and measured
+
+Files are under \`tools/pq-stark/\`:
+- \`prover/fri_prove.py\`: reference FRI prover, pure Python.
+- \`fri/src/FriVerifier.sol\`: generated from \`fri/FriVerifier.tmpl.sol\` by \`fri/gen.py\`.
+- \`fri/test/FriVerifier.t.sol\`: tests.
+- \`fri/script/SendFri.s.sol\`: anvil transaction.
+- \`fri/proofs/\`: a 2^16 honest proof and a cheating proof.
+
+What the verifier checks:
+- the Fiat-Shamir transcript (roots → betas → final polynomial → proof-of-work nonce → query indices);
+- Keccak Merkle openings for every layer;
+- the 8-to-1 fold at each layer, including the link to the next layer's opened value;
+- the final polynomial at the last point.
+
+All security parameters are fixed at deployment (immutables), so the prover cannot weaken them.
+
+**Tests:** 7 of 7 passed at 2^16, 2^18 and 2^20.
+- The honest proof verifies.
+- These are all rejected:
+  - a tampered opened value (\`merkle\`);
+  - a tampered path node (\`merkle\`);
+  - a tampered root;
+  - a tampered final coefficient;
+  - a wrong proof-of-work nonce;
+  - **a polynomial 4× over the degree bound, committed honestly** (\`final\`). This is the real soundness test.
+
+**Measured** on the brain: local anvil (\`--hardfork prague\`), solc 0.8.25 via-IR, Merkle path and fold in inline assembly.
+
+| Domain N0 (degree bound D) | FRI layers | Proof bytes | Calldata bytes | anvil tx gasUsed | In-EVM verify gas (forge) | EIP-7623 floor | Python prover |
+|---|---|---|---|---|---|---|---|
+| 2^16 (D = 4,096) | 2 | 27,080 | 27,364 | **1,442,155** | 1,053,501 | 1,102,960 | 9.0 s, 22 MB |
+| 2^18 (D = 16,384) | 3 | 39,528 | 39,812 | **1,820,019** | 1,263,134 | 1,598,420 | 5.7 s, 50 MB |
+| 2^20 (D = 65,536) | 4 | 53,128 | 53,412 | **2,298,424** | 1,557,336 | 2,140,740 | 21.6 s, 159 MB |
+
+- All runs used 20 queries and 20-bit grinding. Prover time includes the grinding search, which varies run to run. The Python prover is a reference implementation, not optimised.
+- The first plain-Solidity version cost 4,046,634 gas at 2^20. Moving Merkle and fold into assembly brought it to 2,298,424.
+- **Not yet built (M2):** the trace and composition commitments, the out-of-domain (DEEP) check, and constraint evaluation.
+  - Each extra commitment adds one Merkle opening per query, of about the same size as an FRI layer opening.
+  - **Estimated** full-STARK total, labelled as an estimate:
+    - about 4–7M gas;
+    - about 80–110 KB of calldata.
+  - That is under the tx cap and inside the tx-size limit, but about 2.5–4× today's 1.61M.
+  - Levers to get closer to 1.61M: a higher blowup with fewer queries; batching columns into one leaf; and Merkle cap / shared-path tricks.
+
+## 7. Prover cost and the GPU trial
+
+**Targets:** a few minutes or less on CPU, and at most 16 GB.
+
+The heavy kernels of any STARK prover are the low-degree extension (NTT) and Merkle hashing. Both were measured on the brain in the same C++/HIP file (\`tools/pq-stark/gpu/gpu_trial.hip\`): Stark252 Montgomery NTT and Keccak-256 Merkle, CPU (OpenMP, 32 threads) versus the GPU (Radeon 8060S, gfx1151, ROCm 7.2.4 HIP). GPU and CPU outputs matched byte-for-byte at every size, and Keccak was checked against a known answer.
+
+| Size | CPU NTT | GPU NTT | CPU Merkle | GPU Merkle | Upload / download |
+|---|---|---|---|---|---|
+| 2^20 | 0.044 s | 0.009 s (4.7×) | 0.024 s | 0.001 s (26.6×) | 0.007 / 0.009 s |
+| 2^22 | 0.151 s | 0.088 s (1.7×) | 0.046 s | 0.004 s (11.9×) | 0.020 / 0.032 s |
+| 2^24 | 0.555 s | 0.567 s (1.0×) | 0.203 s | 0.008 s (24.4×) | 0.071 / 0.083 s |
+
+- The NTT is a naive radix-2 kernel with one launch per stage and no shared-memory tiling, so it is memory-bound at large sizes. An optimised kernel would do better; not measured.
+- **Estimate for M3 (not measured):**
+  - The Falcon AIR is expected at 2^16–2^18 rows × ~100–300 columns, with an LDE domain of 2^20–2^22 per column.
+  - From the CPU numbers above, the NTT plus Merkle work is about 0.2 s per column at 2^22, so roughly 20–60 s per header on CPU.
+  - Constraint evaluation and the composition polynomial come on top.
+  - That puts a few minutes per header on CPU within reach, with memory in the low GB.
+  - The GPU would mainly cut Merkle time (12–27× measured) and smaller NTTs.
+
+GPU backend survey (checked 13 Dec 2026):
+
+| Prover / library | GPU backends | AMD |
+|---|---|---|
+| RISC Zero | CUDA, Metal | none official (a third-party fork has an AMD branch; not tried) |
+| SP1 | CUDA | no |
+| Stwo | CPU SIMD; GPU via ICICLE-Stwo or Nethermind stwo-gpu, both CUDA | no |
+| Plonky3 | CPU SIMD; ICICLE \`air-icicle\` (CUDA) | no |
+| ICICLE | CUDA, Metal, and a listed Vulkan backend (backend binaries are distributed separately) | Vulkan in principle; not tried |
+| Our own HIP kernels (this PR) | ROCm/HIP | **ran on gfx1151** |
+
+The trial used the existing ROCm install. It did not change Ollama or its config, and ran for seconds only.
+
+## 8. One transaction or several?
+
+The design target is **one transaction**. If the full STARK lands above ~100 KB or ~14M gas, the fallback is StarkEx-style splitting:
+- Merkle and FRI-layer "facts" are registered in earlier transactions (each stores \`keccak(fact)\`).
+- The header transaction then checks the remaining queries against those stored facts.
+
+That costs extra storage writes and a multi-block submit, so it is a fallback only.
+
+## 9. Milestones and effort (honest estimates, one engineer)
+
+1. **M1: FRI + Merkle verifier** (this PR). Done: tamper tests and anvil gas measured.
+2. **M2: STARK core.**
+   - Trace and composition commitments, DEEP/out-of-domain check, and a constraint-evaluation interface.
+   - A toy AIR (Fibonacci, then a range check).
+   - A Rust prover replacing the Python reference, CPU-parallel.
+   - Measured end-to-end gas and calldata on anvil.
+   - **1.5–2.5 weeks.**
+3. **M3: Falcon AIR (4-of-6 Falcon-512).** The Keccak-f permutation AIR (the largest piece), the mod-q NTT multiply, the norm bound, decoding, and the committee and signer checks. Measure prove time and RAM against the targets; switch to the small-field fallback (section 2) if they are missed. **3–5 weeks.**
+4. **M4: Bridge integration.** \`FalconQcBridgeV4.submitHeaderWithStark\`, the relayer fee and claim batching (roadmap 8.4), parameter selection (conjectured versus provable profile), and fuzz and differential tests against the Rust verifier. **1–2 weeks.**
+5. **M5: External audit and fixes.** **3–6 weeks calendar**, plus fix time.
+
+Total: about **2–3 months** of engineering before the audit starts.
+
+## 10. Audit scope (M5)
+
+- **AIR soundness:**
+  - every Falcon-512 verify rule (hash-to-point, decoding, the mod-q arithmetic, the norm bound);
+  - distinct signers;
+  - binding to the committee root;
+  - no under-constrained columns.
+- **Verifier contract:**
+  - the transcript (everything bound into Fiat-Shamir, in order);
+  - the query index derivation;
+  - Merkle/FRI index arithmetic;
+  - the final polynomial degree;
+  - the deployment parameters;
+  - calldata parsing and length checks;
+  - gas griefing.
+- **Parameters:** query count, blowup, grinding, and the field and hash choices. The conjectured and provable bit levels are to be confirmed independently.
+- **Prover/verifier agreement:** differential tests and fuzzing.
+- **Bridge integration:** header chaining, committee rotation, and the relayer fee.
