@@ -1256,7 +1256,7 @@ The honest runs ran one at a time, with no other jobs of mine on the brain. The 
 | profile | config | outer blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
 |---|---|---|---|---|---|---|---|---|---|
 | (b) conjectured | b64 Q14, 2 chunks | 5,992 (8,192) | 2^20 | 451.0 (455.0) | 10.73 GB | 2 | 12,065,306 | 6,055,724 | 198,792 B (99,908 B) |
-| (a) provable | b64 Q27, 3 chunks | - | 2^21 | not measured in this pass (see notes) | - | - | - | - | - |
+| (a) provable | b64 Q27, 3 chunks | 11,322 (16,384) | 2^21 | 875.4 (890.4) | 21.15 GB | 3 | 23,115,077 | 7,727,384 | 385,068 B (128,484 B) |
 
 - (b) stays at **2 transactions**. Every verify transaction had status 1, and only the last chunk emitted Accepted.
 - Against section 26, (b) costs +695,888 gas (+6.1%) and +11,200 B of calldata (max per tx 94,148 -> 99,908 B).
@@ -1265,11 +1265,10 @@ The honest runs ran one at a time, with no other jobs of mine on the brain. The 
   as measured, but it is not comparable to section 26.
 - **Contract size:** the verifier's runtime is now 25,474 B, over the EIP-170 limit of 24,576 B. Anvil was run with
   --disable-code-size-limit on the forge script (anvil itself already had a raised limit). Before a real deployment, the verifier has to be split,
-  for example by moving the slice 10/11 OOD constraint functions into a library or a helper contract. Deploying it costs 6,931,916 gas.
-- **(a) b64 Q27, 3 chunks: not measured in this pass.** The honest (a) run was started straight after (b), alone, but under the same
-  memory pressure it had not finished after more than 13 minutes (in section 26 it took 6 min 14 s at 19.4 GB peak). It was stopped
-  by exact PID. Extrapolated from (b)'s measured +823 B per query (an estimate, not measured): about 128.5 KB per (a) transaction, so it
-  is expected to fit in 3 chunks. This has to be measured next.
+  for example by moving the slice 10/11 OOD constraint functions into a library or a helper contract. Deploying it costs 6,931,916 gas ((b) run).
+- **(a) stays at 3 transactions.** The largest is 128,484 B, which is **2,588 B under 128 KiB**, so packing was not needed and the
+  chunk count did not change. Against section 26, (a) costs +1,342,418 gas (+6.2%). Every transaction had status 1, and only the last emitted Accepted.
+  The (a) honest run was alone (none of my other jobs were running) but under the same external memory pressure: 875 s, against 364 s in section 26.
 
 **Tamper tests (forge, 43).**
 - 43/43 pass on the regenerated 2^17 fixture. New tests:
@@ -1277,7 +1276,8 @@ The honest runs ran one at a time, with no other jobs of mine on the brain. The 
     position of main column 0 BEFORE committing, so every opened path is valid. The outer prover reports h_low=false and the proof is rejected.
   - **Tampered EA at z.** Reverts with "ood".
   - All the earlier prover cheats (1..10, including a wrong fin with `--cheat 6`) report h_low=false and are rejected.
-- Full size: 43/43 pass with the (b) chunks loaded as the main and staged proofs. The full-size prover cheats (a wrong leaf with a valid path on (b), and a wrong fin on (a)) were not run in this pass, for the same reason as above.
+- Full size: 43/43 pass with the (b) chunks loaded as the main and staged proofs, and 43/43 with each of the 3 (a) chunks as the main proof.
+- Full-size prover cheats: see the next commit.
 
 **What remains: the ring/norm gate block and its copy argument.** The outer circuit now checks that the inner FRI and DEEP
 openings are consistent with the inner commitments and the inner final polynomial. It does NOT yet check the inner AIR itself
