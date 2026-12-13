@@ -1157,3 +1157,65 @@ The honest runs ran one at a time, with no other jobs of mine on the brain. The 
 layout will need padding so that each point's values start at an even position. Then check
 e = sum over t of kappa_t·v_t == fin(y^8) per query, where v_t comes from S_t, C_t, iz_t, igz_t and the per-proof
 constants Kz, Kg, Kc.
+
+## 26. M4 slice 10 (step 2C1): carried weight register, extra OOD points, inner gamma reversal + leaf padding, Kzc/Kg in the circuit, measured
+
+C was split in two (approved). This is C1: everything C2 needs is now in place and checked, but the leaf accumulation
+and the per-query equation e == fin(y^8) are not yet wired. As with A and B, the new values are bound but not yet used.
+
+**Inner proof (m3) changes.** The inner verifier was updated to match. All inner self-tests pass (tests_failed=0) at lb 2, 3, 4, 6 and at the
+two full-size dumps.
+- **Gamma reversal.** gam[2c] = G^(2(ncol+1-c)+1), gam[2c+1] = G·gam[2c], comp gam[2ncol] = G^3, gam[2ncol+1] = G. Each leaf
+  segment's weighted sum is now a Horner pass in G^2, so C2 needs no column of powers of G. All exponents are distinct, so the
+  DEEP combination stays a random linear combination in G.
+- **OOD transcript order** is now (oz, hz, ogz), so Kzc = Σ gam[2c]·oz_c + G^3·hz0 + G·hz1 is ONE Horner pass over
+  ncol+2 consecutive transcript blocks, times G. Kg = Σ gam[2c]·ogz_c is G^5 times one Horner pass over the ogz blocks.
+- **Leaf padding.** The main and aux trees get a zero column when their width is odd, so each point's values start at
+  an even position, which lines them up with the outer 2-value absorb blocks. The inner verifier checks the pad slots are zero.
+
+**Outer circuit (wire2) changes.**
+- **Carried weight register RG** (new witness column). It has period 24 everywhere except Horner rows 104..127, where the gate
+  KX = 1 switches it off, so each query has its own run. On Horner rows 0..7 (selector = HS times a row-0..7 mask built from
+  the existing hint periodics, with no new periodic column):
+  RG = kappa_t·(iz_t + G·igz_t) (lambda_t), RG(+8) = kappa_t·iz_t (mu_t), RG(+16) = kappa_t·igz_t (nu_t).
+  The prover fills each run backwards to the previous Horner block, cyclically, so every row of the query (including its leaf
+  blocks) sees all 24 weights at a fixed phase, which is what C2 reads.
+- **Extra OOD points.** The register needs rows +8, +16 and +24, so VV is also opened at g^8·z and g^16·z, and RG at
+  g^8·z, g^16·z and g^24·z. That adds 5 OOD values plus 5 for the new columns at z and 3 at gz, for 63 in total. The DEEP step
+  now has 5 denominators per point (z, gz, g^8 z, g^16 z, g^24 z), still with one batched inversion per transaction. These are
+  header values: they add no bytes per query.
+- **Kzc and Kg in the circuit.** KZ and KG are new constant witness columns. Setup column KN (2 = segment start, 1 = continue)
+  runs the Horner in G^2 in AC over the OOD transcript blocks. On the last row of each segment, KX = 2 binds KZ = G·AC and
+  KX = 3 binds KG = G^5·AC. Those are the same transcript blocks that the sponge absorbs and that are bound to HOOD, so
+  Kzc and Kg are derived from the inner transcript, not supplied by the prover.
+- Columns: witness 11 -> 14 (RG, KZ, KG), setup 12 -> 14 (KX, KN). There are 10 new constraints (alpha 45..54), and
+  bindings now start at alpha 55. The highest degree is 4 (KX^3·AC), inside the existing bound.
+
+**Measured on anvil.** All runs used 4 real signatures, inner b64, pow 20, outer pow 20, on the brain with FPL_GPU=1.
+The honest runs ran one at a time, with no other jobs of mine on the brain. The cheats ran afterwards.
+
+| profile | config | outer blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | b64 Q14, 2 chunks | 5,992 (8,192) | 2^20 | 169.2 (171.9) | 9.85 GB | 2 | 11,369,418 | 5,688,746 | 187,592 B (94,148 B) |
+| (a) provable | b64 Q27, 3 chunks | 11,322 (16,384) | 2^21 | 364.0 (374.3) | 19.41 GB | 3 | 21,772,659 | 7,261,946 | 362,764 B (121,092 B) |
+
+- Every verify transaction had status 1, and only the last chunk of each profile emitted Accepted.
+- Against section 25: (b) +1,366,441 gas (+13.7%), (a) +2,548,367 gas (+13.3%). The main costs are 2 more leaf columns per tree (14 values each
+  instead of 11 and 12) and 5 DEEP denominators instead of 2 per point.
+- Bytes: the 5 new opened columns cost about 1.3 KB per query. The largest (a) transaction is 121,092 B, which leaves
+  **9,980 B of headroom** under 128 KiB for C2.
+- Deploying the verifier costs 6,499,160 gas.
+
+**Tamper tests (forge, 41).**
+- 41/41 pass on the regenerated 2^17 fixture (logC 12). The new tests are a wrong register value (`--cheat 9`: lambda_0 + 1,
+  with the cycle kept consistent so that only the anchor check can catch it), a wrong Kzc (`--cheat 10`: KZ + 1), and a
+  tampered RG(g^24 z) OOD value. The two cheats report h_low=false and are rejected, and the tampered OOD value reverts with "ood".
+- Full size: 41/41 with the (b) chunks loaded as the main and staged proofs, and 41/41 with each of the 3 (a) chunks as the main proof.
+- Full-size prover cheats, run after the honest runs had finished:
+  - (b): `--cheat 9` (wrong register anchor), 2 chunks: the prover reported h_low=false, and the verifier rejected both chunks.
+  - (a): `--cheat 10` (wrong Kzc), 3 chunks: the prover reported h_low=false, and the verifier rejected all 3 chunks.
+
+**Next: C2.** Use the register in the leaf blocks. For each point t, accumulate the main/aux segment Horner sums S_t and the comp
+term C_t, weighted by RG at the matching phase (lambda_t, mu_t). Accumulate Σmu_t and Σnu_t, then check, in the Horner block,
+e = Σ(lambda_t·S_t + mu_t·C_t) − Kzc·Σmu_t − G·Kg·Σnu_t == fin(y^8). The padding zero in an odd segment shifts that segment's
+Horner by a known factor of G^2. Room in (a) is the headroom above, and C2's extra columns will be measured against it.
