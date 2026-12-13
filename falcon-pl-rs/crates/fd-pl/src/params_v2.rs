@@ -278,6 +278,17 @@ pub fn bridge_from_height(network_id: u32) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// PQ phase 2a: from this height a BTC4 `Bitvm2AttestV2` may use `proof_system`
+/// `native-v1` (the ledger checks the claim leaf, checkpoint and payout itself; no
+/// Groth16/BN254 proof). Off (`u64::MAX`) on the Falcon testnet until scheduled;
+/// other networks: env FPL_BITVM2_NATIVE_ATTEST_FROM_HEIGHT, else off.
+pub fn bitvm2_native_attest_from_height(network_id: u32) -> u64 {
+    if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return u64::MAX;
+    }
+    env_u64("FPL_BITVM2_NATIVE_ATTEST_FROM_HEIGHT").unwrap_or(u64::MAX)
+}
+
 /// M1 activation height for a network (`u64::MAX` = never) = the bridge height.
 pub fn bitvm2_m1_from_height(network_id: u32) -> u64 {
     if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {

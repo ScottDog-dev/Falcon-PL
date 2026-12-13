@@ -75,7 +75,7 @@ Bitcoin headers and Merkle proofs are SHA-256 based. A quantum computer weakens 
 
 These are mismatches between docs, comments and code that matter for this plan. None are fixed in this PR.
 
-1. **Ethereum withdrawals have no delay or challenge window.** `openClaim` stores a `readyBlock` but nothing reads it, and `take` does not check it. A valid header proof is the only gate. So if the proof system is ever forgeable (a quantum break of BN254 pairings, or a known trusted-setup secret), the contract can be drained in one transaction. This is the main reason to prioritise rows 3 and 4.
+1. **Ethereum withdrawals have a short delay but no challenge window.** *(Corrected 13 Dec 2026; the first version of this finding said `take` ignores `readyBlock`, which is wrong.)* `take` does `require(block.number >= c.readyBlock, "csv")`, and `openClaim` sets `readyBlock = block.number + CLAIM_DELAY` with `CLAIM_DELAY = 6` blocks (about 72 s on Ethereum). This was measured on a local anvil chain: `take` one block after `openClaim` reverted `"csv"`, and `take` at `readyBlock` paid out (section 8.3). However, nothing can flag a bad header during those 6 blocks. A valid header proof is still the only real gate, so if the proof system is ever forgeable (a quantum break of BN254 pairings, or a known trusted-setup secret), the contract can be drained within minutes. This is still the main reason to prioritise rows 3 and 4.
 2. **Groth16 trusted setups on testnet are run by the sole tester.** On Falcon testnet, Scott is the sole tester and holds the setup and operator keys by design; that is what a testnet is for. The BitVM2 setup doc records the 2026-10-19 keys as a single-operator setup, `ceremony.rs` allows one operator to play every n-of-n participant, and the ETH Falcon-QC key came from a Falcon-run contribute-and-beacon step. The mainnet plan is different: a multi-party setup ceremony, with no operator keys held by Falcon. Separately from who runs the setup, a STARK needs no trusted setup at all, which is a second reason to replace Groth16.
 3. **Key custody: testnet and the mainnet plan.** On Falcon testnet, Scott is the sole tester and holds the setup and operator keys by design. The plan for mainnet is that Falcon will hold no mainnet keys: mainnet uses a multi-party setup ceremony, and no operator keys are held by Falcon. Where the bridge docs say "Falcon holds no BTC and no operator keys", that statement describes the mainnet plan.
 4. **A ceremony transcript referenced by code is missing.** `bitvm2_exit.rs` and the setup docs point to `docs/bridge/ceremony/testnet-vk-2026-10-19/`. That folder is not in this repo (only `tools/fpl-bridge/ceremony/` scripts and `tools/fpl-bridge/testnet-vk/` exist).
@@ -157,7 +157,7 @@ The pieces already exist in places: statement domains are versioned (`fpl-falcon
 - **Hybrid period.** A header is accepted only if (a) the existing Groth16 proof checks out **and** (b) at least k of the committee's Falcon-512 signatures verify directly on-chain with an audited verifier. Classical-only forgery then no longer suffices, and a PQ break of one part is not enough alone. After soak time, drop (a) when a STARK path (phase 2b) is ready, or keep (b) as the only check.
 - **Gas tradeoff.** Cost is per header, and one header can cover up to 50,000 ledgers of withdrawals (`maxJump`), so it is spread over every claim in the window. Using the cited ETHFALCON numbers (about 3.8M gas per NIST-compatible verify, about 1.4M per EVM-friendly verify, a proposed 590k): four NIST-compatible verifies would be about 15M gas, which is close to the per-transaction cap of 2^24 (about 16.8M) that the V3 notes already design around. That is **arithmetic on someone else's benchmarks, not a measurement of our bridge**. The EVM-friendly variant is cheaper but is a different scheme, so validators would have to sign with it too.
 - **Do not ship** on top of the unaudited ETHFALCON code. Require an external review of whatever verifier we use first.
-- Add a claim delay (using the unused `readyBlock`) and a way for a watcher to flag a bad header during the delay. That limits the damage from a single failure of either check.
+- Lengthen the claim delay (`readyBlock` already enforces 6 blocks in V3) and add a way for a watcher to flag a bad header during the delay. That limits the damage from a single failure of either check.
 - Track EIP-8052: if a Falcon precompile is scheduled, switch to it. The hybrid design should call the verifier through one interface so this is a swap.
 - **Success:** the V4 contract passes the Solidity tests with real Falcon testnet signatures, a forged proof alone cannot open a claim, and gas per header is measured on Sepolia and recorded here.
 
@@ -188,3 +188,106 @@ Later, when the other chains ship PQ:
 - **Proving cost.** A zkVM proof of four Falcon verifications may be slower or heavier than the current Groth16 setup. We have no measurements yet.
 - **Should the next Ethereum contract add a claim delay?** It trades withdrawal speed for safety. This is a product decision.
 - **Public claims.** Until the phases above ship, the supportable statement is that Falcon's own chain is PQ and that cross-chain paths are not fully quantum-safe yet.
+
+## 8. Pass 1 of the PQ hardening work (13 Dec 2026)
+
+Every number in this section was measured on a private test machine: a local anvil chain (chain id 31337) or a local Bitcoin regtest plus a single-validator Falcon dev network. Rows marked *arithmetic* are computed from those measurements and are not separate measurements. Nothing here was deployed to Sepolia, Testnet4 or the Falcon testnet.
+
+### 8.1 Component map: what is not PQ, who can fix it, and the PQ replacement
+
+| Component | Bridge | Crypto today | Who can fix it | PQ replacement |
+|---|---|---|---|---|
+| Header proof: 4 Groth16 proofs, one per Falcon signature (rows 3 and 4) | ETH peg-out | Groth16 over BN254 pairings, with a trusted setup | **Us** | One hash-based STARK (FRI) per header, proving 4 of 6 Falcon-512 signatures plus the committee rotation, checked on-chain by a STARK verifier. The hybrid V4 alternative verifies Falcon directly in the contract (or via EIP-8052 once a fork ships it). |
+| Key tree and claim tree hash (row 9) | ETH, BTC | MiMC over the BN254 field | **Us** | SHA-256 or Poseidon2 inside the STARK. MiMC is a hash, so it is not broken by Shor, but its parameters are tied to BN254. |
+| Peg-in light client (row 7) | ETH peg-in | BLS12-381 sync committee | **Ethereum upstream** | A hash-based sync-committee signature (Ethereum's leanSig/XMSS plan) once Ethereum ships it. Until then, peg-in safety is no better than Ethereum's own consensus. |
+| Ledger attest `Bitvm2AttestV2` (row 11) | BTC peg-out | Groth16 over BN254 | **Us** | `native-v1`: the ledger checks the claim itself with hashes only. **Implemented in this PR** (section 8.2). |
+| Disprove verifier in Bitcoin Script (row 13) | BTC dispute | BN254 Groth16 split into Script chunks (BitVM) | **Bitcoin Script limits; research** | A dispute that uses only hashes: bisection over a STARK verifier trace, with assertions committed by Lamport or Winternitz one-time signatures (already PQ, row 12). This is not ready anywhere yet. |
+| Presigned graph keys and operator wallets (rows 14 and 15) | BTC | BIP340 Schnorr and secp256k1 | **Bitcoin upstream** | P2MR (BIP-360) plus PQ signature opcodes once they activate. Until then: hidden keys (NUMS internal key), single-use addresses and per-deposit rotation. |
+| Trusted setups (row 16) | ETH, BTC | Powers of tau plus a phase 2 | **Us** | Removed by a STARK, or by `native-v1` on the BTC ledger side. |
+| SPV, claim open, Lamport commitments (rows 5, 8, 10 and 12) | both | SHA-256, keccak | already PQ | none needed |
+
+### 8.2 Step chosen and implemented: BTC4 native attest (phase 2a, option 1)
+
+**Why this step.** It is the only Groth16 removal we fully control that can be finished and tested in one pass. The ledger already holds everything the `FplWithdrawValid` proof attests to: the claim tree, the final Falcon checkpoint and the SPV-checked payout. Re-proving that in Groth16 adds a pairing assumption and a trusted setup without adding information.
+
+The ETH header STARK (2b) is the bigger prize, but it is multi-week work: a zkVM or AIR prototype, an on-chain verifier, and gas measurement. It is the next step (section 8.5).
+
+**What changed:**
+- `Bitvm2AttestV2` gets an optional `proof_system` field. Left empty, the attest is the existing Groth16 path, unchanged, and old bodies serialise exactly as before.
+- With `proof_system: "native-v1"`:
+  - The body must carry no proof bytes.
+  - The ledger requires the claim's leaf to be in its own claim tree.
+  - It runs the same checks as before: final checkpoint after the burn, at least 6 confirmations, SPV inclusion, and that the payout pays exactly the claim amount to the claim destination.
+  - It records a SHA-256 statement digest (`fpl-bitvm2-native-attest-v1`).
+- A claim attested natively cannot be "disproved" on the ledger: nothing pairing-based is left to re-check.
+- It is height-gated by `bitvm2_native_attest_from_height`:
+  - **Off on the Falcon testnet** until it is scheduled.
+  - Other networks set it with `FPL_BITVM2_NATIVE_ATTEST_FROM_HEIGHT`.
+  - It is refused before the gate, so older seats are not split.
+- The Bitcoin-side dispute (row 13) is unchanged. BTC disputes remain classical until a hash-only dispute exists.
+
+**Tests:** two new tests in `bridge_operators_tests.rs`, `native_attest_pq_no_groth16` and `native_attest_off_on_falcon_testnet_by_default`. Between them they check:
+- the attest is accepted with **no verifying key at all**;
+- it is refused before the gate, for an unknown `proof_system`, when the body carries proof bytes, and when the leaf is not in the tree;
+- disprove is refused for a native claim;
+- the Falcon testnet default is off.
+
+The counts are in the PR description.
+
+### 8.3 Measured: today's ETH path (V3, real Groth16 proofs, local anvil)
+
+Setup:
+- Groth16 key from a local multi-party ceremony: public PSE powers of tau (2^23), two contributions and a beacon.
+- A 6-key local Falcon-512 committee; header 353131 signed by 4 of the 6 keys.
+- Four real `falcon-prove-one` proofs.
+- `FalconQcBridgeV3` with the real `Groth16Verifier` on anvil.
+
+| Step | Gas (measured) |
+|---|---|
+| `submitHeaderWithProofs` (4 Groth16 verifies plus header bookkeeping) | **1,609,061** |
+| `openClaim` (1 ETH, single-leaf claim root) | **194,745** |
+| `take` at `readyBlock` | **42,529** |
+| `take` one block after open | reverted `"csv"` |
+| tampered proof (A.y negated) | reverted `"proof"` |
+| tampered claim root | reverted `"open"` |
+
+| Prover cost, per Groth16 proof (measured, 4 runs) | Value |
+|---|---|
+| Wall time, single-threaded arkworks prover | 803.6 to 812.6 s |
+| Peak memory | about 5.74 GB (5,735,584 to 5,736,572 KB) |
+| Proof file (JSON, with 16 public inputs) | 1,867 bytes |
+
+### 8.4 Who pays the header gas, and cost per user
+
+**Is 1.61M gas paid on every header?** It is paid once for each header that is **submitted**, not for every Falcon ledger.
+- V3 accepts jumps of up to `maxJump` = 50,000 ledgers.
+- The header carries a cumulative claim root, and `openClaim` works against any finalized header ("holes are fine").
+- So a relayer only needs to submit a header when there are withdrawals waiting, and one header covers every withdrawal since the last one.
+
+**Per-user cost at realistic batch sizes** (*arithmetic* on the measured gas). One user's share is header / N + openClaim + take:
+
+| Claims per header (N) | Header share | + openClaim + take | Gas per user | At 1 gwei | At 10 gwei |
+|---|---|---|---|---|---|
+| 1 | 1,609,061 | 237,274 | 1,846,335 | 0.00185 ETH | 0.0185 ETH |
+| 10 | 160,906 | 237,274 | 398,180 | 0.00040 ETH | 0.0040 ETH |
+| 50 | 32,181 | 237,274 | 269,455 | 0.00027 ETH | 0.0027 ETH |
+| 100 | 16,091 | 237,274 | 253,365 | 0.00025 ETH | 0.0025 ETH |
+
+From about 10 claims per header, the per-claim `openClaim` + `take` cost (237,274 gas) dominates, not the header. Batching openClaim and take is the next gas win after that.
+
+**Permissionless relayer design** (for the next contract, V4; not built yet):
+- `submitHeaderWithProofs` is already callable by anyone. V4 also records `headers[h].submitter = msg.sender`.
+- **Per-claim fee chosen by the user.** The withdrawal leaf becomes `evm-wd-v2 | note | dest | amount | relayFee | isUsdc`. The fee is inside the committee-signed claim root, so nobody can change it after the burn.
+- **Fee goes to the relayer whose header is used.** `openClaim` against header h pays `relayFee` to `headers[h].submitter` and `amount - relayFee` to the destination.
+- **Relayer economics.** A relayer submits once the fees on pending withdrawals since the last header cover its gas. Fees stay competitive because anyone can be the relayer. Users who want speed pay more; users who can wait share the header with more claims.
+- **`openClaims` batch entry point.** One call opens many claims under one header (several Merkle paths in one transaction). This saves the 21,000 base gas per transaction and the repeated header reads. It needs measuring once built.
+- **No owner.** Nothing about the fee needs an admin key: it is user-chosen and committee-signed.
+- **Carries over to a STARK.** The same mechanism carries over unchanged when the header check becomes a STARK.
+
+### 8.5 Next step
+
+1. **ETH header STARK prototype (2b).** Prove "4 distinct Falcon-512 signatures from the committee tree over the v2 statement, plus the next committee root" as **one** proof per header, with a RISC Zero or SP1 STARK receipt (no Groth16 wrap).
+   - Measure proving time, memory and receipt size against the 4 × 810 s Groth16 numbers above.
+   - Then measure the gas of an on-chain FRI/STARK verifier on anvil and compare it with 1,609,061. That number decides between a STARK header and the hybrid direct-Falcon V4 (phase 3).
+2. **BTC4 native attest on a dev network** (`FPL_BITVM2_NATIVE_ATTEST_FROM_HEIGHT`): run the regtest peg-out → native attest flow end to end, then propose a Falcon testnet activation height.
+3. **V4 relayer fee and `openClaims` batching.** Implement them in the next contract together with whichever header check wins step 1, and measure them on anvil.
