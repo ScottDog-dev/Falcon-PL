@@ -122,6 +122,31 @@ fn h0(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> H32 { kc(&[b"fpl-m3-ring",
 fn nfolds() -> usize { let mut nf = 0usize; while (NN >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; } nf }
 fn z8() -> ([F; 8], [F; 8], F) { let zeta = root_of_unity(3); let zi = zeta.inv(); let mut a = [one(); 8]; let mut b = [one(); 8]; for k in 1..8 { a[k] = a[k - 1].mul(zi); b[k] = b[k - 1].mul(zeta); } (a, b, fe(8).inv()) }
 fn qidx(h: &H32, k: usize, c0: usize) -> usize { (u64::from_be_bytes(kc(&[h, &u256(k as u64)])[24..].try_into().unwrap()) as usize) & (c0 - 1) }
+/// transcript absorb of field elements. Poseidon mode: a hash2 chain h <- hash2(h, v) (one permutation per element, so the
+/// outer circuit can replay it with the same block type as a Merkle step); Keccak mode unchanged.
+fn tabs(h: &H32, v: &[F]) -> H32 { if unsafe { POSEIDON } { let mut x = poseidon::h2f(h); for e in v { x = poseidon::hash2(x, *e); } x.be() }
+    else { let mut b = h.to_vec(); for e in v { b.extend_from_slice(&e.be()); } kc(&[&b]) } }
+/// nonce encoding: Poseidon mode hashes the nonce as a field element (u256), Keccak mode as 8 raw bytes
+fn nb(n: u64) -> Vec<u8> { if unsafe { POSEIDON } { u256(n).to_vec() } else { n.to_be_bytes().to_vec() } }
+/// Block list for the outer circuit WITH the inner transcript (M4 slice 5). Header: "H D pow nq", "P R0 R1 R2 HF H0".
+/// Block line: "op e sv a0 a1"; op 0 new 1 absorb 2 path-left 3 path-right 4 transcript 5 fork 6 pow-range 7 index-range;
+/// e = root/HF binding index (9 = none); sv = per-block setup value (path weight 2^(tD+depth), fork k), "-" for range blocks.
+fn dump2(air: &dyn Air, p: &Proof) -> String {
+    let dm = dom(p.lb); let dd = dm.c0.trailing_zeros() as usize; let r: Vec<F> = p.roots.iter().map(poseidon::h2f).collect();
+    let hh0 = h0(air, p.lb, p.nq, p.pow); let mut h = kc(&[&hh0, &p.roots[0]]); h = kc(&[&h, &p.roots[1]]); h = kc(&[&h, &p.roots[2]]);
+    let ov: Vec<F> = p.oz.iter().chain(&p.ogz).chain(&p.hz).cloned().collect(); h = tabs(&h, &ov);
+    for rt in &p.fri_roots { h = kc(&[&h, rt]); } h = tabs(&h, &p.fin); h = kc(&[&h, &nb(p.nonce)]); let hf = poseidon::h2f(&h);
+    let z = F::default(); let mut o = format!("H {} {} {}\nP {} {} {} {} {}\n", dd, p.pow, p.nq, r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex());
+    let mut bl = |op: usize, e: usize, sv: String, a0: F, a1: F| { o.push_str(&format!("{} {} {} {} {}\n", op, e, sv, a0.hex(), a1.hex())); };
+    bl(4, 9, "0".into(), r[0], z); bl(4, 1, "0".into(), r[1], z); bl(4, 2, "0".into(), r[2], z);
+    for v in &ov { bl(4, 9, "0".into(), *v, z); } for rt in &p.fri_roots { bl(4, 9, "0".into(), poseidon::h2f(rt), z); } for v in &p.fin { bl(4, 9, "0".into(), *v, z); }
+    bl(4, 3, "0".into(), fe(p.nonce), z); bl(6, 9, "-".into(), z, z);
+    for (k, q) in p.q.iter().enumerate() { for (t, vals, path) in [(0usize, &q.mv, &q.mp), (1, &q.av, &q.ap), (2, &q.cv, &q.cp)] {
+            let mut v = vals.clone(); v.push(one()); if v.len() % 2 == 1 { v.push(F::default()); }
+            for (bi, ch) in v.chunks(2).enumerate() { bl(if bi == 0 { 0 } else { 1 }, 9, "0".into(), ch[0], ch[1]); }
+            for (d, sib) in path.iter().enumerate() { let w = fe(2).pow_u((t * dd + d) as u64); bl(if (q.j >> d) & 1 == 0 { 2 } else { 3 }, if d + 1 == path.len() { t } else { 9 }, w.hex(), poseidon::h2f(sib), z); } }
+        bl(5, 9, fe(k as u64).hex(), fe(k as u64), z); bl(7, 9, "-".into(), z, z); }
+    o }
 fn pfind<P: Fn(&u64) -> bool + Sync>(f: P) -> Option<u64> { let mut b = 0u64; loop { if let Some(x) = (b..b + 65536).into_par_iter().find_first(|x| f(x)) { return Some(x); } b += 65536; } }
 fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     let dm = dom(lb); let (n, c0, s, wn, wt) = (dm.n, dm.c0, dm.s, dm.wn, dm.wt); let bl = 1usize << lb;
@@ -139,7 +164,7 @@ fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     h = kc(&[&h, &ct.root()]); let z = fh(&h, 4); let gz = wt.mul(z);
     let oz: Vec<F> = mco.iter().chain(&aco).map(|c| horner(c, z)).collect(); let ogz: Vec<F> = mco.iter().chain(&aco).map(|c| horner(c, gz)).collect();
     let hz = [horner(&h0c, z), horner(&h1c, z)];
-    let mut ob = h.to_vec(); for v in oz.iter().chain(&ogz).chain(&hz) { ob.extend_from_slice(&v.be()); } h = kc(&[&ob]);
+    let ov: Vec<F> = oz.iter().chain(&ogz).chain(&hz).cloned().collect(); h = tabs(&h, &ov);
     let ncol = mw + aw; let gam: Vec<F> = (0..2 * ncol + 2).map(|k| fh(&h, 1000 + k as u64)).collect();
     let dv: Vec<F> = (0..n).into_par_iter().map(|i| { let x = s.mul(wn.pow_u(i as u64)); let (iz, igz) = (x.sub(z).inv(), x.sub(gz).inv());
         let (mut az, mut agz) = (F::default(), F::default());
@@ -150,9 +175,9 @@ fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     for _ in 1..nf { let c = cur.len() / FOLD; let tr = commit(&[&cur], c); h = kc(&[&h, &tr.root()]); let beta = from_hash(&h); fri_roots.push(tr.root());
         let nx = fold_layer(&cur, sc, wc, beta, &zinv8, inv8); sc = sc.pow_u(8); wc = wc.pow_u(8); trees.push(tr); layers.push(std::mem::replace(&mut cur, nx)); }
     let dl = NN >> (LOG_FOLD as usize * nf); let fc = coset_interp(&cur, sc, wc); let fin = fc[..dl].to_vec();
-    let mut fb = h.to_vec(); for v in &fin { fb.extend_from_slice(&v.be()); } h = kc(&[&fb]);
-    let nonce: u64 = pfind(|nn: &u64| { let hp = kc(&[&h, &nn.to_be_bytes()]); pow == 0 || (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pow)) == 0 }).unwrap();
-    h = kc(&[&h, &nonce.to_be_bytes()]);
+    h = tabs(&h, &fin);
+    let nonce: u64 = pfind(|nn: &u64| { let hp = kc(&[&h, &nb(*nn)]); pow == 0 || (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pow)) == 0 }).unwrap();
+    h = kc(&[&h, &nb(nonce)]);
     let mr: Vec<&[F]> = ml.iter().map(|c| &c[..]).collect(); let ar: Vec<&[F]> = al.iter().map(|c| &c[..]).collect();
     let q = (0..nq).map(|k| { let j = qidx(&h, k, c0); let mut fri = vec![]; let mut jj = j;
         for (i, l) in layers.iter().enumerate() { let c = l.len() / FOLD; let u = jj & (c - 1); fri.push((leaf_vals(&[l], c, u), path(&trees[i], u))); jj = u; }
@@ -166,12 +191,12 @@ fn verify(air: &dyn Air, p: &Proof) -> Result<(), &'static str> {
     h = kc(&[&h, &p.roots[2]]); let z = fh(&h, 4); let gz = wt.mul(z); let d = pubs(air.sigs(), ch[0]);
     let cz = comp_at(air, z, dm.gl, &p.oz[..mw], &p.ogz[..mw], &p.oz[mw..], &p.ogz[mw..], &ch, &d, alpha);
     if cz != p.hz[0].add(z.pow_u(NN as u64).mul(p.hz[1])) { return Err("ood"); }
-    let mut ob = h.to_vec(); for v in p.oz.iter().chain(&p.ogz).chain(&p.hz) { ob.extend_from_slice(&v.be()); } h = kc(&[&ob]);
+    let ov: Vec<F> = p.oz.iter().chain(&p.ogz).chain(&p.hz).cloned().collect(); h = tabs(&h, &ov);
     let gam: Vec<F> = (0..2 * ncol + 2).map(|k| fh(&h, 1000 + k as u64)).collect(); let beta0 = fh(&h, 5);
     let nf = nfolds(); if p.fri_roots.len() != nf - 1 || p.fin.len() != NN >> (LOG_FOLD as usize * nf) { return Err("fri shape"); }
     let mut betas = vec![]; for r in &p.fri_roots { h = kc(&[&h, r]); betas.push(from_hash(&h)); }
-    let mut fb = h.to_vec(); for v in &p.fin { fb.extend_from_slice(&v.be()); } h = kc(&[&fb]);
-    h = kc(&[&h, &p.nonce.to_be_bytes()]); let hp = kc(&[&kc(&[&fb]), &p.nonce.to_be_bytes()]);
+    h = tabs(&h, &p.fin);
+    h = kc(&[&h, &nb(p.nonce)]); let hp = h;
     if p.pow > 0 && (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - p.pow)) != 0 { return Err("pow"); }
     let (zinv8, zf, inv8) = z8();
     for (k, q) in p.q.iter().enumerate() { let j = qidx(&h, k, c0);
@@ -213,6 +238,7 @@ fn main() {
         let lay = wire::layout(&p); let t1 = Instant::now(); let bl = wire::blocks(&p); let (tr, nb) = wire::trace(&bl, &roots); let tt = t1.elapsed().as_secs_f64();
         if let Some(i) = args.iter().position(|a| a == "--dump") { let mut o = format!("R {} {} {}\n", roots[0].hex(), roots[1].hex(), roots[2].hex());
             for b in &bl { o.push_str(&format!("{} {} {} {}\n", b.op, b.end.unwrap_or(9), b.a[0].hex(), b.a[1].hex())); } std::fs::write(&args[i + 1], o).unwrap(); }
+        if let Some(i) = args.iter().position(|a| a == "--dump2") { std::fs::write(&args[i + 1], dump2(air.as_ref(), &p)).unwrap(); }
         let t2 = Instant::now(); let bad = wire::check(&tr, &roots, &lay); let tc = t2.elapsed().as_secs_f64();
         let mut fails = 0; let mut t = |name: &str, okk: bool| { if !okk { fails += 1; } println!("{} {name}", if okk { "PASS" } else { "FAIL" }); };
         t(&format!("inner proof (Poseidon, logUp, 4 real sigs) verifies: {ok} deg_ok={dok}"), ok && dok);

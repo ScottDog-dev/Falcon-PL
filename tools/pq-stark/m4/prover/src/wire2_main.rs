@@ -1,0 +1,202 @@
+//! Falcon PQ STARK, M4 slice 5: the outer circuit WITH the inner transcript. On top of slice 4 (leaf sponges + Merkle
+//! paths bound to the inner roots) the circuit replays the inner Poseidon transcript as a hash2 chain from H0 (public)
+//! through R0 R1 R2, the OOD values, FRI roots, final coefficients and the nonce to HF (public), checks the inner PoW
+//! (HF < 2^(256-pow)) by bit decomposition, and for every query k derives H_k = hash2(HF, k), decomposes
+//! H_k = lo + 2^D hi with hi < 2^(251-D), and binds lo (the query index) to the Merkle direction bits of all three paths:
+//! ix = sum d * 2^(tD+depth) must equal lo * (1 + 2^D + 2^2D).
+//! Witness (9): s0 s1 s2 a0 a1 d ix v acc.  Setup (11): new abs path tr fork rng e0 e1 e2 e3 sv.  Periodic (6) as slice 4.
+//! 28 transition constraints (x^T - 1) + 5 row-0 boundary constraints (x - 1). Local test only.
+include!("field_inc.rs");
+include!("poseidon_rk.rs");
+fn cf(l: &[u64; 4]) -> F { F(*l).mul(r2()) }
+fn is_full(r: usize) -> bool { r < 4 || r >= 87 }
+fn cube(x: F) -> F { x.mul(x).mul(x) }
+fn mds(t: [F; 3]) -> [F; 3] { let s = t[0].add(t[1]).add(t[2]); [s.add(t[0].add(t[0])), s.sub(t[1].add(t[1])), s.sub(t[2].add(t[2]).add(t[2]))] }
+fn round(s: [F; 3], r: usize, rk: &[[F; 3]]) -> [F; 3] { let k = &rk[r]; let mut t = [s[0].add(k[0]), s[1].add(k[1]), s[2].add(k[2])];
+    if is_full(r) { t = [cube(t[0]), cube(t[1]), cube(t[2])]; } else { t[2] = cube(t[2]); } mds(t) }
+fn pf(h: &str) -> F { let h = h.trim_start_matches("0x"); let h = format!("{:0>64}", h); let mut l = [0u64; 4];
+    for i in 0..4 { l[3 - i] = u64::from_str_radix(&h[16 * i..16 * i + 16], 16).unwrap(); } F(l).mul(r2()) }
+const NW: usize = 9; const NP: usize = 11; const NC: usize = NW + NP; const NA: usize = 33;
+// column indices
+const S0: usize = 0; const A0: usize = 3; const A1: usize = 4; const DD: usize = 5; const IX: usize = 6; const VV: usize = 7; const AC: usize = 8;
+const NEW: usize = 9; const ABS: usize = 10; const PATH: usize = 11; const TR: usize = 12; const FORK: usize = 13; const RNG: usize = 14; const E0: usize = 15; const SV: usize = 19;
+/// pb = [R0 R1 R2 HF H0], k3 = 1 + 2^D + 2^2D
+fn cons(c: &[F], n: &[F], p: &[F; 6], pb: &[F; 5], k3: F, al: &[F]) -> F {
+    let (full, act, last) = (p[3], p[4], p[5]); let idle = one().sub(act).sub(last); let nl = one().sub(last); let nf = one().sub(full);
+    let t = [c[0].add(p[0]), c[1].add(p[1]), c[2].add(p[2])];
+    let m = mds([full.mul(cube(t[0])).add(nf.mul(t[0])), full.mul(cube(t[1])).add(nf.mul(t[1])), cube(t[2])]);
+    let rng = c[RNG]; let nr = one().sub(rng); let two = fe(2);
+    let mut v = [F::default(); 28];
+    for k in 0..3 { v[k] = act.mul(n[k].sub(m[k])); v[3 + k] = idle.mul(n[k].sub(c[k])); }
+    v[6] = nl.mul(nr).mul(n[A0].sub(c[A0])); v[7] = nl.mul(nr).mul(n[A1].sub(c[A1])); v[8] = nl.mul(n[DD].sub(c[DD]));
+    v[9] = c[DD].mul(c[DD]).sub(c[DD]); v[10] = one().sub(c[PATH]).mul(c[DD]);
+    v[11] = nl.mul(n[IX].sub(c[IX])); v[12] = last.mul(n[IX].sub(nr.mul(c[IX])).sub(n[SV].mul(n[DD])));
+    v[13] = rng.mul(nl).mul(n[VV].sub(c[VV])); v[14] = last.mul(n[RNG]).mul(n[VV].sub(c[S0]));
+    v[15] = rng.mul(nl).mul(n[AC].sub(fe(4).mul(c[AC])).sub(two.mul(n[A0])).sub(n[A1]));
+    v[16] = last.mul(n[RNG]).mul(n[AC].sub(two.mul(n[A0])).sub(n[A1]));
+    v[17] = rng.mul(c[A0].mul(c[A0]).sub(c[A0])); v[18] = rng.mul(c[A1].mul(c[A1]).sub(c[A1]));
+    let osv = one().sub(c[SV]); v[19] = rng.mul(osv).mul(c[A0]); v[20] = rng.mul(osv).mul(two.sub(c[SV])).mul(c[A1]);
+    v[21] = last.mul(rng).mul(c[VV].sub(c[SV].mul(c[AC])).mul(k3).sub(c[IX]));
+    let (nw, ab, pa, tr, fk, dn) = (n[NEW], n[ABS], n[PATH], n[TR], n[FORK], n[DD]); let nd = one().sub(dn);
+    v[22] = last.mul(nw.mul(n[0].sub(n[A0])).add(ab.mul(n[0].sub(c[0]).sub(n[A0]))).add(pa.mul(nd.mul(n[0].sub(c[0])).add(dn.mul(n[0].sub(n[A0])))))
+        .add(tr.mul(n[0].sub(c[0]))).add(fk.mul(n[0].sub(pb[3]))));
+    v[23] = last.mul(nw.mul(n[1].sub(n[A1])).add(ab.mul(n[1].sub(c[1]).sub(n[A1]))).add(pa.mul(nd.mul(n[1].sub(n[A0])).add(dn.mul(n[1].sub(c[0])))))
+        .add(tr.mul(n[1].sub(n[A0]))).add(fk.mul(n[1].sub(n[A0]))));
+    v[24] = last.mul(nw.mul(n[2]).add(ab.mul(n[2].sub(c[2]))).add(pa.add(tr).add(fk).mul(n[2].sub(two))));
+    v[25] = c[FORK].mul(c[A0].sub(c[SV]));
+    let (e0, e1, e2, e3) = (c[E0], c[E0 + 1], c[E0 + 2], c[E0 + 3]);
+    v[26] = c[TR].mul(e0.mul(c[A0].sub(pb[0])).add(e1.mul(c[A0].sub(pb[1]))).add(e2.mul(c[A0].sub(pb[2]))));
+    v[27] = last.mul(c[PATH].mul(e0.mul(c[0].sub(pb[0])).add(e1.mul(c[0].sub(pb[1]))).add(e2.mul(c[0].sub(pb[2])))).add(c[TR].mul(e3).mul(c[0].sub(pb[3]))));
+    let mut acc = F::default(); for k in 0..28 { acc = acc.add(al[k].mul(v[k])); } acc }
+fn bnd(c: &[F], pb: &[F; 5], al: &[F]) -> F { al[28].mul(c[0].sub(pb[4])).add(al[29].mul(c[1].sub(c[A0]))).add(al[30].mul(c[2].sub(fe(2)))).add(al[31].mul(c[IX])).add(al[32].mul(c[A0].sub(pb[0]))) }
+fn canon_bits(x: F) -> Vec<u8> { let c = x.canon(); let mut b = vec![0u8; 256]; for i in 0..256 { b[i] = ((c[i / 64] >> (i % 64)) & 1) as u8; } b } // LSB first
+fn main() {
+    init_r2();
+    let args: Vec<String> = std::env::args().collect();
+    let dump = &args[1]; let nq: usize = args[2].parse().unwrap(); let pow_bits: u32 = args[3].parse().unwrap();
+    let lb: u32 = args[4].parse().unwrap(); let out = &args[5];
+    let cheat: usize = args.iter().position(|a| a == "--cheat").map(|i| args[i + 1].parse().unwrap()).unwrap_or(0);
+    let chunks: usize = args.iter().position(|a| a == "--chunks").map(|i| args[i + 1].parse().unwrap()).unwrap_or(1);
+    let t0 = Instant::now();
+    let txt = std::fs::read_to_string(dump).unwrap(); let mut lines = txt.lines();
+    let hd: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).map(|x| x.parse().unwrap()).collect(); let (dd, ipow) = (hd[0], hd[1]);
+    let pl: Vec<F> = lines.next().unwrap().split_whitespace().skip(1).map(pf).collect(); let pb = [pl[0], pl[1], pl[2], pl[3], pl[4]];
+    let mut bk: Vec<(usize, usize, Option<F>, F, F)> = lines.filter(|l| !l.trim().is_empty()).map(|l| { let p: Vec<&str> = l.split_whitespace().collect();
+        (p[0].parse().unwrap(), p[1].parse().unwrap(), if p[2] == "-" { None } else { Some(pf(p[2])) }, pf(p[3]), pf(p[4])) }).collect();
+    let nblk = bk.len();
+    // cheats: 1 = opened leaf value, 2 = flip a Merkle direction (index no longer matches the transcript), 3 = transcript OOD value
+    if cheat == 1 { let i = bk.iter().position(|b| b.0 == 6).unwrap() + 2; bk[i].4 = bk[i].4.add(one()); }
+    if cheat == 2 { let i = bk.iter().position(|b| b.0 == 2).unwrap(); bk[i].0 = 3; }
+    if cheat == 3 { bk[5].3 = bk[5].3.add(one()); }
+    let nb = bk.len().next_power_of_two().max(2); while bk.len() < nb { bk.push((0, 9, Some(F::default()), F::default(), F::default())); }
+    let t = nb * 128; let log_t = t.trailing_zeros();
+    let k3 = one().add(fe(2).pow_u(dd as u64)).add(fe(2).pow_u(2 * dd as u64));
+    let bl = 1usize << lb; let log_n = log_t + lb; let n = 1usize << log_n; let c0 = n / FOLD;
+    let rk: Vec<[F; 3]> = RK.iter().map(|r| [cf(&r[0]), cf(&r[1]), cf(&r[2])]).collect();
+    let mut pvals = vec![vec![F::default(); 128]; 6];
+    for r in 0..91 { for k in 0..3 { pvals[k][r] = rk[r][k]; } pvals[3][r] = if is_full(r) { one() } else { F::default() }; pvals[4][r] = one(); }
+    pvals[5][127] = one();
+    let pco: Vec<Vec<F>> = pvals.iter().map(|v| coset_interp(v, one(), root_of_unity(7))).collect();
+    let mut cols = vec![vec![F::default(); t]; NW]; let mut pre = vec![vec![F::default(); t]; NP];
+    let mut outs = [F::default(); 3]; let mut ix = F::default(); let mut prev_rng = false; let mut rng_fail = 0usize;
+    for (bi, &(op, e, sv, a0, a1)) in bk.iter().enumerate() {
+        let d = if op == 3 { one() } else { F::default() };
+        let mut st = match op { 0 => [a0, a1, F::default()], 1 => [outs[0].add(a0), outs[1].add(a1), outs[2]], 2 => [outs[0], a0, fe(2)], 3 => [a0, outs[0], fe(2)],
+            4 => [if bi == 0 { pb[4] } else { outs[0] }, a0, fe(2)], 5 => [pb[3], a0, fe(2)], _ => outs };
+        if prev_rng { ix = F::default(); } let svb = sv.unwrap_or(F::default()); if op == 2 || op == 3 { ix = ix.add(svb.mul(d)); }
+        let isr = op >= 6; let v = if isr { outs[0] } else { F::default() };
+        // range block bits
+        let mut svr = vec![F::default(); 128]; let mut b0 = vec![F::default(); 128]; let mut b1 = vec![F::default(); 128];
+        if isr { let (x, nbits, s127) = if op == 6 { (v, 256 - ipow, fe(4).inv()) } else {
+                let c = canon_bits(v); let mut hi = F::default(); for i in (dd..256).rev() { hi = hi.add(hi).add(fe(c[i] as u64)); } if c[251..].iter().any(|&b| b == 1) { rng_fail += 1; }
+                (hi, 251 - dd, fe(2).pow_u(dd as u64 - 2)) };
+            let xb = canon_bits(x); if xb[nbits.min(256)..].iter().any(|&b| b == 1) { rng_fail += 1; }
+            let nr = (nbits + 1) / 2; let r0 = 127 - nr; let mut bitpos = nbits as isize - 1;
+            for r in r0..127 { if r == r0 && nbits % 2 == 1 { svr[r] = fe(2); b1[r] = fe(xb[bitpos as usize] as u64); bitpos -= 1; }
+                else { svr[r] = one(); b0[r] = fe(xb[bitpos as usize] as u64); b1[r] = fe(xb[(bitpos - 1) as usize] as u64); bitpos -= 2; } }
+            svr[127] = s127; }
+        let mut acc = F::default();
+        for r in 0..128 { let row = bi * 128 + r; for i in 0..3 { cols[i][row] = st[i]; }
+            if isr { cols[A0][row] = b0[r]; cols[A1][row] = b1[r]; acc = acc.add(acc).add(acc).add(acc).add(b0[r].add(b0[r])).add(b1[r]); cols[AC][row] = acc; pre[SV - NW][row] = svr[r]; }
+            else { cols[A0][row] = a0; cols[A1][row] = a1; pre[SV - NW][row] = svb; }
+            cols[DD][row] = d; cols[IX][row] = ix; cols[VV][row] = v;
+            let fl = match op { 0 => NEW, 1 => ABS, 2 | 3 => PATH, 4 => TR, 5 => FORK, _ => RNG }; if !(op == 4 && bi == 0) { pre[fl - NW][row] = one(); }
+            if e < 4 { pre[E0 - NW + e][row] = one(); }
+            if r < 91 { st = round(st, r, &rk); } }
+        outs = st; prev_rng = isr; }
+    eprintln!("range_decomp_fail={rng_fail}");
+    let wt = root_of_unity(log_t); let wn = root_of_unity(log_n); let s = fe(3);
+    let tco: Vec<Vec<F>> = cols.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(cols);
+    let prco: Vec<Vec<F>> = pre.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(pre);
+    let tq = t / 8;
+    let coset_vals = |co: &[&Vec<F>], r: usize| -> Vec<Vec<F>> { let sh = s.mul(wn.pow_u(r as u64)); co.iter().map(|c| coset_eval(c, sh, wt, t)).collect() };
+    let leaf_h = |v: &Vec<Vec<F>>, mp: usize| -> H32 { let mut b = Vec::with_capacity(8 * v.len() * 32); for tt in 0..8 { for c in v { b.extend_from_slice(&c[mp + tt * tq].be()); } } kc(&[&b]) };
+    let mk_tree = |co: &Vec<Vec<F>>| -> Tree { let rf: Vec<&Vec<F>> = co.iter().collect(); let mut lf = vec![[0u8; 32]; c0];
+        for r in 0..bl { let v = coset_vals(&rf, r); let hs: Vec<H32> = (0..tq).into_par_iter().map(|mp| leaf_h(&v, mp)).collect(); for (mp, x) in hs.into_iter().enumerate() { lf[r + bl * mp] = x; } }
+        merkle(lf) };
+    let ptree = mk_tree(&prco); let ttree = mk_tree(&tco);
+    let mut hb: Vec<u8> = u256(log_t as u64).to_vec(); for x in &pb { hb.extend_from_slice(&x.be()); } hb.extend_from_slice(&ptree.root()); hb.extend_from_slice(&ttree.root()); let mut h = kc(&[&hb]);
+    let alpha: Vec<F> = (0..NA as u64).map(|k| from_hash(&kc(&[&h, &u256(k)]))).collect();
+    let n8 = 8 * t; let w8 = wn.pow_u((bl / 8) as u64);
+    let te: Vec<Vec<F>> = tco.iter().chain(prco.iter()).collect::<Vec<_>>().par_iter().map(|c| coset_eval(c, s, w8, n8)).collect();
+    let ep = (t / 128) as u64; let (sp, wp) = (s.pow_u(ep), w8.pow_u(ep));
+    let ptab: Vec<[F; 6]> = (0..1024u64).into_par_iter().map(|q| { let y = sp.mul(wp.pow_u(q)); let mut o = [F::default(); 6]; for k in 0..6 { o[k] = horner(&pco[k], y); } o }).collect();
+    let (stt, w8t) = (s.pow_u(t as u64), w8.pow_u(t as u64));
+    let zi8: Vec<F> = (0..8u64).map(|q| stt.mul(w8t.pow_u(q)).sub(one()).inv()).collect();
+    let mut hv = vec![F::default(); n8];
+    hv.par_chunks_mut(CH).enumerate().for_each(|(ci, o)| { let q0 = ci * CH; let mut x = s.mul(w8.pow_u(q0 as u64)); let mut den = Vec::with_capacity(o.len());
+        for _ in 0..o.len() { den.push(x.sub(one())); x = x.mul(w8); } batch_inv_inplace(&mut den);
+        for k in 0..o.len() { let q = q0 + k; let j = (q + 8) % n8;
+            let c: Vec<F> = (0..NC).map(|i| te[i][q]).collect(); let nx: Vec<F> = (0..NC).map(|i| te[i][j]).collect();
+            o[k] = cons(&c, &nx, &ptab[q % 1024], &pb, k3, &alpha).mul(zi8[q % 8]).add(bnd(&c, &pb, &alpha).mul(den[k])); } });
+    drop(te);
+    let hc = coset_interp(&hv, s, w8); drop(hv);
+    let h_low = hc[4 * t..].iter().all(|x| *x == F::default());
+    let hpc: Vec<Vec<F>> = (0..4).map(|k| hc[k * t..(k + 1) * t].to_vec()).collect(); drop(hc);
+    let ctree = mk_tree(&hpc);
+    h = kc(&[&h, &ctree.root()]);
+    let z = from_hash(&kc(&[&h, &u256(100)])); let gz = wt.mul(z);
+    let allc: Vec<&Vec<F>> = tco.iter().chain(prco.iter()).collect();
+    let mut ood = vec![]; for c in &allc { ood.push(horner(c, z)); } for c in &allc { ood.push(horner(c, gz)); } for k in 0..4 { ood.push(horner(&hpc[k], z)); }
+    if std::env::var("FPL_DBG").is_ok() { let y = z.pow_u((t / 128) as u64); let mut pz = [F::default(); 6]; for k in 0..6 { pz[k] = horner(&pco[k], y); }
+        eprintln!("DBG_Z {}", z.hex()); for k in 0..28 { let mut al = vec![F::default(); NA]; al[k] = one(); eprintln!("T {} {}", k, cons(&ood[..NC], &ood[NC..2 * NC], &pz, &pb, k3, &al).hex()); } }
+    let mut ob = vec![]; ob.extend_from_slice(&h); for v in &ood { ob.extend_from_slice(&v.be()); } h = kc(&[&ob]);
+    let gamma: Vec<F> = (0..(2 * NC + 4) as u64).map(|k| from_hash(&kc(&[&h, &u256(k)]))).collect();
+    let mut nf = 0usize; while (t >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; }
+    let zeta = root_of_unity(3); let zi = zeta.inv(); let mut zinv8 = [one(); 8]; let mut zf = [one(); 8];
+    for k in 1..8 { zinv8[k] = zinv8[k - 1].mul(zi); zf[k] = zf[k - 1].mul(zeta); } let inv8 = fe(8).inv();
+    let beta0 = from_hash(&kc(&[&h, &u256(200)]));
+    let mut cur = vec![F::default(); c0];
+    let aref: Vec<&Vec<F>> = tco.iter().chain(prco.iter()).chain(hpc.iter()).collect();
+    for r in 0..bl { let v = coset_vals(&aref, r); let y0 = s.mul(wn.pow_u(r as u64));
+        let mut res = vec![F::default(); tq];
+        res.par_chunks_mut(CH).enumerate().for_each(|(ci, o)| { let m0 = ci * CH; let mut y = y0.mul(wt.pow_u(m0 as u64));
+            let mut den = Vec::with_capacity(17 * o.len());
+            for _ in 0..o.len() { for tt in 0..8 { let x = y.mul(zf[tt]); den.push(x.sub(z)); den.push(x.sub(gz)); } den.push(y); y = y.mul(wt); }
+            batch_inv_inplace(&mut den);
+            for k in 0..o.len() { let mp = m0 + k; let d = &den[17 * k..17 * k + 17]; let mut vv = [F::default(); 8];
+                for tt in 0..8 { let m = mp + tt * tq; let mut u = F::default(); let mut w = F::default();
+                    for c in 0..NC { u = u.add(gamma[2 * c].mul(v[c][m].sub(ood[c]))); w = w.add(gamma[2 * c + 1].mul(v[c][m].sub(ood[NC + c]))); }
+                    for c in 0..4 { u = u.add(gamma[2 * NC + c].mul(v[NC + c][m].sub(ood[2 * NC + c]))); }
+                    vv[tt] = u.mul(d[2 * tt]).add(w.mul(d[2 * tt + 1])); }
+                o[k] = fold8(&vv, beta0.mul(d[16]), &zinv8, inv8); } });
+        for (mp, x) in res.into_iter().enumerate() { cur[r + bl * mp] = x; } }
+    let (mut sc, mut wc) = (s.pow_u(8), wn.pow_u(8));
+    let mut fri_trees: Vec<Tree> = vec![]; let mut fri_layers: Vec<Vec<F>> = vec![]; let mut fri_roots = vec![];
+    for _i in 1..nf { let c = cur.len() / FOLD; let tr = commit(&[&cur], c);
+        h = kc(&[&h, &tr.root()]); let beta = from_hash(&h); fri_roots.push(tr.root());
+        let nx = fold_layer(&cur, sc, wc, beta, &zinv8, inv8); sc = sc.pow_u(8); wc = wc.pow_u(8);
+        fri_trees.push(tr); fri_layers.push(std::mem::replace(&mut cur, nx)); }
+    let dl = t >> (LOG_FOLD as usize * nf);
+    let fc = coset_interp(&cur, sc, wc); let final_low = fc[dl..].iter().all(|x| *x == F::default()); let fin = &fc[..dl];
+    let mut fb = vec![]; fb.extend_from_slice(&h); for v in fin { fb.extend_from_slice(&v.be()); } h = kc(&[&fb]);
+    let mut nonce = 0u64; let mut base = 0u64;
+    loop { if let Some(x) = (base..base + 65536).into_par_iter().find_first(|nn| { let hp = kc(&[&h, &nn.to_be_bytes()]); pow_bits == 0 || (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pow_bits)) == 0 }) { nonce = x; break; } base += 65536; }
+    h = kc(&[&h, &nonce.to_be_bytes()]);
+    let qs: Vec<usize> = (0..nq).map(|k| (u64::from_be_bytes(kc(&[&h, &u256(k as u64)])[24..].try_into().unwrap()) as usize) & (c0 - 1)).collect();
+    let prove_s = t0.elapsed().as_secs_f64();
+    let pa: Vec<F> = pco[..3].iter().flatten().cloned().collect(); let pbv: Vec<F> = pco[3..].iter().flatten().cloned().collect();
+    let header = format!("\"logC\":{},\"logT\":{},\"logBlowup\":{},\"nQueries\":{},\"powBits\":{},\"pub\":[{}],\"rootPre\":{},\"rootTrace\":{},\"rootComp\":{},\"ood\":[{}],\"friRoots\":[{}],\"finalCoeffs\":[{}],\"nonce\":{},\"periodicA\":[{}],\"periodicB\":[{}]",
+        dd, log_t, lb, nq, pow_bits, hx(&pb), hh(&[ptree.root()]), hh(&[ttree.root()]), hh(&[ctree.root()]), hx(&ood), hh(&fri_roots), hx(fin), nonce, hx(&pa), hx(&pbv));
+    let header_bytes = 32 * (5 + 2 + 2 * NC + 4 + fri_roots.len() + fin.len()) + 8 + 64;
+    let mut sizes = vec![];
+    for ci in 0..chunks { let (k0, k1) = (ci * nq / chunks, (ci + 1) * nq / chunks);
+        let idx = sorted_unique(qs[k0..k1].to_vec());
+        let mut tv = vec![]; let mut pv = vec![]; let mut cv = vec![];
+        for &u in &idx { let y = s.mul(wn.pow_u(u as u64)); let pts: Vec<F> = (0..8).map(|tt| y.mul(zf[tt])).collect();
+            const NO: usize = NC + 4; let ev: Vec<F> = (0..8 * NO).into_par_iter().map(|k| horner(aref[k % NO], pts[k / NO])).collect();
+            for tt in 0..8 { for c in 0..NW { tv.push(ev[tt * NO + c]); } for c in 0..NP { pv.push(ev[tt * NO + NW + c]); } for c in 0..4 { cv.push(ev[tt * NO + NC + c]); } } }
+        let tn = ttree.multiproof(&idx); let pn = ptree.multiproof(&idx); let cn = ctree.multiproof(&idx);
+        let mut fv = vec![]; let mut fnodes = vec![]; let mut cur_idx = idx.clone();
+        for i in 0..fri_trees.len() { let c = fri_layers[i].len() / FOLD; let lv = sorted_unique(cur_idx.iter().map(|j| j & (c - 1)).collect()); let lgc = c.trailing_zeros();
+            for &u in &lv { let mut known = 0u32; for &j in &cur_idx { if j & (c - 1) == u { known |= 1 << (j >> lgc); } }
+                let vals = leaf_vals(&[&fri_layers[i]], c, u); for tt in 0..FOLD { if (known >> tt) & 1 == 0 { fv.push(vals[tt]); } } }
+            fnodes.extend(fri_trees[i].multiproof(&lv)); cur_idx = lv; }
+        let body = format!("\"k0\":{},\"k1\":{},\"traceVals\":[{}],\"traceNodes\":[{}],\"preVals\":[{}],\"preNodes\":[{}],\"compVals\":[{}],\"compNodes\":[{}],\"friVals\":[{}],\"friNodes\":[{}]",
+            k0, k1, hx(&tv), hh(&tn), hx(&pv), hh(&pn), hx(&cv), hh(&cn), hx(&fv), hh(&fnodes));
+        let fname = if chunks == 1 { out.clone() } else { format!("{}.c{}.json", out.trim_end_matches(".json"), ci) };
+        std::fs::write(&fname, format!("{{{},{}}}", header, body)).unwrap();
+        sizes.push(header_bytes + 64 + 32 * (tv.len() + tn.len() + pv.len() + pn.len() + cv.len() + cn.len() + fv.len() + fnodes.len())); }
+    println!("{{\"logT\":{},\"blocks\":{},\"padded\":{},\"logBlowup\":{},\"Q\":{},\"pow\":{},\"cheat\":{},\"logC\":{},\"chunks\":{},\"h_low\":{},\"final_low\":{},\"proof_bytes\":{:?},\"prove_s\":{:.3},\"peak_rss_mb\":{}}}",
+        log_t, nblk, nb, lb, nq, pow_bits, cheat, dd, chunks, h_low, final_low, sizes, prove_s, rss_kb() / 1024);
+}

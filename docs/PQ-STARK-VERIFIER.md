@@ -764,3 +764,101 @@ for both profiles, and every proof was rejected by StarkVerifierW with revert "o
   the in-circuit inner transcript (Poseidon sponge -> query indices -> d bits) and the in-circuit DEEP/FRI arithmetic.
 - Poseidon security assumptions are as in section 15.
 - Everything here is local: anvil plus the brain prover. No live service was touched.
+
+
+## 20. M4 slice 5: the inner transcript in the circuit (query indices bound to the Merkle paths)
+
+Item 1 of this pass is done end to end: AIR, streamed GPU prover, Solidity verifier, real inner proofs, anvil, and tamper
+tests. Items 2 to 4 are written up at the end with labelled estimates; nothing in that part is measured.
+
+### Inner-proof change (Poseidon mode only)
+To let the circuit replay the inner transcript with the block types it already has, the Poseidon-mode inner transcript
+now absorbs field elements as a hash2 chain (h <- hash2(h, v), one permutation per element). This applies to the OOD
+values and the final FRI coefficients, and the nonce is hashed as a field element (u256). Keccak mode is unchanged.
+The inner prover and verifier in m3 both use it (tabs()/nb()), and the m3 wire test still passes (tests_failed=0).
+
+### What the circuit now proves (on top of section 19)
+- **Transcript replay:** the circuit computes HF from H0 (public seed; see below) through R0, R1, R2 (bound to the
+  public roots), every OOD value, every FRI root, every final coefficient and the nonce. HF is public and bound to the
+  output of the nonce block.
+- **Inner PoW:** HF < 2^(256-pow) is checked by a 2-bits-per-row decomposition in a 128-row range block.
+- **Query indices:** for every query k the circuit computes H_k = hash2(HF, k) (fork block, k fixed by the setup) and
+  decomposes H_k = lo + 2^D * hi with hi < 2^(251-D), where D = log2(inner leaf count). It then requires
+  ix = lo * (1 + 2^D + 2^2D), where ix accumulates d * 2^(tD+depth) over the direction bits of the main, aux and comp
+  paths. This holds only if all three paths use exactly the D-bit index the inner verifier derives.
+- **Odd widths:** an odd bit count (251-D is odd for D = 12, i.e. inner b64) is handled by a single-bit top row.
+- **Completeness caveat:** an honest H_k >= 2^251 cannot be decomposed this way. That happens with probability
+  about 2^-55 per query, and the prover would have to retry the inner proof.
+
+Columns. Witness (9): s0 s1 s2 a0 a1 d ix v acc. Setup (11): new abs path tr fork rng e0 e1 e2 e3 sv (sv holds the
+path weight, the fork's k, or the per-row bit mask of a range block). Periodic (6), as in section 19. Constraints: 28
+over x^T - 1, plus 5 at row 0 (s0 = H0, s1 = a0 = R0, s2 = 2, ix = 0). Max constraint degree 5T, H split in 4.
+pub = [R0, R1, R2, HF, H0]. The prover is fpl-stark-wire2 (m4/prover/src/wire2_main.rs), the verifier is
+StarkVerifierW2 (constructor also takes logC = D), and m3 writes the block list with --dump2.
+
+H0 is the inner transcript seed. It is a Mode-B hash of the public statement (the signatures' public data and the
+parameters). Here it is a public input. The bridge contract that consumes this proof must recompute it, or the next
+slice must move it in-circuit.
+
+### Tests (forge, StarkVerifierW2.t.sol): 24 of 24 pass
+These ran on the fixture (inner b64 Q1, D = 12, outer 2^17 rows, b16 Q16) and again with the real (b) b64 proof. The
+section 19 checks all carry over: wrong, swapped or stale roots, the setup root, every Merkle and FRI tamper,
+nonce, range, periodic data, and staged chunks. New in this slice, the verifier rejects:
+- a wrong HF or a wrong H0;
+- a verifier deployed with the wrong index width (logC + 1);
+- a proof where the prover **flipped one Merkle direction bit**, so the path no longer matches the transcript-derived
+  index;
+- a proof where the prover **changed one inner OOD value absorbed by the transcript**, so the chain no longer reaches HF;
+- a proof with a wrong opened leaf value.
+
+Full-size cheat proofs, proven with the real prover:
+- (b) b64 Q14 with one Merkle direction bit flipped: h_low=false, and StarkVerifierW2 rejects it ("ood").
+- The OOD-value tamper (the transcript chain no longer reaches HF) and the leaf-value tamper were proven and rejected at
+  fixture size. The planned full-size (a) cheat run was dropped to make room for the 3-chunk (a) run.
+
+### Measured on anvil, (b) b64 and (a) b64
+Outer PoW is 20. The inner proofs are Poseidon/logUp, 4 real signatures, inner b64 with Q14 / Q27, inner pow 20.
+Proving ran on the brain with FPL_GPU=1, with other workloads running alongside.
+
+| profile | config | inner blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | b64 Q14, 1 tx | 5,919 (8,192) | 2^20 | 125.0 (127.2) | 7.34 GB | 1 | 8,070,256 | 8,070,256 | 147,044 B (**over 128 KiB**) |
+| (b) conjectured | b64 Q14, 2 chunks | 5,919 (8,192) | 2^20 | 128.8 | 7.16 GB | 2 | 8,429,071 | 4,219,489 | 153,576 B (76,868 B) |
+| (a) provable | b64 Q27, 2 chunks | 11,184 (16,384) | 2^21 | 277.3 (285.5) | 14.55 GB | 2 | 16,154,624 | 8,370,984 | 289,576 B (150,180 B, **over 128 KiB**) |
+| (a) provable | b64 Q27, 3 chunks | 11,184 (16,384) | 2^21 | 272.3 (280.3) | 14.55 GB | 3 | 16,521,740 | 5,511,465 | 298,124 B (99,492 B) |
+
+All verify transactions had status 1. In both staged (a) runs, the Accepted event was emitted only by the last chunk.
+One-off deployment: the data contracts cost 2,710,031 and 2,707,115 gas, and StarkVerifierW2 about 3,523,700 gas.
+Section 19 at the same configs, for comparison: (b) b64 cost 6,684,326 gas with 117,156 B in 1 tx; (a) b64 cost
+13,906,904 gas with 242,828 B in 3 chunks. **(a) does not fit 2 chunks** (139,396 and 150,180 B), so 3 chunks is the
+measured answer for (a). The 2-chunk (b) run reports the prover's own timer only (it was not run under time).
+
+The fixture is 2^17 rows, b16 Q16. It costs 6,141,269 gas inside the EVM test (forge), with a proof of 142,984 B.
+
+Compared with section 19 at the same configs, the transcript and index layer adds about 230 blocks plus 2 blocks per
+query. The trace sizes stay the same (2^20 / 2^21). The width grows from 12 to 20 committed columns, and that is what
+drives the calldata increase.
+
+**(b) no longer fits one standard transaction.** At 147,044 B, (b) b64 Q14 is over the 128 KiB (131,072 B)
+transaction-size limit that common mempools enforce. Anvil accepted it because it has no such limit. The 2-chunk
+version is in the table. Ways to bring (b) back to 1 tx (not done here, so not measured):
+1. Fewer opened setup columns. Several flags could be merged into one value column with low-degree selectors.
+2. Moving the setup columns into the periodic/data-contract path. Today that is limited by the per-period size.
+3. A second, narrower recursion layer.
+
+### Items 2 to 4: not built in this pass (design and ESTIMATES only)
+- **Challenges in-circuit:** alpha, z, gamma and beta are hash2(h, k) branches off the transcript (fork blocks, already
+  supported). The inner from_hash masks the top bit. Switching the Poseidon-mode inner to use h2f (identity on
+  canonical output) avoids a decomposition. Estimate: about 2 + 2*ncol + nfolds fork blocks.
+- **DEEP + first fold per query:** sum over about 2*89 inner columns at 8 coset points, plus the D-bit power y = s*wn^j
+  from the same direction bits, plus fold8. ESTIMATE: about 1.5k multiply-add rows per query, with a new MAC row type
+  needing about 4 extra columns (accumulator, operand, selector, carry).
+- **FRI layers:** the inner FRI layer Merkle paths are not wired yet (only the three layer-0 trees are). ESTIMATE: about
+  40 blocks per query (leaf sponge plus path per layer), plus fold8 arithmetic.
+- **Ring/norm check at z:** evaluating the inner AIR constraints at z once per proof. ESTIMATE: a few thousand rows.
+- **Size ESTIMATE:** (a) b64 goes from about 11.1k to about 12.6k blocks and stays at 2^21. (b) b64 goes from about 5.9k
+  to about 6.6k blocks and stays at 2^20. Columns grow by about 4 to 6, so calldata per query grows by about 1 to 1.5 KB.
+  (a) should still fit 2 chunks only if the per-chunk size stays under 128 KiB; that is borderline, and 3 chunks is
+  the safe plan.
+- **Composition RAM (item 4):** not done. The 8T composition holds NC*8T values, which is now the biggest RAM term
+  (see the table).

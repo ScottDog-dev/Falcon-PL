@@ -21,3 +21,7 @@ path = "src/main.rs"
 [[bin]]
 name = "fpl-stark-wire"
 path = "src/wire_main.rs"
+
+[[bin]]
+name = "fpl-stark-wire2"
+path = "src/wire2_main.rs"
