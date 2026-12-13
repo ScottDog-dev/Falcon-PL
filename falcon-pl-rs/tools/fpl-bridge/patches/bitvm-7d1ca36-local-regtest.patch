@@ -683,10 +683,10 @@ index 0000000..e2a17b0
 +}
 diff --git a/bridge/examples/fpl_challenge.rs b/bridge/examples/fpl_challenge.rs
 new file mode 100644
-index 0000000..7d05e91
+index 0000000..e482db7
 --- /dev/null
 +++ b/bridge/examples/fpl_challenge.rs
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,330 @@
 +//! fpl_challenge: build + broadcast the BitVM2 Challenge for another operator's bad
 +//! kickoff, funded from THIS operator's own bitcoind wallet; optionally follow the
 +//! graph and broadcast Disprove / Disprove-chain (non-standard -> miner channels).
@@ -835,6 +835,14 @@ index 0000000..7d05e91
 +        .unwrap_or_default();
 +    if cfg.standard.is_empty() {
 +        cfg.standard.push(SubmitChannel::Esplora { url: esplora_url.clone() });
++    }
++    if cfg.nonstandard.is_empty() {
++        // A Disprove is ~956k WU (non-standard). With no non-standard channel it used to be
++        // built and never sent ("ok=false []"). Fall back to the configured esplora: a node with
++        // acceptnonstdtxn=1 (regtest, own signet/miner) takes it; a public node refuses it and
++        // the refusal is logged in the DISPROVE line instead of an empty attempt list.
++        eprintln!("WARNING: no non-standard submit channel configured; a Disprove will be sent via esplora {esplora_url} (needs a node with acceptnonstdtxn=1)");
++        cfg.nonstandard.push(SubmitChannel::Esplora { url: esplora_url.clone() });
 +    }
 +
 +    let mut g = match find_graph(&graphs, &confirm, &operator) {
@@ -2466,10 +2474,10 @@ index 0000000..943a550
 +}
 diff --git a/bridge/src/fpl_watcher.rs b/bridge/src/fpl_watcher.rs
 new file mode 100644
-index 0000000..cd35b24
+index 0000000..82beb11
 --- /dev/null
 +++ b/bridge/src/fpl_watcher.rs
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,402 @@
 +//! FPL patch (M3): permissionless challenger / disprover watcher.
 +//!
 +//! Needs no n-of-n key and no operator key: anyone running it with a small
@@ -2619,16 +2627,44 @@ index 0000000..cd35b24
 +    tx.weight().to_wu() <= 400_000
 +}
 +
++/// Channels for a tx, in order: standard-size txs try standard then nonstandard;
++/// oversize txs (e.g. a ~956k WU Disprove) go only to nonstandard.
++pub fn route(cfg: &SubmitConfig, standard_size: bool) -> Vec<&SubmitChannel> {
++    let mut chans: Vec<&SubmitChannel> = vec![];
++    if standard_size {
++        chans.extend(cfg.standard.iter());
++    }
++    chans.extend(cfg.nonstandard.iter());
++    chans
++}
++
++/// The attempt recorded when no configured channel can take the tx.
++pub fn no_channel_attempt(weight_wu: u64, standard_size: bool) -> SubmitAttempt {
++    let detail = if standard_size {
++        format!("NOT SENT: no submit channel configured (tx weight {weight_wu} WU)")
++    } else {
++        format!(
++            "NOT SENT: tx weight {weight_wu} WU is over the 400000 WU standard limit and no non-standard \
++             submit channel is configured; add a miner endpoint or a node with acceptnonstdtxn=1 \
++             under \"nonstandard\" in --submit / submit.json"
++        )
++    };
++    SubmitAttempt { channel: "none".into(), ok: false, detail }
++}
++
 +/// Route a tx: standard-size txs try `standard` then `nonstandard`;
 +/// oversize txs go only to `nonstandard`. Returns all attempts; success if
 +/// any channel accepted.
 +pub async fn submit(cfg: &SubmitConfig, tx: &Transaction) -> (bool, Vec<SubmitAttempt>) {
-+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
-+    let mut chans: Vec<&SubmitChannel> = vec![];
-+    if is_standard_size(tx) {
-+        chans.extend(cfg.standard.iter());
++    let standard = is_standard_size(tx);
++    let chans = route(cfg, standard);
++    if chans.is_empty() {
++        // Never a silent "ok=false []": say why nothing was sent.
++        let a = no_channel_attempt(tx.weight().to_wu(), standard);
++        eprintln!("FPL submit {}: {}", tx.compute_txid(), a.detail);
++        return (false, vec![a]);
 +    }
-+    chans.extend(cfg.nonstandard.iter());
++    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
 +    let mut attempts = vec![];
 +    for c in chans {
 +        let r = c.submit(&http, tx).await;
@@ -2815,6 +2851,33 @@ index 0000000..cd35b24
 +        assert_eq!(rpc_login(e.0, e.1, None, Some(ck.to_str().unwrap())).unwrap(), ("__cookie__".into(), "abc".into()));
 +        assert!(rpc_login(e.0, e.1, None, None).is_err());
 +        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++#[cfg(test)]
++mod fpl_submit_route_tests {
++    use super::{no_channel_attempt, route, SubmitChannel, SubmitConfig};
++    #[test]
++    fn oversize_tx_with_no_nonstandard_channel_is_reported_not_silent() {
++        let mut cfg = SubmitConfig::default();
++        cfg.standard.push(SubmitChannel::Esplora { url: "http://e".into() });
++        // A Disprove (~956k WU) never goes to standard channels.
++        assert!(route(&cfg, false).is_empty());
++        let a = no_channel_attempt(956_190, false);
++        assert!(!a.ok);
++        assert_eq!(a.channel, "none");
++        assert!(a.detail.contains("NOT SENT") && a.detail.contains("956190") && a.detail.contains("nonstandard"));
++        assert!(no_channel_attempt(1_000, true).detail.contains("NOT SENT"));
++    }
++    #[test]
++    fn route_order_standard_then_nonstandard() {
++        let mut cfg = SubmitConfig::default();
++        cfg.standard.push(SubmitChannel::Esplora { url: "http://s".into() });
++        cfg.nonstandard.push(SubmitChannel::Esplora { url: "http://n".into() });
++        let l: Vec<String> = route(&cfg, true).iter().map(|c| c.label()).collect();
++        assert_eq!(l, vec!["esplora:http://s".to_string(), "esplora:http://n".to_string()]);
++        let l: Vec<String> = route(&cfg, false).iter().map(|c| c.label()).collect();
++        assert_eq!(l, vec!["esplora:http://n".to_string()]);
 +    }
 +}
 diff --git a/bridge/src/graphs/base.rs b/bridge/src/graphs/base.rs

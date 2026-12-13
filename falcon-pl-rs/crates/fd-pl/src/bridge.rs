@@ -1730,8 +1730,22 @@ impl RailState {
     }
 
     /// Verify deposit proof against a known header; mark spent.
+    /// Test shorthand: verify_and_mint_on as the public testnet (2300).
+    #[cfg(test)]
     pub fn verify_and_mint(
         &mut self,
+        amount: u64,
+        proof: &BridgeProof,
+        confirm_tip: u64,
+        credit_to: Option<&str>,
+    ) -> Result<(), String> {
+        self.verify_and_mint_on(crate::NETWORK_ID_PUBLIC_TESTNET_2300, amount, proof, confirm_tip, credit_to)
+    }
+
+    /// network_id scopes network-specific deposit destinations (see verify_btc_proof).
+    pub fn verify_and_mint_on(
+        &mut self,
+        network_id: u32,
         amount: u64,
         proof: &BridgeProof,
         confirm_tip: u64,
@@ -1769,7 +1783,7 @@ impl RailState {
             ));
         }
         if self.is_btc() {
-            self.verify_btc_proof(amount, proof, &hdr, credit_to)?;
+            self.verify_btc_proof(network_id, amount, proof, &hdr, credit_to)?;
         } else if crate::evm_spv::is_evm_rail(&self.asset) {
             return Err("ETH/USDC mint is ETH LC only (use BridgeState::mint_evm_lc)".into());
         } else {
@@ -1836,6 +1850,7 @@ impl RailState {
 
     fn verify_btc_proof(
         &self,
+        network_id: u32,
         amount: u64,
         proof: &BridgeProof,
         hdr: &RailHeader,
@@ -1877,14 +1892,15 @@ impl RailState {
         if let Some(spk) = self.bitvm2_instance_spk.as_ref() {
             dest_spks.push(spk.clone());
         }
-        // Network 2300 BitVM2 instance (tb1p2xuek…). Overlay env is optional;
+        // Network 2300 BitVM2 instance (tb1p2xuek...). Overlay env is optional on 2300;
         // without this, packers treat instance peg-ins as "no output to watch"
-        // and the wallet times out on Claim FBTC.
-        const NETWORK_2300_BITVM2_INSTANCE_SPK: &str =
-            "512051b99b1a94717ff365ea891fe7fd3155acf11fd19b341865fd723d4fffdf2c5f";
-        if let Ok(spk) = btc_spv::hex_decode(NETWORK_2300_BITVM2_INSTANCE_SPK) {
-            if !dest_spks.iter().any(|s| s == &spk) {
-                dest_spks.push(spk);
+        // and the wallet times out on Claim FBTC. Only network 2300 accepts it: any other
+        // network must configure its own instance (BITVM2_INSTANCE_SPK overlay) or vault.
+        if network_id == crate::NETWORK_ID_PUBLIC_TESTNET_2300 {
+            if let Ok(spk) = btc_spv::hex_decode(NETWORK_2300_BITVM2_INSTANCE_SPK) {
+                if !dest_spks.iter().any(|s| s == &spk) {
+                    dest_spks.push(spk);
+                }
             }
         }
         if let Some(vp) = self.effective_vault_pub() {
@@ -2675,6 +2691,11 @@ impl RailState {
         None
     }
 }
+
+/// Network 2300 BitVM2 instance scriptPubKey (tb1p2xuek...). Accepted as a BTC mint
+/// destination on network 2300 only (verify_btc_proof).
+pub const NETWORK_2300_BITVM2_INSTANCE_SPK: &str =
+    "512051b99b1a94717ff365ea891fe7fd3155acf11fd19b341865fd723d4fffdf2c5f";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BridgeState {
@@ -3752,6 +3773,59 @@ mod tests {
         assert!(r
             .submit_header(RailHeader::fixture(1, "h1", "", "mr"))
             .is_err());
+    }
+
+    /// The hard-coded 2300 BitVM2 instance is a mint destination on network 2300 only.
+    #[test]
+    fn btc_2300_instance_spk_only_on_network_2300() {
+        let spk = btc_spv::hex_decode(NETWORK_2300_BITVM2_INSTANCE_SPK).unwrap();
+        let (raw_tx, tx) = btc_spv::test_deposit_tx(&spk, "bob", 50_000);
+        let hdr = btc_spv::mine_header(&"00".repeat(32), &tx.txid_display, 0x207fffff, 1_700_000_000)
+            .unwrap();
+        let mk = || {
+            let mut r = RailState::new(RAIL_BTC);
+            r.min_confirmations = 1;
+            r.submit_header(RailHeader {
+                height: 100,
+                hash: String::new(),
+                parent_hash: String::new(),
+                merkle_root: String::new(),
+                raw: hdr.raw_hex.clone(),
+            })
+            .unwrap();
+            r
+        };
+        let proof = |r: &RailState| BridgeProof {
+            external_txid: tx.txid_display.clone(),
+            block_hash: hdr.hash_display.clone(),
+            height: 100,
+            merkle_path: vec![],
+            merkle_index: 0,
+            lock_id: r.lock_id.clone(),
+            parent_hash: String::new(),
+            merkle_root: hdr.merkle_display.clone(),
+            external_to: String::new(),
+            raw_tx: btc_spv::hex_encode(&raw_tx),
+        };
+        // Other networks with no instance/vault configured: refused, nothing minted.
+        for net in [2200u32, 2399] {
+            let mut r = mk();
+            let p = proof(&r);
+            let err = r.verify_and_mint_on(net, 50_000, &p, 100, Some("bob")).unwrap_err();
+            assert!(err.contains("vault identity not set"), "net {net}: {err}");
+            assert_eq!(r.total_minted, 0);
+        }
+        // Another network that configures its own instance mints to it, not to the 2300 one.
+        let mut r = mk();
+        r.bitvm2_instance_spk = Some(btc_spv::hex_decode(btc_spv::TESTNET_WATCH_SPK).unwrap());
+        let p = proof(&r);
+        let err = r.verify_and_mint_on(2399, 50_000, &p, 100, Some("bob")).unwrap_err();
+        assert!(err.contains("watch script"), "{err}");
+        // Network 2300 keeps accepting it.
+        let mut r = mk();
+        let p = proof(&r);
+        r.verify_and_mint_on(crate::NETWORK_ID_PUBLIC_TESTNET_2300, 50_000, &p, 100, Some("bob")).unwrap();
+        assert_eq!(r.total_minted, 50_000);
     }
 
     #[test]
