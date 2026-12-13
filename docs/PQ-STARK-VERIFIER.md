@@ -1149,3 +1149,11 @@ The honest runs ran one at a time, with no other jobs of mine on the brain. The 
 - Full size: the honest, staged, tampered, binding, challenge, public-root and inner-fin tests pass, 24/24 on the (b)
   chunks and 23/23 on each (a) chunk.
 
+- Full-size prover cheats. Both ran only after the honest runs had finished.
+  - (b): `--cheat 7` (wrong iz hint), 2 chunks. The prover reported h_low=false, and the verifier rejected both chunks.
+  - (a): `--cheat 8` (wrong kappa hint), 3 chunks. The prover reported h_low=false, and the verifier rejected all 3 chunks.
+
+**Next: C.** Accumulate S_t (the leaf values weighted by powers of G) and C_t in the leaf absorb blocks. The inner leaf
+layout will need padding so that each point's values start at an even position. Then check
+e = sum over t of kappa_t·v_t == fin(y^8) per query, where v_t comes from S_t, C_t, iz_t, igz_t and the per-proof
+constants Kz, Kg, Kc.
