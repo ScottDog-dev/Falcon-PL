@@ -1051,3 +1051,50 @@ with the fixed binary.
 - The full-size (a) prover cheat with a wrong fin (`--cheat 6`) was stopped by PID to leave time for the honest (a) run,
   so it was **not** measured. Wrong-fin is covered at full size by the public-fin tamper above, and at fixture size by
   the prover cheat.
+
+## 24. M4 slice 8: packing the setup columns (17 -> 12), measured
+
+This pass chose packing before B, because (a) had only 9,756 B of headroom under 128 KiB per transaction. B (inverse and
+kappa hints) is **not** in this pass.
+
+**What was packed (12 setup columns, down from 17; witness unchanged at 11):**
+- **e0, e1, e2, e3 -> one column EB.**
+  - The path-end root binding becomes last·path·eb·(s0 - Q(eb)). Q interpolates R0, R1, R2 at eb = 1, 2, 3, and eb = 0
+    means no binding. The constraint degree is last + 4, the same bound as before.
+  - The transcript checks that used e1, e2 (blocks 1 and 2 absorb R1, R2) and e3 (the nonce block ends at HF) are now 3
+    fixed-row bindings. Block 0 was already bound by the row-0 boundary constraint.
+- **YR -> NEW.** y and y^8 are now accumulated on the comp-tree path, the last of the three trees, so the reset can use
+  the existing NEW flag (every leaf start). The prefix blocks carry the last query's y, so the wrap-around row stays
+  consistent.
+- **Z0 folded into HS and FN.**
+  - HS = 2 on the first Horner row makes that step AC' = FP, with no zero start needed.
+  - FN = 2 on the first fin block makes that step AC' = a0.
+  - Both constraints stay at degree <= 4 (+ last).
+- The bytes opened per query drop by 5 x 8 x 32 = 1,280 B. The ood vector drops from 60 to 50 values. There are now 18
+  bindings.
+
+**Measured on anvil.** All runs used 4 real signatures, inner b64, pow 20, outer pow 20, on the brain with FPL_GPU=1.
+The honest runs ran one at a time with nothing else of mine on the brain (cheat jobs ran only after both honest runs), so
+the prove times are clean wall-clock.
+
+| profile | config | inner blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | b64 Q14, 2 chunks | 5,936 (8,192) | 2^20 | 139.5 (141.8) | 8.37 GB | 2 | 9,922,212 | 4,971,139 | 169,384 B (84,772 B) |
+| (a) provable | b64 Q27, 3 chunks | 11,214 (16,384) | 2^21 | 312.4 (321.1) | 16.46 GB | 3 | 19,060,288 | 6,358,993 | 328,428 B (109,732 B) |
+
+- Against section 23, (b) costs -803,912 gas (-7.5%) and -18,112 B of calldata.
+- Against section 23, (a) costs -1,563,934 gas (-7.6%) and -34,656 B of calldata. The largest (a) transaction is now
+  109,732 B, which leaves **21,340 B of headroom** under 128 KiB for C (up from 9,756 B).
+- Every verify transaction had status 1, and only the last (a) chunk emitted Accepted.
+- Deploying the verifier costs 5,531,759 gas (+3 bindings in storage).
+- (b) in 1 tx: not attempted. The two chunks total 169,384 B, and a single transaction saves only the second header and
+  the shared Merkle nodes. By that arithmetic (an estimate, not measured), 1 tx would still be well over 131,072 B, so
+  (b) stays at 2 tx.
+- The slice 7 (b) prove time (420.8 s) was measured under load. The clean 139.5 s here is not a like-for-like speed-up.
+
+**Tamper tests (forge, 36).**
+- 36/36 pass on the regenerated 2^17 fixture. testTamperedSetupOodRejected now tampers sv at z (index 18 in the new
+  layout), because index 19 (WW at z) only enters DEEP; that tamper is still rejected, just by a later check.
+- Full size, on the (b) chunks: the honest, staged, tampered, binding, challenge, public-root and inner-fin tests pass
+  (24/24).
+- Full size, on each of the 3 (a) chunks: the same set passes (23/23 per chunk).

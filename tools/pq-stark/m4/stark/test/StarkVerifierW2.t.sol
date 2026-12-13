@@ -21,7 +21,7 @@ contract LoaderW2 is Test {
         uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
         for (uint256 i = 0; i < 10; i++) p.pub[i] = pub[i];
-        for (uint256 i = 0; i < 60; i++) p.ood[i] = ood[i];
+        for (uint256 i = 0; i < 50; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
         rootPre = vm.parseJsonBytes32(j, ".rootPre");
@@ -76,7 +76,7 @@ contract StarkVerifierW2Test is LoaderW2 {
         vm.expectRevert(bytes("ood")); v.verify(p);
     }
     function testTamperedSetupOodRejected() public {
-        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.ood[19] ^= 1;
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.ood[18] ^= 1; // sv at z (slice 8 layout)
         vm.expectRevert(bytes("ood")); v.verify(p);
     }
     function testTamperedTraceValueRejected() public {
