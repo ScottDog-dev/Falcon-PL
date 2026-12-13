@@ -211,6 +211,8 @@ fn main() {
         let air = mk("logup", sigs.clone()); let t0 = Instant::now(); let (p, dok) = prove(air.as_ref(), lb, nq, pw); let tp = t0.elapsed().as_secs_f64();
         let ok = verify(air.as_ref(), &p).is_ok(); let roots = [poseidon::h2f(&p.roots[0]), poseidon::h2f(&p.roots[1]), poseidon::h2f(&p.roots[2])];
         let lay = wire::layout(&p); let t1 = Instant::now(); let bl = wire::blocks(&p); let (tr, nb) = wire::trace(&bl, &roots); let tt = t1.elapsed().as_secs_f64();
+        if let Some(i) = args.iter().position(|a| a == "--dump") { let mut o = format!("R {} {} {}\n", roots[0].hex(), roots[1].hex(), roots[2].hex());
+            for b in &bl { o.push_str(&format!("{} {} {} {}\n", b.op, b.end.unwrap_or(9), b.a[0].hex(), b.a[1].hex())); } std::fs::write(&args[i + 1], o).unwrap(); }
         let t2 = Instant::now(); let bad = wire::check(&tr, &roots, &lay); let tc = t2.elapsed().as_secs_f64();
         let mut fails = 0; let mut t = |name: &str, okk: bool| { if !okk { fails += 1; } println!("{} {name}", if okk { "PASS" } else { "FAIL" }); };
         t(&format!("inner proof (Poseidon, logUp, 4 real sigs) verifies: {ok} deg_ok={dok}"), ok && dok);

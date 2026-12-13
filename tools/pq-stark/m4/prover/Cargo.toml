@@ -13,3 +13,11 @@ codegen-units = 1
 lto = "thin"
 
 [workspace]
+
+[[bin]]
+name = "fpl-stark-pos"
+path = "src/main.rs"
+
+[[bin]]
+name = "fpl-stark-wire"
+path = "src/wire_main.rs"

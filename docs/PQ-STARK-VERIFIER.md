@@ -672,3 +672,95 @@ ESTIMATE (not measured), based on the 16-17 measurements at the same rows:
 - about +35-60% verify gas;
 - (b) b64 Q14 at 2^20 would be about 6-7M gas, likely still 1 tx;
 - (a) would be 3 txs at b32, or 2 at b64.
+
+
+## 19. M4 slice 4: the wired outer circuit, proven and verified on anvil
+
+This slice puts the 15-column wiring circuit from section 18 into the streamed GPU prover and an on-chain verifier
+(StarkVerifierW). It is proven over real Poseidon-mode ring/norm inner proofs (4 real signatures) and measured on a local
+anvil for all four configurations. Draft only. Local only. Not audited.
+
+### What the circuit proves
+
+Each 128-row block is one Poseidon permutation: 91 rounds, idle rows 91 to 126, and the hand-off at row 127. The blocks
+are chained into the inner verifier's Merkle work: the leaf sponges over every opened leaf, then the authentication path
+of every query in all three inner trees. Each path's last output must equal the matching inner commitment root.
+
+The section 18 trace had 15 columns. Here they are split by who chooses them:
+
+| group | columns | committed where |
+|---|---|---|
+| witness (prover) | s0 s1 s2 a0 a1 d (d = Merkle direction bit) | trace tree, root in the proof |
+| setup (fixed by the inner proof's shape) | new abs path e0 e1 e2 | setup tree; **its root is an immutable of the verifier contract** (rootPre), so the prover cannot change the layout |
+| periodic (fixed) | rk0..2 full act last (idle = 1 - act - last) | two coefficient data contracts (12,289 B each, under the code-size limit) |
+| public | R0 R1 R2 = inner roots (pub[0..2]) | in the transcript |
+
+The ml/mr flag pair from section 18 became path·(1-d) and path·d, so there are 6 committed witness columns.
+
+Constraints (degree < 5T; H is split in 4):
+- over x^T - 1 (14 constraints): Poseidon round (3), idle copy (3), block-constant a0 a1 d (3), d boolean (1), hand-off by
+  the next block's op (3: new s'=(a0',a1',0); absorb s'=s+(a0',a1',0); path d'=0 -> (s0,a0',2), d'=1 -> (a0',s0,2)),
+  and root binding last·(e0(s0-R0)+e1(s0-R1)+e2(s0-R2)) (1);
+- over x - 1 (3 constraints): row 0 is a fresh sponge, s = (a0, a1, 0).
+
+The transcript is keccak(logT, R0, R1, R2, rootPre, rootTrace), followed by 17 alphas, z, 28 OOD values (12 columns
+at z and g·z, plus H0..H3), 28 gammas, then FRI as in V4. DEEP covers all 12 committed columns and both setup and
+witness leaves are opened per query. The verifier checks two Merkle multiproofs at layer 0 plus the composition tree.
+
+Prover: tools/pq-stark/m4/prover/src/wire_main.rs (binary fpl-stark-wire). It reads the block list that
+fpl-stark-m3 wire ... --dump <file> writes from a real inner proof, then uses the same streamed coset-by-coset LDE as
+section 17, with GPU NTTs (FPL_GPU=1, libfplgpu.so loaded; checked in /proc/<pid>/maps during the run).
+
+### Tests (forge, StarkVerifierW.t.sol): 19 of 19 pass, on the fixture and on every real proof below
+
+On the fixture (inner b16 Q1, 400 blocks, outer 2^16 rows, b16 Q16) and again with STARK_PROOF pointed at each real
+proof file, the verifier:
+- accepts the honest proof;
+- rejects a wrong public root, swapped public roots, a wrong setup root (verifier deployed with rootPre xor 1), tampered
+  OOD values (witness and setup columns), tampered trace, setup and composition values and nodes, tampered FRI values and
+  nodes, a bad PoW nonce, a partial range sent as full, wrong periodic data, and a tampered staged chunk;
+- rejects an invalid-wiring proof, where the prover wired a wrong opened leaf value. The chain no longer reaches the
+  public root, so the composition is not low-degree (h_low=false) and verification reverts;
+- accepts a staged submit: 2 chunks complete the session and 1 chunk alone does not.
+
+The same invalid-wiring tamper was also proven and rejected at full size: see "Real-size cheat proofs" below.
+
+### Measured: anvil gas, transactions, calldata, prove time and RAM (both profiles)
+
+Outer proof PoW 20 in every row. Inner proofs: Poseidon mode, logUp, 4 real signatures, with the same profile as the
+outer proof. Proving ran on beartec-brain (Ryzen AI MAX+ 395, Radeon 8060S, ROCm) with FPL_GPU=1 and other workloads
+running alongside. Gas is the receipt gasUsed on a local anvil (cancun). Calldata is the transaction input size.
+
+| profile | config | inner blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured, 1 tx | b32 Q16 | 6,400 (8,192) | 2^20 | 44.6 (46.2) | 4.35 GB | 1 | 7,427,224 | 7,427,224 | 127,588 B |
+| (b) conjectured, 1 tx | b64 Q14 | 5,642 (8,192) | 2^20 | 83.7 (85.2) | 4.86 GB | 1 | 6,684,326 | 6,684,326 | 117,156 B |
+| (a) provable, staged | b32 Q32 | 12,800 (16,384) | 2^21 | 97.4 (103.7) | 8.57 GB | 3 | 16,047,930 | 5,495,365 | 276,524 B (94,564 B) |
+| (a) provable, staged | b64 Q27 | 10,881 (16,384) | 2^21 | 180.7 (186.1) | 9.60 GB | 3 | 13,906,904 | 4,658,662 | 242,828 B (81,220 B) |
+
+All verify transactions had status 1. In the staged runs, the Accepted event was emitted only by the last chunk
+(checked from the a64 receipts). One-off deployment cost: the two periodic data contracts cost 2,710,031 and 2,707,115 gas,
+and the verifier about 3,168,200 gas. Fixture (2^16 rows, b16 Q16): 1 tx 6,300,770 gas, 106,596 B; or 2 chunks
+3,332,476 + 3,293,187 gas.
+
+Notes:
+- (b) b32 Q16 is 127,588 B, which is 97% of the 128 KiB (131,072 B) transaction-size limit that common mempools enforce.
+  It fits, but with almost no headroom. (b) b64 Q14 has about 14 KB of headroom.
+- In profile (a), b64 Q27 would also fit in 2 transactions (about 121 KB each). We used 3 here.
+- Prover RAM is now led by the 8T composition pass, which holds 12 columns × 8T values. Streaming it the same way as the
+  LDE is the obvious next cut.
+
+### Real-size cheat proofs
+The tamper adds 1 to the opened value in block 5 (a leaf-sponge input). It was proven with the real prover at full size
+for both profiles, and every proof was rejected by StarkVerifierW with revert "ood". The quotient is not low-degree
+(h_low=false), so the committed H0..H3 do not match the constraint value at z:
+- (b) b32 Q16, 2^20 rows: 1 tx proof, 127,560 B. Rejected ("ood").
+- (a) b64 Q27, 2^21 rows: 3 chunks (80,072 / 79,336 / 79,816 B). Each chunk was rejected on its own ("ood").
+
+### What this does NOT prove yet (honest gaps)
+- The opened inner leaf values and the direction bits d are free witnesses. The circuit proves that they hash and chain
+  to the public inner roots, but it does not yet tie d to the query indices derived from the inner transcript, and it
+  does not run the inner DEEP/FRI arithmetic or the ring/norm AIR check over those values. That is the next slice:
+  the in-circuit inner transcript (Poseidon sponge -> query indices -> d bits) and the in-circuit DEEP/FRI arithmetic.
+- Poseidon security assumptions are as in section 15.
+- Everything here is local: anvil plus the brain prover. No live service was touched.

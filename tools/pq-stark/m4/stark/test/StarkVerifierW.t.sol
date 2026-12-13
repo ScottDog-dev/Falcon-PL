@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.25;
+import {Test, console} from "forge-std/Test.sol";
+import {StarkVerifierW} from "../src/StarkVerifierW.sol";
+
+contract LoaderW is Test {
+    uint256 internal constant PP = 0x800000000000011000000000000000000000000000000000000000000000001;
+    uint256[] internal perCoA;
+    uint256[] internal perCoB;
+    bytes32 internal rootPre;
+    function _deployPer(uint256[] memory co) internal returns (address a) {
+        bytes memory code = abi.encodePacked(hex"61300180600c6000396000f300", co);
+        assembly { a := create(0, add(code, 32), mload(code)) }
+        require(a != address(0), "per deploy");
+    }
+    function _load(string memory f) internal returns (StarkVerifierW.Proof memory p, uint256[4] memory prm) {
+        string memory j = vm.readFile(f);
+        uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
+        uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
+        for (uint256 i = 0; i < 3; i++) p.pub[i] = pub[i];
+        for (uint256 i = 0; i < 28; i++) p.ood[i] = ood[i];
+        perCoA = vm.parseJsonUintArray(j, ".periodicA");
+        perCoB = vm.parseJsonUintArray(j, ".periodicB");
+        rootPre = vm.parseJsonBytes32(j, ".rootPre");
+        p.rootTrace = vm.parseJsonBytes32(j, ".rootTrace");
+        p.rootComp = vm.parseJsonBytes32(j, ".rootComp");
+        p.friRoots = vm.parseJsonBytes32Array(j, ".friRoots");
+        p.finalCoeffs = vm.parseJsonUintArray(j, ".finalCoeffs");
+        p.nonce = uint64(vm.parseJsonUint(j, ".nonce"));
+        p.k0 = vm.parseJsonUint(j, ".k0"); p.k1 = vm.parseJsonUint(j, ".k1");
+        p.traceVals = vm.parseJsonUintArray(j, ".traceVals");
+        p.traceNodes = vm.parseJsonBytes32Array(j, ".traceNodes");
+        p.preVals = vm.parseJsonUintArray(j, ".preVals");
+        p.preNodes = vm.parseJsonBytes32Array(j, ".preNodes");
+        p.compVals = vm.parseJsonUintArray(j, ".compVals");
+        p.compNodes = vm.parseJsonBytes32Array(j, ".compNodes");
+        p.friVals = vm.parseJsonUintArray(j, ".friVals");
+        p.friNodes = vm.parseJsonBytes32Array(j, ".friNodes");
+        prm = [vm.parseJsonUint(j, ".logT"), vm.parseJsonUint(j, ".logBlowup"), vm.parseJsonUint(j, ".nQueries"), vm.parseJsonUint(j, ".powBits")];
+    }
+    function _deploy(uint256[4] memory prm) internal returns (StarkVerifierW) {
+        return new StarkVerifierW(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre);
+    }
+}
+
+contract StarkVerifierWTest is LoaderW {
+    function _f() internal view returns (string memory) { return vm.envOr("STARK_PROOF", string("proofs/w.json")); }
+    function _s() internal returns (StarkVerifierW v, StarkVerifierW.Proof memory p) { uint256[4] memory prm; (p, prm) = _load(_f()); v = _deploy(prm); }
+
+    function testHonestProofVerifies() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s();
+        uint256 g = gasleft(); v.verify(p); console.log("verify gas (in-EVM)", g - gasleft());
+    }
+    function testWrongPublicRootRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.pub[1] = addmod(p.pub[1], 1, PP);
+        vm.expectRevert(); v.verify(p);
+    }
+    function testSwappedPublicRootsRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); (p.pub[0], p.pub[2]) = (p.pub[2], p.pub[0]);
+        vm.expectRevert(); v.verify(p);
+    }
+    function testWrongSetupRootRejected() public {
+        uint256[4] memory prm; StarkVerifierW.Proof memory p; (p, prm) = _load(_f());
+        StarkVerifierW v = new StarkVerifierW(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), bytes32(uint256(rootPre) ^ 1));
+        vm.expectRevert(); v.verify(p);
+    }
+    function testTamperedOodRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.ood[0] ^= 1;
+        vm.expectRevert(bytes("ood")); v.verify(p);
+    }
+    function testTamperedSetupOodRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.ood[9] ^= 1;
+        vm.expectRevert(bytes("ood")); v.verify(p);
+    }
+    function testTamperedTraceValueRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.traceVals[5] ^= 1;
+        vm.expectRevert(bytes("merkle trace")); v.verify(p);
+    }
+    function testTamperedTraceNodeRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.traceNodes[3] = bytes32(uint256(p.traceNodes[3]) ^ 1);
+        vm.expectRevert(bytes("merkle trace")); v.verify(p);
+    }
+    function testTamperedSetupValueRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.preVals[7] ^= 1;
+        vm.expectRevert(bytes("merkle pre")); v.verify(p);
+    }
+    function testTamperedSetupNodeRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.preNodes[2] = bytes32(uint256(p.preNodes[2]) ^ 1);
+        vm.expectRevert(bytes("merkle pre")); v.verify(p);
+    }
+    function testTamperedCompValueRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.compVals[3] ^= 1;
+        vm.expectRevert(bytes("merkle comp")); v.verify(p);
+    }
+    function testTamperedFriValueRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.friVals[2] ^= 1;
+        vm.expectRevert(); v.verify(p);
+    }
+    function testTamperedFriNodeRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.friNodes[1] = bytes32(uint256(p.friNodes[1]) ^ 1);
+        vm.expectRevert(bytes("merkle fri")); v.verify(p);
+    }
+    function testBadNonceRejected() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.nonce += 1;
+        vm.expectRevert(); v.verify(p);
+    }
+    function testPartialRangeNotAcceptedAsFull() public {
+        (StarkVerifierW v, StarkVerifierW.Proof memory p) = _s(); p.k1 = p.k1 - 1;
+        vm.expectRevert(); v.verifyTx(p);
+    }
+    /// prover wired a wrong opened leaf value (chain no longer reaches the public root): must be rejected
+    function testInvalidWiringRejected() public {
+        uint256[4] memory prm; StarkVerifierW.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT", string("proofs/wc.json"))); StarkVerifierW v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+    function testStagedChunksAccept() public {
+        uint256[4] memory prm; StarkVerifierW.Proof memory p0; StarkVerifierW.Proof memory p1;
+        (p0, prm) = _load(vm.envOr("STARK_CHUNK0", string("proofs/wk.c0.json")));
+        (p1, prm) = _load(vm.envOr("STARK_CHUNK1", string("proofs/wk.c1.json")));
+        StarkVerifierW v = _deploy(prm);
+        bytes32 h = v.verify(p0);
+        v.submitChunk(p0);
+        assertFalse(v.accepted(h));
+        v.submitChunk(p1);
+        assertTrue(v.accepted(h));
+    }
+    function testStagedTamperedChunkRejected() public {
+        uint256[4] memory prm; StarkVerifierW.Proof memory p1;
+        (p1, prm) = _load(vm.envOr("STARK_CHUNK1", string("proofs/wk.c1.json")));
+        StarkVerifierW v = _deploy(prm);
+        p1.preVals[0] ^= 1;
+        vm.expectRevert(); v.submitChunk(p1);
+    }
+    function testWrongPeriodicDataRejected() public {
+        uint256[4] memory prm; StarkVerifierW.Proof memory p; (p, prm) = _load(_f());
+        perCoB[300] = addmod(perCoB[300], 1, PP);
+        StarkVerifierW v = _deploy(prm);
+        vm.expectRevert(bytes("ood")); v.verify(p);
+    }
+}
