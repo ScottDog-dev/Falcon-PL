@@ -1277,7 +1277,10 @@ The honest runs ran one at a time, with no other jobs of mine on the brain. The 
   - **Tampered EA at z.** Reverts with "ood".
   - All the earlier prover cheats (1..10, including a wrong fin with `--cheat 6`) report h_low=false and are rejected.
 - Full size: 43/43 pass with the (b) chunks loaded as the main and staged proofs, and 43/43 with each of the 3 (a) chunks as the main proof.
-- Full-size prover cheats: see the next commit.
+- Full-size prover cheats, run only after both honest runs had finished:
+  - (b): wrong leaf value with a valid Merkle path (inner FPL_CHEAT_LEAF=1), 2 chunks. The prover reported h_low=false, and the verifier rejected both chunks.
+  - (a): the wrong-fin cheat (--cheat 6) was started but stopped by exact PID before it finished, for time (the brain was under external
+    memory pressure). The wrong fin was rejected on the small fixture only.
 
 **What remains: the ring/norm gate block and its copy argument.** The outer circuit now checks that the inner FRI and DEEP
 openings are consistent with the inner commitments and the inner final polynomial. It does NOT yet check the inner AIR itself
