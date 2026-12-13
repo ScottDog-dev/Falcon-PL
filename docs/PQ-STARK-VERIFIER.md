@@ -21,13 +21,13 @@ Goal: replace the four Groth16/BN254 header proofs (1,609,061 gas per header tod
 |---|---|---|---|
 | Verify RISC Zero's succinct receipt directly | No. The seal is 222,668 B (measured), above the 128 KB tx-size limit. The receipt uses BabyBear with a degree-4 extension and Poseidon2 Merkle hashing, which is expensive on the EVM. | 1,281.6 s, ~9.6 GB (measured, pass 2) | rejected |
 | Small-field STARK (Plonky3 / Stwo), Keccak commitments | likely, but every field operation in the verifier is a degree-4 extension operation (~16 mulmods) | fast on CPU (32-bit fields) | **fallback**, if M3 misses the prove-time target |
-| **Custom AIR over the Stark252 field (p = 2^251 + 17·2^192 + 1) with Keccak-256 Merkle and FRI** | yes (M1 measurements below) | 256-bit field arithmetic: slower per operation than small fields, but each operation is a single EVM \`mulmod\`, with no extension field and no hash change | **chosen** |
+| **Custom AIR over the Stark252 field (p = 2^251 + 17·2^192 + 1) with Keccak-256 Merkle and FRI** | yes (M1 measurements below) | 256-bit field arithmetic: slower per operation than small fields, but each operation is a single EVM `mulmod`, with no extension field and no hash change | **chosen** |
 
 Why Stark252 and Keccak:
-- Field elements fit one EVM word, and \`mulmod\` / \`addmod\` are native.
+- Field elements fit one EVM word, and `mulmod` / `addmod` are native.
 - The field has a 2-adicity of 192, so any FFT size we need is available.
 - At 251 bits it is large enough that FRI needs no extension field.
-- Keccak-256 is the cheapest hash on the EVM (opcode \`KECCAK256\`). It is also the hash inside Falcon's SHAKE256, so one Keccak-f AIR component serves both jobs.
+- Keccak-256 is the cheapest hash on the EVM (opcode `KECCAK256`). It is also the hash inside Falcon's SHAKE256, so one Keccak-f AIR component serves both jobs.
 - This is the same field and hash family as StarkWare's Stone/StarkEx verifiers. That track record helps the audit.
 
 The statement (the M3 AIR) is roughly:
@@ -70,12 +70,12 @@ M1 parameters: blowup 16 (rate ρ = 1/16), fold factor 8, **20 queries**, and **
 
 ## 6. M1: FRI + Merkle verifier, built and measured
 
-Files are under \`tools/pq-stark/\`:
-- \`prover/fri_prove.py\`: reference FRI prover, pure Python.
-- \`fri/src/FriVerifier.sol\`: generated from \`fri/FriVerifier.tmpl.sol\` by \`fri/gen.py\`.
-- \`fri/test/FriVerifier.t.sol\`: tests.
-- \`fri/script/SendFri.s.sol\`: anvil transaction.
-- \`fri/proofs/\`: a 2^16 honest proof and a cheating proof.
+Files are under `tools/pq-stark/`:
+- `prover/fri_prove.py`: reference FRI prover, pure Python.
+- `fri/src/FriVerifier.sol`: generated from `fri/FriVerifier.tmpl.sol` by `fri/gen.py`.
+- `fri/test/FriVerifier.t.sol`: tests.
+- `fri/script/SendFri.s.sol`: anvil transaction.
+- `fri/proofs/`: a 2^16 honest proof and a cheating proof.
 
 What the verifier checks:
 - the Fiat-Shamir transcript (roots → betas → final polynomial → proof-of-work nonce → query indices);
@@ -88,14 +88,14 @@ All security parameters are fixed at deployment (immutables), so the prover cann
 **Tests:** 7 of 7 passed at 2^16, 2^18 and 2^20.
 - The honest proof verifies.
 - These are all rejected:
-  - a tampered opened value (\`merkle\`);
-  - a tampered path node (\`merkle\`);
+  - a tampered opened value (`merkle`);
+  - a tampered path node (`merkle`);
   - a tampered root;
   - a tampered final coefficient;
   - a wrong proof-of-work nonce;
-  - **a polynomial 4× over the degree bound, committed honestly** (\`final\`). This is the real soundness test.
+  - **a polynomial 4× over the degree bound, committed honestly** (`final`). This is the real soundness test.
 
-**Measured** on the brain: local anvil (\`--hardfork prague\`), solc 0.8.25 via-IR, Merkle path and fold in inline assembly.
+**Measured** on the brain: local anvil (`--hardfork prague`), solc 0.8.25 via-IR, Merkle path and fold in inline assembly.
 
 | Domain N0 (degree bound D) | FRI layers | Proof bytes | Calldata bytes | anvil tx gasUsed | In-EVM verify gas (forge) | EIP-7623 floor | Python prover |
 |---|---|---|---|---|---|---|---|
@@ -117,7 +117,7 @@ All security parameters are fixed at deployment (immutables), so the prover cann
 
 **Targets:** a few minutes or less on CPU, and at most 16 GB.
 
-The heavy kernels of any STARK prover are the low-degree extension (NTT) and Merkle hashing. Both were measured on the brain in the same C++/HIP file (\`tools/pq-stark/gpu/gpu_trial.hip\`): Stark252 Montgomery NTT and Keccak-256 Merkle, CPU (OpenMP, 32 threads) versus the GPU (Radeon 8060S, gfx1151, ROCm 7.2.4 HIP). GPU and CPU outputs matched byte-for-byte at every size, and Keccak was checked against a known answer.
+The heavy kernels of any STARK prover are the low-degree extension (NTT) and Merkle hashing. Both were measured on the brain in the same C++/HIP file (`tools/pq-stark/gpu/gpu_trial.hip`): Stark252 Montgomery NTT and Keccak-256 Merkle, CPU (OpenMP, 32 threads) versus the GPU (Radeon 8060S, gfx1151, ROCm 7.2.4 HIP). GPU and CPU outputs matched byte-for-byte at every size, and Keccak was checked against a known answer.
 
 | Size | CPU NTT | GPU NTT | CPU Merkle | GPU Merkle | Upload / download |
 |---|---|---|---|---|---|
@@ -140,7 +140,7 @@ GPU backend survey (checked 13 Dec 2026):
 | RISC Zero | CUDA, Metal | none official (a third-party fork has an AMD branch; not tried) |
 | SP1 | CUDA | no |
 | Stwo | CPU SIMD; GPU via ICICLE-Stwo or Nethermind stwo-gpu, both CUDA | no |
-| Plonky3 | CPU SIMD; ICICLE \`air-icicle\` (CUDA) | no |
+| Plonky3 | CPU SIMD; ICICLE `air-icicle` (CUDA) | no |
 | ICICLE | CUDA, Metal, and a listed Vulkan backend (backend binaries are distributed separately) | Vulkan in principle; not tried |
 | Our own HIP kernels (this PR) | ROCm/HIP | **ran on gfx1151** |
 
@@ -149,7 +149,7 @@ The trial used the existing ROCm install. It did not change Ollama or its config
 ## 8. One transaction or several?
 
 The design target is **one transaction**. If the full STARK lands above ~100 KB or ~14M gas, the fallback is StarkEx-style splitting:
-- Merkle and FRI-layer "facts" are registered in earlier transactions (each stores \`keccak(fact)\`).
+- Merkle and FRI-layer "facts" are registered in earlier transactions (each stores `keccak(fact)`).
 - The header transaction then checks the remaining queries against those stored facts.
 
 That costs extra storage writes and a multi-block submit, so it is a fallback only.
@@ -164,7 +164,7 @@ That costs extra storage writes and a multi-block submit, so it is a fallback on
    - Measured end-to-end gas and calldata on anvil.
    - **1.5–2.5 weeks.**
 3. **M3: Falcon AIR (4-of-6 Falcon-512).** The Keccak-f permutation AIR (the largest piece), the mod-q NTT multiply, the norm bound, decoding, and the committee and signer checks. Measure prove time and RAM against the targets; switch to the small-field fallback (section 2) if they are missed. **3–5 weeks.**
-4. **M4: Bridge integration.** \`FalconQcBridgeV4.submitHeaderWithStark\`, the relayer fee and claim batching (roadmap 8.4), parameter selection (conjectured versus provable profile), and fuzz and differential tests against the Rust verifier. **1–2 weeks.**
+4. **M4: Bridge integration.** `FalconQcBridgeV4.submitHeaderWithStark`, the relayer fee and claim batching (roadmap 8.4), parameter selection (conjectured versus provable profile), and fuzz and differential tests against the Rust verifier. **1–2 weeks.**
 5. **M5: External audit and fixes.** **3–6 weeks calendar**, plus fix time.
 
 Total: about **2–3 months** of engineering before the audit starts.
