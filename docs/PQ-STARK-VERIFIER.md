@@ -624,3 +624,51 @@ ESTIMATE: wiring adds a permutation/lookup argument (about 3-6 more columns) and
 
 ### 17.3 Step 2 (I/O wiring, in-circuit DEEP/FRI, outer proof of a real inner proof): not done this pass
 Not started; the RAM cut and the GPU path took this pass. The design and estimate are in section 16.4.
+
+
+## 18. M4 slice 3: outer-circuit I/O wiring against a real inner proof (trace level)
+
+The code is tools/pq-stark/m3/prover/src/wire.rs. Run it with: FPL_HASH=poseidon fpl-stark-m3 wire <logBlowup> <Q> <pow>.
+
+### 18.1 What it proves
+- The outer trace chains Poseidon permutation blocks (128 rows each) through all of the inner verifier's Merkle work for every query:
+  - the leaf sponge (hash_many over 8 x 50 main, 8 x 39 aux and 8 x 2 comp values, then the 1/0 padding);
+  - the authentication path (hash2 per level, with left/right by a direction bit);
+  - each path's final output checked equal to the inner commitment root, and the roots are public inputs.
+- Columns: 15 (state 3, block inputs 2, op flags 4, end flags 3, roots 3) plus 7 periodic (round keys, full, active, idle, hand-off row).
+- Hand-off constraints at row 127 -> next row 0: new / absorb / Merkle-left / Merkle-right. On top of those come the idle-row constancy, block-constancy of inputs and flags, the root binding, and the boundary at row 0.
+- Op/end flags are fixed by the inner proof's shape, and the checker compares them against that layout, so they are meant to be preprocessed columns. The direction bit is a witness: it still has to be tied to the query index once the inner transcript is in-circuit.
+
+### 18.2 Tests (real inner proof: Poseidon-mode logUp ring/norm proof of the 4 real committee signatures)
+In all 4 configurations below: the inner proof verifies and the honest wiring trace has 0 violations. These are rejected:
+- a tampered opened leaf value;
+- a tampered Merkle sibling;
+- a flipped direction bit;
+- a dropped root check (the layout catches it);
+- a wrong public root;
+- a tampered permutation state;
+- a tampered absorb column.
+
+9/9 checks pass per config, at 20-bit inner PoW.
+
+### 18.3 Measured outer sizes from real inner proofs
+
+| Profile | Inner blowup/Q | Perm blocks | Rows (padded) | Trace gen | Check | Peak RAM |
+|---|---|---|---|---|---|---|
+| (a) provable | b32 Q32 | 12,800 | 2^21 | 0.32 s | 0.50 s | 1.96 GB |
+| (a) provable | b64 Q27 | 10,881 | 2^21 | 0.32 s | 0.50 s | 1.95 GB |
+| (b) conjectured | b32 Q16 | 6,400 | 2^20 | 0.16 s | 0.26 s | 1.00 GB |
+| (b) conjectured | b64 Q14 | 5,642 | 2^20 | 0.16 s | 0.25 s | 0.99 GB |
+
+The row counts match those used in sections 16-17, so the wiring does not change the outer size class.
+
+### 18.4 Not done this pass
+1. The wiring AIR is not yet in the streamed GPU prover or in a Solidity verifier. That needs 15 columns instead of 3, boundary constraints with public roots, and preprocessed layout columns committed at setup. Because of that, there are no anvil numbers for the wired outer circuit yet.
+2. The in-circuit DEEP/FRI arithmetic and the in-circuit transcript are not built. The transcript is what derives z, gamma, beta and the query indices, and so it pins the direction bits.
+3. There is no full outer proof of the inner proof yet.
+
+ESTIMATE (not measured), based on the 16-17 measurements at the same rows:
+- the 15-column trace raises layer-0 openings from 24 to 120 values per query leaf, about +3 KB per query;
+- about +35-60% verify gas;
+- (b) b64 Q14 at 2^20 would be about 6-7M gas, likely still 1 tx;
+- (a) would be 3 txs at b32, or 2 at b64.

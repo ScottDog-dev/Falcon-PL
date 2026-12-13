@@ -10,6 +10,7 @@ include!("field_inc.rs");
 mod falcon;
 mod keccak;
 mod poseidon;
+mod wire;
 const QI: i64 = 12289; const NN: usize = 512; const L2: i64 = 34_034_726;
 fn fi(x: i64) -> F { if x >= 0 { fe(x as u64) } else { F::default().sub(fe(x.unsigned_abs())) } }
 fn fh(h: &H32, k: u64) -> F { from_hash(&kc(&[h, &u256(k)])) }
@@ -104,7 +105,7 @@ impl Air for LookupAir {
     }
 }
 // ---------------- generic STARK ----------------
-struct QOpen { mv: Vec<F>, mp: Vec<H32>, av: Vec<F>, ap: Vec<H32>, cv: Vec<F>, cp: Vec<H32>, fri: Vec<(Vec<F>, Vec<H32>)> }
+struct QOpen { j: usize, mv: Vec<F>, mp: Vec<H32>, av: Vec<F>, ap: Vec<H32>, cv: Vec<F>, cp: Vec<H32>, fri: Vec<(Vec<F>, Vec<H32>)> }
 struct Proof { lb: u32, nq: usize, pow: u32, roots: [H32; 3], oz: Vec<F>, ogz: Vec<F>, hz: [F; 2], fri_roots: Vec<H32>, fin: Vec<F>, nonce: u64, q: Vec<QOpen> }
 impl Proof { fn bytes(&self) -> usize { let mut n = 32 * (3 + self.oz.len() + self.ogz.len() + 2 + self.fri_roots.len() + self.fin.len()) + 8;
     for q in &self.q { n += 32 * (q.mv.len() + q.mp.len() + q.av.len() + q.ap.len() + q.cv.len() + q.cp.len()); for (v, p) in &q.fri { n += 32 * (v.len() + p.len()); } } n } }
@@ -155,7 +156,7 @@ fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     let mr: Vec<&[F]> = ml.iter().map(|c| &c[..]).collect(); let ar: Vec<&[F]> = al.iter().map(|c| &c[..]).collect();
     let q = (0..nq).map(|k| { let j = qidx(&h, k, c0); let mut fri = vec![]; let mut jj = j;
         for (i, l) in layers.iter().enumerate() { let c = l.len() / FOLD; let u = jj & (c - 1); fri.push((leaf_vals(&[l], c, u), path(&trees[i], u))); jj = u; }
-        QOpen { mv: leaf_vals(&mr, c0, j), mp: path(&mt, j), av: leaf_vals(&ar, c0, j), ap: path(&at, j), cv: leaf_vals(&[&cl[0], &cl[1]], c0, j), cp: path(&ct, j), fri } }).collect();
+        QOpen { j, mv: leaf_vals(&mr, c0, j), mp: path(&mt, j), av: leaf_vals(&ar, c0, j), ap: path(&at, j), cv: leaf_vals(&[&cl[0], &cl[1]], c0, j), cp: path(&ct, j), fri } }).collect();
     (Proof { lb, nq, pow, roots: [mt.root(), at.root(), ct.root()], oz, ogz, hz, fri_roots, fin, nonce, q }, deg_ok)
 }
 fn verify(air: &dyn Air, p: &Proof) -> Result<(), &'static str> {
@@ -204,6 +205,26 @@ fn to_sig(pk: &[u8], sig: &[u8], msg: &[u8]) -> Sig { let h = falcon::decode_pk(
 fn mk(kind: &str, s: Vec<Sig>) -> Box<dyn Air> { if kind == "bits" { Box::new(BitAir { s }) } else { Box::new(LookupAir { s }) } }
 fn main() {
     init_r2(); unsafe { POSEIDON = std::env::var("FPL_HASH").map(|v| v == "poseidon").unwrap_or(false); } let args: Vec<String> = std::env::args().collect(); let (msg, v) = load(); let sigs: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
+    if args[1] == "wire" { // FPL_HASH=poseidon fpl-stark-m3 wire <logBlowup> <Q> <pow>
+        assert!(unsafe { POSEIDON }, "set FPL_HASH=poseidon");
+        let lb: u32 = args[2].parse().unwrap(); let nq: usize = args[3].parse().unwrap(); let pw: u32 = args[4].parse().unwrap();
+        let air = mk("logup", sigs.clone()); let t0 = Instant::now(); let (p, dok) = prove(air.as_ref(), lb, nq, pw); let tp = t0.elapsed().as_secs_f64();
+        let ok = verify(air.as_ref(), &p).is_ok(); let roots = [poseidon::h2f(&p.roots[0]), poseidon::h2f(&p.roots[1]), poseidon::h2f(&p.roots[2])];
+        let lay = wire::layout(&p); let t1 = Instant::now(); let bl = wire::blocks(&p); let (tr, nb) = wire::trace(&bl, &roots); let tt = t1.elapsed().as_secs_f64();
+        let t2 = Instant::now(); let bad = wire::check(&tr, &roots, &lay); let tc = t2.elapsed().as_secs_f64();
+        let mut fails = 0; let mut t = |name: &str, okk: bool| { if !okk { fails += 1; } println!("{} {name}", if okk { "PASS" } else { "FAIL" }); };
+        t(&format!("inner proof (Poseidon, logUp, 4 real sigs) verifies: {ok} deg_ok={dok}"), ok && dok);
+        t(&format!("honest wiring trace: violations={bad}"), bad == 0);
+        let tam = |f: &dyn Fn(&mut Vec<wire::Blk>, &mut [F; 3]) -> ()| -> usize { let mut b = bl.clone(); let mut r = roots; f(&mut b, &mut r); let (tr2, _) = wire::trace(&b, &r); wire::check(&tr2, &roots, &lay) };
+        let x = tam(&|b, _| b[5].a[1] = b[5].a[1].add(one())); t(&format!("tampered opened main-leaf value: violations={x}"), x > 0);
+        let k = bl.iter().position(|b| b.op >= wire::OP_ML).unwrap() + 3; let x = tam(&|b, _| b[k].a[0] = b[k].a[0].add(one())); t(&format!("tampered Merkle sibling: violations={x}"), x > 0);
+        let x = tam(&|b, _| b[k].op = 5 - b[k].op); t(&format!("flipped path direction bit: violations={x}"), x > 0);
+        let e = bl.iter().position(|b| b.end.is_some()).unwrap(); let x = tam(&|b, _| b[e].end = None); t(&format!("dropped root check (end flag) - layout catches it: violations={x}"), x > 0);
+        let x = { let (tr2, _) = wire::trace(&bl, &roots); let mut r2 = roots; r2[1] = r2[1].add(one()); wire::check(&tr2, &r2, &lay) }; t(&format!("wrong public root: violations={x}"), x > 0);
+        let x = { let mut tr2 = tr.clone(); tr2[1][128 * 7 + 40] = tr2[1][128 * 7 + 40].add(one()); wire::check(&tr2, &roots, &lay) }; t(&format!("tampered permutation state: violations={x}"), x > 0);
+        let x = { let mut tr2 = tr.clone(); for r in 128 * 9..128 * 10 { tr2[3][r] = tr2[3][r].add(one()); } wire::check(&tr2, &roots, &lay) }; t(&format!("tampered absorb column (whole block): violations={x}"), x > 0);
+        println!("{{\"lb\":{lb},\"Q\":{nq},\"inner_prove_s\":{tp:.3},\"blocks\":{},\"padded_blocks\":{nb},\"rows\":{},\"cols\":{},\"periodic\":7,\"trace_gen_s\":{tt:.3},\"check_s\":{tc:.3},\"peak_rss_mb\":{}}}", bl.len(), nb * 128, wire::W, rss_kb() / 1024);
+        println!("tests_failed={fails}"); if fails > 0 { std::process::exit(1); } return; }
     if args[1] == "poseidon" { if args[2] == "test" { let f = poseidon::run_tests(); println!("tests_failed={f}"); if f > 0 { std::process::exit(1); } } else { println!("{}", poseidon::bench(args[3].parse().unwrap(), args[4].parse().unwrap())); } return; }
     if args[1] == "keccak" { // keccak test | keccak bench <lb>
         let mut input = Vec::new(); let sig0 = &v[0].1; let (nonce, _) = falcon::decode_sig(sig0).unwrap(); input.extend_from_slice(&nonce); input.extend_from_slice(&msg);

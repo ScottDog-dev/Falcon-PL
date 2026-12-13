@@ -19,6 +19,7 @@ pub fn perm(mut s: [F; 3]) -> [F; 3] { PERMS.fetch_add(1, Relaxed); for r in 0..
 pub fn hash2(x: F, y: F) -> F { perm([x, y, fe(2)])[0] }
 pub fn hash_many(v: &[F]) -> F { let mut vals = v.to_vec(); vals.push(one()); if vals.len() % 2 == 1 { vals.push(F::default()); }
     let mut st = [F::default(); 3]; for b in vals.chunks(2) { st = perm([st[0].add(b[0]), st[1].add(b[1]), st[2]]); } st[0] }
+pub fn h2f(h: &H32) -> F { canon_from(h).expect("canonical") }
 fn canon_from(ch: &[u8]) -> Option<F> { let mut l = [0u64; 4]; for i in 0..4 { l[i] = u64::from_be_bytes(ch[(3 - i) * 8..(4 - i) * 8].try_into().unwrap()); } if geq(&l) { None } else { Some(F(l).mul(r2())) } }
 /// Mode A (every part is 32-byte canonical field elements): hash2 for two elements (Merkle nodes), hash_many otherwise.
 /// Mode B (labels, nonces, raw bytes): [len, 31-byte chunks...] per part, then hash2(MARKER, hash_many(..)).
