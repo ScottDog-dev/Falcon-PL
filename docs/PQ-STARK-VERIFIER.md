@@ -415,3 +415,80 @@ Per 4-of-6 header:
 - This slice: 512 rows x 88 columns per signature.
 
 Total: about 2^12-2^13 rows x about 3,000 columns, which is about 1-2 x 10^7 cells, or about 60-110x this slice. Linear scaling of the measured slice gives about 10-30 s CPU for commit and composition. RAM would be about 12-40 GB if all LDE columns are held, so column-batched streaming (the M2b technique) is needed to stay under about 4 GB. A Keccak lookup AIR would cut the column count. The outer recursion proof adds about one toy-AIR proof at 2^18-2^20 rows: 1.6-13 s and 1-8 GB as measured in 13.2.
+
+
+## 14. M3 slice 2: ring/norm piece end to end, logUp range checks, Keccak-f piece
+
+The code is in tools/pq-stark/m3/prover. Run it with: fpl-stark-m3 test | bench <bits|logup> <logBlowup> <Q> <pow> <nsigs> | keccak test | keccak bench <logBlowup>.
+
+### 14.1 End-to-end STARK for the ring/range/norm statement (Rust prover + Rust verifier)
+This is a generic 2-phase (RAP) STARK. The steps are:
+1. Commit the main trace and derive (r, beta).
+2. Commit the aux trace and derive alpha.
+3. Commit the composition, split as H0 + x^T H1 (deg H < 2T is checked).
+4. Open out of domain at z and gz.
+5. Combine with DEEP over all columns and H0/H1.
+6. Run FRI with fold 8 (for T=512 that is one fold plus 64 final coefficients).
+7. Apply PoW, then answer the queries with single Merkle paths. Multiproofs are not used here yet.
+
+Tests (54 checks, all PASS, run on the brain, 2.8 s wall, 214 MB):
+- Native Falcon verify accepts the 4 real 4-of-6 committee signatures and rejects a wrong message.
+- For each AIR (bits and logUp), the trace-level checks are: 4 honest signatures accepted; rejected for wrong message, tampered s2, s1 shifted by q, norm bound - 1, and wrong public key; norm bound exactly at ||s||^2 accepted.
+- For each AIR, the STARK-level checks are:
+  - The honest 4-signature proof verifies.
+  - The proof is rejected against a wrong-message public input.
+  - A cheating prover is rejected, both with a wrong-message witness and with a tampered s2.
+  - Tampered proofs are rejected for each of: OOD value, H(z), main/aux/comp leaf values, Merkle path node, FRI final coefficient, nonce, and main root.
+
+### 14.2 Range checks by logUp lookup instead of bits (4 signatures, 512 rows; measured)
+- Limbs are 9 bits, against a shared 512-entry table column (T[0]=0, T'=T+1) and a multiplicity column.
+- Inverse columns are paired: g = 1/(beta-a) + 1/(beta-b), constrained by g(beta-a)(beta-b) = 2beta-a-b, which is degree 3.
+- There is one running-sum column. The s1, s2 and k columns are dropped and recomposed from limbs inside the constraints.
+
+| AIR | Main + aux columns | Layer-0 leaf (8 points x cols) | Bytes per query |
+|---|---|---|---|
+| bits (slice 1) | 332 + 20 = 352 | 90,624 B | 91,680-91,776 B |
+| logUp | 50 + 39 = 89 | 23,296 B | 24,352-24,448 B |
+
+Width goes from 352 to 89 columns (4.0x narrower). Peak RAM at b32 goes from 199 to 59 MB.
+
+Both profiles side by side (4 signatures, 20-bit PoW; proof bytes use single-path openings; prove time includes the PoW grind, which is noisy):
+
+| AIR | Profile | Blowup/Q | Proof bytes | Prove s | Verify s (Rust) | Peak RAM |
+|---|---|---|---|---|---|---|
+| bits | (a) provable | b32 Q32 | 2,958,504 | 0.245 | 0.009 | 199 MB |
+| bits | (a) provable | b64 Q27 | 2,502,696 | 0.724 | 0.008 | 388 MB |
+| bits | (b) conjectured | b32 Q16 | 1,491,624 | 0.177 | 0.005 | 200 MB |
+| bits | (b) conjectured | b64 Q14 | 1,309,608 | 0.385 | 0.004 | 385 MB |
+| logUp | (a) provable | b32 Q32 | 787,176 | 0.901 | 0.004 | 59 MB |
+| logUp | (a) provable | b64 Q27 | 668,008 | 0.298 | 0.004 | 115 MB |
+| logUp | (b) conjectured | b32 Q16 | 397,544 | 0.599 | 0.002 | 58 MB |
+| logUp | (b) conjectured | b64 Q14 | 350,184 | 0.813 | 0.002 | 115 MB |
+
+Even at logUp width, the inner proof is 350-790 KB, so it is not directly postable (128 KB per tx). This confirms section 13.4: the full circuit goes through a narrow outer layer.
+
+### 14.3 Keccak-f piece for SHAKE256 hash-to-point (measured)
+- One row is one round. A signature's absorb (132-byte nonce||msg fits one block) plus its 11 permutations form 264 chained rounds, because each squeeze is f applied to the previous state.
+- Columns: A (1,600 state bits), C (320 parities) and B (1,600 bits after theta/rho/pi) = 3,520 columns, plus 7 periodic round-constant columns. There are 5,440 constraints, with max degree 4.
+
+Tests (all PASS):
+- The squeezed bytes read from the trace equal Falcon shake256(nonce||msg, 1434).
+- The samples derived from them equal Falcon hash_to_point c on the real signature.
+- The honest trace has 0 violations.
+- A flipped state bit, parity bit or B bit, or a wrong absorbed message, is rejected.
+
+| Rows | Columns | Blowup | LDE + commit | Total incl. composition + degree check | Peak RAM | Layer-0 leaf |
+|---|---|---|---|---|---|---|
+| 512 (1 signature, 264 rounds used) | 3,520 + 7 | b32 | 1.06 s | 1.34 s (1.48 s wall) | 1.86 GB | 901,888 B |
+| 512 | 3,520 + 7 | b64 | 1.76 s | 2.33 s (2.51 s wall) | 3.63 GB | 901,888 B |
+
+- Not yet done: DEEP/FRI for this piece. It plugs into the 14.1 prover unchanged except for a 3-way H split.
+- GPU: not run. The plug-in points are the per-column NTT and the Merkle leaf hashing. At 3,520 columns x 2^14-2^15 points, batching all columns into one kernel launch is the obvious target.
+
+### 14.4 Recursive outer layer: not built this pass (ESTIMATE / design only)
+- The outer on-chain cost would be the measured V4 numbers in section 13.2, since the outer is a narrow toy-shaped AIR at 2^18-2^20 rows:
+  - (a) provable 2-tx: 6.17-7.93M gas.
+  - (b) conjectured 1-tx: 3.19-3.98M gas.
+- Estimate: verifying the logUp inner proof needs about 23 KB / 136 B = about 170 Keccak-f per query just for layer-0 leaves. At Q=32 that is about 6,000 permutations, about 1.4 x 10^5 bitwise rows x 3,520 columns, which is too wide for an outer layer.
+- Design consequence: the inner proof should use an algebraic hash (Poseidon2-style over Stark252) for its Merkle trees and transcript. Keccak stays only in the outer proof that Ethereum checks.
+- Next step: Poseidon2 AIR plus inner commitments switched over, then the outer verifier AIR.
