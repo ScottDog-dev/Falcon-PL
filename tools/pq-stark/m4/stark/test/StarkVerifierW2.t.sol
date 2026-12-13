@@ -21,7 +21,7 @@ contract LoaderW2 is Test {
         uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
         for (uint256 i = 0; i < 10; i++) p.pub[i] = pub[i];
-        for (uint256 i = 0; i < 63; i++) p.ood[i] = ood[i];
+        for (uint256 i = 0; i < 69; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
         rootPre = vm.parseJsonBytes32(j, ".rootPre");
@@ -223,6 +223,17 @@ contract StarkVerifierW2Test is LoaderW2 {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
         (p, prm) = _load(vm.envOr("STARK_CHEAT7", string("proofs/w2c7.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
+    }
+
+    function testWrongLeafValidPathCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT11", string("proofs/w2c11.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+
+    function testTamperedAccumulatorOodRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.ood[65] ^= 1; // EA at z (slice 11)
+        vm.expectRevert(bytes("ood")); v.verify(p);
     }
 
     function testWrongRegisterCheatRejected() public {

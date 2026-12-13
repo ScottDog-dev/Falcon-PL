@@ -39,6 +39,8 @@ __ZFWD__
     uint256 public immutable logN;
     uint256 public immutable nQueries;
     uint256 public immutable powBits;
+    /// slice 11: inner aux width (fixed by the circuit shape like rootPre); deployed packed in _logC bits 8.. (low 8 bits = logC)
+    uint256 public immutable awInner;
     uint256 public immutable nFolds;
     uint256 public immutable finalLen;
     uint256 public immutable omegaN;
@@ -61,7 +63,7 @@ __ZFWD__
         uint256[10] pub;
         bytes32 rootTrace;
         bytes32 rootComp;
-        uint256[63] ood;
+        uint256[69] ood;
         bytes32[] friRoots;
         uint256[] finalCoeffs;
         uint64 nonce;
@@ -77,7 +79,7 @@ __ZFWD__
         bytes32[] friNodes;
         uint256[] innerFin;
     }
-    struct Ch { uint256[55] alpha; uint256[63] gamma; uint256 z; uint256 gz; uint256[] betas; uint256 rho; uint256 finR; uint256 z8; uint256 z16; uint256 z24; }
+    struct Ch { uint256[62] alpha; uint256[69] gamma; uint256 z; uint256 gz; uint256[] betas; uint256 rho; uint256 finR; uint256 z8; uint256 z16; uint256 z24; uint256 z32; }
 
     event Accepted(bytes32 session);
     event ChunkVerified(bytes32 session, uint256 k0, uint256 k1);
@@ -85,7 +87,8 @@ __ZFWD__
     constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC) {
         require(_logT >= 8 && _perA.code.length == 12289 && _perB.code.length == 12289, "per");
         perA = _perA; perB = _perB; rootPre = _rootPre;
-        require(_logC >= 4 && _logC <= 40, "logC");
+        awInner = _logC >> 8; _logC = _logC & 0xff;
+        require(_logC >= 4 && _logC <= 40 && awInner < 4096, "logC");
         k3 = 1 + (1 << _logC) + (1 << (2 * _logC));
         require(_logT >= 6 && _logT <= 28 && _logBlowup >= 1 && _logBlowup <= 8 && _nQueries <= 255, "params");
         logT = _logT; logBlowup = _logBlowup; logN = _logT + _logBlowup; nQueries = _nQueries; powBits = _powBits;
@@ -137,22 +140,22 @@ __ZFWD__
         uint256 L = nFolds;
         require(p.friRoots.length == L - 1 && p.finalCoeffs.length == finalLen, "shape");
         for (uint256 i = 0; i < 10; i++) require(p.pub[i] < P, "pub");
-        for (uint256 i = 0; i < 63; i++) require(p.ood[i] < P, "ood range");
+        for (uint256 i = 0; i < 69; i++) require(p.ood[i] < P, "ood range");
         c.betas = new uint256[](L);
         require(p.innerFin.length >= 1 && p.innerFin.length <= 127, "fin len");
         for (uint256 i = 0; i < p.innerFin.length; i++) require(p.innerFin[i] < P, "fin");
         c.rho = uint256(keccak256(abi.encodePacked(p.pub, p.innerFin))) & MASK;
         for (uint256 i = 0; i < p.innerFin.length; i++) c.finR = addmod(mulmod(c.finR, c.rho, P), p.innerFin[i], P);
         h = keccak256(abi.encodePacked(logT, p.pub, p.innerFin, rootPre, p.rootTrace));
-        for (uint256 k = 0; k < 55; k++) c.alpha[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
+        for (uint256 k = 0; k < 62; k++) c.alpha[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
         bytes32 h0 = h;
         h = keccak256(abi.encodePacked(h, p.rootComp));
         c.z = uint256(keccak256(abi.encodePacked(h, uint256(100)))) & MASK;
         c.gz = mulmod(omegaT, c.z, P);
-        { uint256 w8 = _powSmall(omegaT, 8); c.z8 = mulmod(w8, c.z, P); c.z16 = mulmod(w8, c.z8, P); c.z24 = mulmod(w8, c.z16, P); }
+        { uint256 w8 = _powSmall(omegaT, 8); c.z8 = mulmod(w8, c.z, P); c.z16 = mulmod(w8, c.z8, P); c.z24 = mulmod(w8, c.z16, P); c.z32 = mulmod(w8, c.z24, P); }
         _checkOod(p, c, h0);
         h = keccak256(abi.encodePacked(h, p.ood));
-        for (uint256 k = 0; k < 63; k++) c.gamma[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
+        for (uint256 k = 0; k < 69; k++) c.gamma[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
         c.betas[0] = uint256(keccak256(abi.encodePacked(h, uint256(200)))) & MASK;
         for (uint256 i = 1; i < L; i++) { h = keccak256(abi.encodePacked(h, p.friRoots[i - 1])); c.betas[i] = uint256(h) & MASK; }
         h = keccak256(abi.encodePacked(h, p.finalCoeffs));
@@ -181,7 +184,7 @@ __ZFWD__
     // ood layout: column i at z = o[i], at g*z = o[20+i], H0..H3 = o[40..43]. Columns: 0 s0 1 s1 2 s2 3 a0 4 a1 5 d 6 ix 7 v 8 acc
     // | 9 new 10 abs 11 path 12 tr 13 fork 14 rng 15 e0 16 e1 17 e2 18 e3 19 sv
     /// rounds (3) + idle copy (3)
-    function _cA(uint256[63] memory o, uint256[6] memory pv, uint256[55] memory al) internal pure returns (uint256 e) {
+    function _cA(uint256[69] memory o, uint256[6] memory pv, uint256[62] memory al) internal pure returns (uint256 e) {
         uint256 full = pv[3]; uint256 nf = addmod(1, P - full, P);
         uint256 s0 = addmod(o[0], pv[0], P); uint256 s1 = addmod(o[1], pv[1], P); uint256 s2 = addmod(o[2], pv[2], P);
         s0 = addmod(mulmod(full, mulmod(mulmod(s0, s0, P), s0, P), P), mulmod(nf, s0, P), P);
@@ -197,7 +200,7 @@ __ZFWD__
     }
 
     /// block-constant inputs, d, ix, v, acc and the bit decomposition (v6..v21)
-    function _cB(uint256[63] memory o, uint256 last, uint256 kk, uint256[55] memory al) internal pure returns (uint256 e) {
+    function _cB(uint256[69] memory o, uint256 last, uint256 kk, uint256[62] memory al) internal pure returns (uint256 e) {
         uint256 nl = _sb(1, last); uint256 rng = o[16]; uint256 nr = _sb(1, rng); uint256 nlr = mulmod(nl, nr, P);
         e = mulmod(al[6], mulmod(nlr, _sb(o[26], o[3]), P), P);
         e = addmod(e, mulmod(al[7], mulmod(nlr, _sb(o[27], o[4]), P), P), P);
@@ -221,7 +224,7 @@ __ZFWD__
     }
 
     /// hand-off by the next block's op (v22..v24)
-    function _cC(uint256[63] memory o, uint256 last, uint256 hf, uint256[55] memory al) internal pure returns (uint256 e) {
+    function _cC(uint256[69] memory o, uint256 last, uint256 hf, uint256[62] memory al) internal pure returns (uint256 e) {
         uint256 nw = o[34]; uint256 ab = o[35]; uint256 pa = o[36]; uint256 tr = o[37]; uint256 fk = o[38]; uint256 dn = o[28]; uint256 nd = _sb(1, dn);
         uint256 x = addmod(mulmod(nw, _sb(o[23], o[26]), P), mulmod(ab, _sb(_sb(o[23], o[0]), o[26]), P), P);
         x = addmod(x, mulmod(pa, addmod(mulmod(nd, _sb(o[23], o[0]), P), mulmod(dn, _sb(o[23], o[26]), P), P), P), P);
@@ -236,7 +239,7 @@ __ZFWD__
     }
 
     /// fork k binding, transcript-input root binding, path-end / HF binding (v25..v27)
-    function _cD(uint256[63] memory o, uint256 last, uint256[10] calldata R, uint256[55] memory al) internal pure returns (uint256 e) {
+    function _cD(uint256[69] memory o, uint256 last, uint256[10] calldata R, uint256[62] memory al) internal pure returns (uint256 e) {
         e = mulmod(al[25], mulmod(o[15], _sb(o[3], o[18]), P), P);
         // slice 8: path-end root by quadratic interpolation over eb in {1,2,3} -> R0, R1, R2 (eb = 0: no binding)
         uint256 eb = o[17]; uint256 m1 = _sb(eb, 1); uint256 m2 = _sb(eb, 2); uint256 m3 = _sb(eb, 3);
@@ -262,7 +265,7 @@ __ZFWD__
 
     /// slice 7 constraints v28..v35 (alpha 33..40): y and y^8 running products, fin Horner, fin binding accumulator.
     /// Columns: 8 acc 9 yy 10 y8 | 22 ww 23 w8 24 yr 25 hs 26 fn 27 z0; next row = o[28 + col].
-    function _cE(uint256[63] memory o, uint256 last, uint256 fp, uint256 rho, uint256[55] memory al) internal pure returns (uint256 e) {
+    function _cE(uint256[69] memory o, uint256 last, uint256 fp, uint256 rho, uint256[62] memory al) internal pure returns (uint256 e) {
         // cols: 8 acc 9 yy 10 y8 11 new | 19 ww 20 w8 21 hs 22 fn; next row = o[23 + col]
         uint256 nl = _sb(1, last); uint256 yrn = o[34]; uint256 nyr = _sb(1, yrn); uint256 dn = o[28];
         e = mulmod(al[33], mulmod(nl, _sb(o[32], o[9]), P), P);
@@ -300,7 +303,7 @@ __ZFWD__
 
     /// slice 9 constraints (alpha 41..44): iz/igz hints (VV rows 0..15), kappa hints (rows 16..23), A0 = 1/y and A1 = 1/y^8.
     /// cols: 3 a0 4 a1 7 v 9 yy 10 y8 21 hs. zt = Z (pub[7]), b0 = B0 (pub[9]).
-    function _cH(uint256[63] memory o, uint256[6] memory h, uint256 zt, uint256 b0, uint256[55] memory al) internal pure returns (uint256 e) {
+    function _cH(uint256[69] memory o, uint256[6] memory h, uint256 zt, uint256 b0, uint256[62] memory al) internal pure returns (uint256 e) {
         uint256 hs = o[21]; uint256 vv = o[7];
         uint256 x = _sb(mulmod(vv, _sb(mulmod(o[9], h[0], P), mulmod(zt, h[1], P)), P), h[2]);
         e = mulmod(al[41], mulmod(hs, x, P), P);
@@ -313,21 +316,43 @@ __ZFWD__
 
     /// slice 10 (C1) constraints (alpha 45..54). ood 50..54 = RG KZ KG KX KN at z, 55..57 = KZ KG KN at gz,
     /// 58 / 59 = VV at g^8 z / g^16 z, 60 / 61 / 62 = RG at g^8 z / g^16 z / g^24 z. g = G (pub[8]). Rows 0..7 selector from the hint periodics.
-    function _cK(uint256[63] memory o, uint256[6] memory h, uint256 last, uint256 g, uint256[55] memory al) internal view returns (uint256 e) {
-        uint256 wi = _expmod(G, (P - 1) >> 9);
-        uint256 g8 = mulmod(o[21], mulmod(_sb(mulmod(wi, h[2], P), h[1]), _expmod(_sb(wi, 1), P - 2), P), P);
-        e = mulmod(al[45], mulmod(_sb(1, o[53]), _sb(o[62], o[50]), P), P);
-        e = addmod(e, mulmod(al[46], mulmod(g8, _sb(o[50], mulmod(o[59], addmod(o[7], mulmod(g, o[58], P), P), P)), P), P), P);
-        e = addmod(e, mulmod(al[47], mulmod(g8, _sb(o[60], mulmod(o[59], o[7], P)), P), P), P);
-        e = addmod(e, mulmod(al[48], mulmod(g8, _sb(o[61], mulmod(o[59], o[58], P)), P), P), P);
-        uint256 g2 = mulmod(g, g, P);
-        e = addmod(e, mulmod(al[49], mulmod(mulmod(last, o[57], P), _sb(_sb(o[31], mulmod(mulmod(o[8], g2, P), _sb(2, o[57]), P)), o[26]), P), P), P);
-        e = addmod(e, mulmod(al[50], mulmod(mulmod(o[54], _sb(1, last), P), _sb(o[31], o[8]), P), P), P);
+    /// slice 10/11 constraints (alpha 45..55). Register period 32: RG rows 0..7 = c1*lambda_t, 8..15 = c2*lambda_t,
+    /// 16..23 = G*mu_t, 24..31 = nu_t, with c1 = G^(5+2aw), c2 = G^5. ood 50..54 = RG KZ KG KX KN at z, 55..57 = KZ KG KN at gz,
+    /// 58 / 59 = VV at g^8 z / g^16 z, 60 / 61 / 62 / 63 = RG at g^8 z / g^16 z / g^24 z / g^32 z. g = G (pub[8]).
+    function _cK(uint256[69] memory o, uint256 mask, uint256 last, uint256 g, uint256 c1, uint256[62] memory al) internal pure returns (uint256 e) {
+        uint256 g8 = mulmod(o[21], mask, P);
+        uint256 lam = mulmod(o[59], addmod(o[7], mulmod(g, o[58], P), P), P);
+        uint256 g2 = mulmod(g, g, P); uint256 g5 = mulmod(mulmod(g2, g2, P), g, P);
+        e = mulmod(al[45], mulmod(_sb(1, o[53]), _sb(o[63], o[50]), P), P);
+        e = addmod(e, mulmod(al[46], mulmod(g8, _sb(o[50], mulmod(c1, lam, P)), P), P), P);
+        e = addmod(e, mulmod(al[47], mulmod(g8, _sb(o[60], mulmod(g5, lam, P)), P), P), P);
+        e = addmod(e, mulmod(al[48], mulmod(g8, _sb(o[61], mulmod(mulmod(g, o[59], P), o[7], P)), P), P), P);
+        e = addmod(e, mulmod(al[49], mulmod(g8, _sb(o[62], mulmod(o[59], o[58], P)), P), P), P);
+        e = addmod(e, mulmod(al[50], mulmod(mulmod(last, o[57], P), _sb(_sb(o[31], mulmod(mulmod(o[8], g2, P), _sb(2, o[57]), P)), o[26]), P), P), P);
+        e = addmod(e, mulmod(al[51], mulmod(mulmod(o[54], _sb(1, last), P), _sb(o[31], o[8]), P), P), P);
         uint256 kx = o[53]; uint256 kk = mulmod(kx, _sb(kx, 1), P);
-        e = addmod(e, mulmod(al[51], mulmod(mulmod(kk, _sb(kx, 3), P), _sb(o[51], mulmod(g, o[8], P)), P), P), P);
-        e = addmod(e, mulmod(al[52], mulmod(mulmod(kk, _sb(kx, 2), P), _sb(o[52], mulmod(mulmod(g2, mulmod(g2, g, P), P), o[8], P)), P), P), P);
-        e = addmod(e, mulmod(al[53], _sb(o[55], o[51]), P), P);
-        e = addmod(e, mulmod(al[54], _sb(o[56], o[52]), P), P);
+        e = addmod(e, mulmod(al[52], mulmod(mulmod(kk, _sb(kx, 3), P), _sb(o[51], mulmod(g, o[8], P)), P), P), P);
+        e = addmod(e, mulmod(al[53], mulmod(mulmod(kk, _sb(kx, 2), P), _sb(o[52], mulmod(g5, o[8], P)), P), P), P);
+        e = addmod(e, mulmod(al[54], _sb(o[55], o[51]), P), P);
+        e = addmod(e, mulmod(al[55], _sb(o[56], o[52]), P), P);
+    }
+
+    /// slice 11 (C2) constraints (alpha 56..61): leaf Horner HH (o 64 / gz 67), accumulator EA (o 65 / gz 68), ES (o 66).
+    /// cols: 3 a0 4 a1 8 acc 11 new 12 abs 18 sv 21 hs 50 rg 51 kz 52 kg 53 kx 61 rg(+16) 62 rg(+24); next row = o[23 + col].
+    function _cL(uint256[69] memory o, uint256 mask, uint256 last, uint256 g, uint256[62] memory al) internal view returns (uint256 e) {
+        uint256 hh = o[64]; uint256 es = o[66];
+        uint256 g2 = mulmod(g, g, P);
+        e = mulmod(al[56], mulmod(mulmod(addmod(o[11], o[12], P), _sb(1, last), P), _sb(o[67], hh), P), P);
+        uint256 x = _sb(_sb(_sb(o[67], mulmod(mulmod(hh, mulmod(g2, g2, P), P), _sb(1, o[41]), P)), mulmod(g2, o[26], P)), o[27]);
+        e = addmod(e, mulmod(al[57], mulmod(mulmod(last, addmod(o[34], o[35], P), P), x, P), P), P);
+        uint256 kx = o[53];
+        uint256 s1 = mulmod(mulmod(mulmod(kx, _sb(kx, 2), P), _sb(kx, 3), P), INV2, P);
+        e = addmod(e, mulmod(al[58], _sb(_sb(o[68], mulmod(o[65], _sb(1, s1), P)), mulmod(mulmod(es, o[50], P), hh, P)), P), P);
+        e = addmod(e, mulmod(al[59], mulmod(mulmod(o[21], _sb(o[21], 1), P), hh, P), P), P);
+        uint256 t = addmod(mulmod(mulmod(o[51], _expmod(g, P - 2), P), o[61], P), mulmod(mulmod(g, o[52], P), o[62], P), P);
+        x = _sb(_sb(o[67], hh), mulmod(mask, t, P));
+        e = addmod(e, mulmod(al[60], mulmod(mulmod(o[21], _sb(3, o[21]), P), x, P), P), P);
+        e = addmod(e, mulmod(al[61], mulmod(mulmod(es, _sb(es, 1), P), _sb(_sb(o[65], hh), o[31]), P), P), P);
     }
 
     /// Sum over bindings of alpha_(33+i) * (col_i(z) - target_i) / (z - omega^row_i).
@@ -336,7 +361,7 @@ __ZFWD__
         for (uint256 i = 0; i < n; i++) {
             uint256 kd = bindKind[i];
             uint256 tg = kd < 10 ? p.pub[kd] : (kd == 254 ? c.finR : bindVal[i]);
-            uint256 a = uint256(keccak256(abi.encodePacked(h0, 55 + i))) & MASK;
+            uint256 a = uint256(keccak256(abi.encodePacked(h0, 62 + i))) & MASK;
             uint256 num = mulmod(a, _sb(p.ood[bindCol[i]], tg), P);
             e = addmod(e, mulmod(num, _expmod(_sb(c.z, bindX[i]), P - 2), P), P);
         }
@@ -349,10 +374,14 @@ __ZFWD__
         uint256 y = z;
         for (uint256 i = 0; i < logT - 7; i++) y = mulmod(y, y, P);
         uint256[6] memory pv = _periodic(y);
-        uint256[63] memory o = p.ood;
+        uint256[69] memory o = p.ood;
         uint256 e = addmod(addmod(_cA(o, pv, c.alpha), _cB(o, pv[5], k3, c.alpha), P), addmod(_cC(o, pv[5], p.pub[3], c.alpha), _cD(o, pv[5], p.pub, c.alpha), P), P);
         e = addmod(e, _cE(o, pv[5], _finPer(p.innerFin, y), c.rho, c.alpha), P);
-        { uint256[6] memory hp = _hintPer(y); e = addmod(e, _cH(o, hp, p.pub[7], p.pub[9], c.alpha), P); e = addmod(e, _cK(o, hp, pv[5], p.pub[8], c.alpha), P); }
+        { uint256[6] memory hp = _hintPer(y); e = addmod(e, _cH(o, hp, p.pub[7], p.pub[9], c.alpha), P);
+          uint256 wi = _expmod(G, (P - 1) >> 9);
+          uint256 mask = mulmod(_sb(mulmod(wi, hp[2], P), hp[1]), _expmod(_sb(wi, 1), P - 2), P);
+          e = addmod(e, _cK(o, mask, pv[5], p.pub[8], _expmod(p.pub[8], 5 + 2 * awInner), c.alpha), P);
+          e = addmod(e, _cL(o, mask, pv[5], p.pub[8], c.alpha), P); }
         e = mulmod(e, _expmod(addmod(zT, P - 1, P), P - 2), P);
         uint256 b = addmod(mulmod(c.alpha[28], _sb(o[0], p.pub[4]), P), mulmod(c.alpha[29], _sb(o[1], o[3]), P), P);
         b = addmod(b, addmod(mulmod(c.alpha[30], _sb(o[2], 2), P), addmod(mulmod(c.alpha[31], o[6], P), mulmod(c.alpha[32], _sb(o[3], p.pub[0]), P), P), P), P);
@@ -365,12 +394,12 @@ __ZFWD__
     function _queries(Proof calldata p, Ch memory c, uint256[] memory idx) internal view {
         uint256 n = idx.length;
         uint256 d0 = logN - LOG_FOLD;
-        require(p.traceVals.length == n * 112 && p.preVals.length == n * 112 && p.compVals.length == n * 32, "len0");
+        require(p.traceVals.length == n * 128 && p.preVals.length == n * 120 && p.compVals.length == n * 32, "len0");
         bytes32[] memory hs = new bytes32[](n);
-        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.traceVals, i * 112, 112);
+        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.traceVals, i * 128, 128);
         (bytes32 r, uint256 used) = _multi(_copy(idx), hs, p.traceNodes, 0, d0);
         require(r == p.rootTrace && used == p.traceNodes.length, "merkle trace");
-        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.preVals, i * 112, 112);
+        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.preVals, i * 120, 120);
         (r, used) = _multi(_copy(idx), hs, p.preNodes, 0, d0);
         require(r == rootPre && used == p.preNodes.length, "merkle pre");
         for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.compVals, i * 32, 32);
@@ -383,12 +412,12 @@ __ZFWD__
     function _layer0(Proof calldata p, Ch memory c, uint256[] memory idx) internal view returns (uint256[] memory g) {
         uint256 n = idx.length;
         g = new uint256[](n);
-        uint256[] memory den = new uint256[](40 * n);
+        uint256[] memory den = new uint256[](48 * n);
         uint256[] memory ys = new uint256[](n);
         uint256 nn = 1 << logN;
         uint256 wN = omegaN;
         uint256[8] memory zf = [Z0, Z1, Z2, Z3, Z4, Z5, Z6, Z7];
-        uint256 z = c.z; uint256 gz = c.gz; uint256 z8 = c.z8; uint256 z16 = c.z16; uint256 z24 = c.z24;
+        uint256 z = c.z; uint256 gz = c.gz; uint256 z8 = c.z8; uint256 z16 = c.z16; uint256 z24 = c.z24; uint256 z32 = c.z32;
         assembly ("memory-safe") {
             let dp := add(den, 32)
             for { let i := 0 } lt(i, n) { i := add(i, 1) } {
@@ -399,17 +428,18 @@ __ZFWD__
                 mstore(add(ys, shl(5, add(i, 1))), y)
                 for { let t := 0 } lt(t, 8) { t := add(t, 1) } {
                     let x := mulmod(y, mload(add(zf, shl(5, t))), P)
-                    let o := add(dp, shl(5, add(mul(i, 40), mul(t, 5))))
+                    let o := add(dp, shl(5, add(mul(i, 48), mul(t, 6))))
                     mstore(o, addmod(x, sub(P, z), P))
                     mstore(add(o, 32), addmod(x, sub(P, gz), P))
                     mstore(add(o, 64), addmod(x, sub(P, z8), P))
                     mstore(add(o, 96), addmod(x, sub(P, z16), P))
                     mstore(add(o, 128), addmod(x, sub(P, z24), P))
+                    mstore(add(o, 160), addmod(x, sub(P, z32), P))
                 }
             }
         }
         // batched inversion (Montgomery trick) over all 16n denominators: one modexp per transaction
-        uint256 m = 40 * n;
+        uint256 m = 48 * n;
         uint256[] memory pre = new uint256[](m);
         uint256 acc = 1;
         assembly ("memory-safe") {
@@ -435,7 +465,7 @@ __ZFWD__
     }
 
     /// cnt columns of one leaf row: sum gamma[gb+2k]*(a - ood[oz+k]) and sum gamma[gb+2k+1]*(a - ood[20+oz+k])
-    function _dvN(uint256[] calldata vals, uint256 o, uint256 cnt, uint256[63] calldata ood, uint256 oz, uint256[63] memory gm)
+    function _dvN(uint256[] calldata vals, uint256 o, uint256 cnt, uint256[69] calldata ood, uint256 oz, uint256[69] memory gm)
         internal pure returns (uint256 u, uint256 v)
     {
         for (uint256 k = 0; k < cnt; k++) {
@@ -446,21 +476,24 @@ __ZFWD__
     }
 
     function _deepVals(Proof calldata p, Ch memory c, uint256 i, uint256[] memory den) internal pure returns (uint256[8] memory dv) {
-        uint256 tb = i * 112; uint256 cb = i * 32; uint256 db = i * 40;
+        uint256 tb = i * 128; uint256 pb = i * 120; uint256 cb = i * 32; uint256 db = i * 48;
         for (uint256 t = 0; t < 8; t++) {
-            (uint256 u, uint256 v) = _dvN(p.traceVals, tb + 14 * t, 11, p.ood, 0, c.gamma);
-            (uint256 u2, uint256 v2) = _dvN(p.preVals, tb + 14 * t, 12, p.ood, 11, c.gamma);
+            (uint256 u, uint256 v) = _dvN(p.traceVals, tb + 16 * t, 11, p.ood, 0, c.gamma);
+            (uint256 u2, uint256 v2) = _dvN(p.preVals, pb + 15 * t, 12, p.ood, 11, c.gamma);
             u = addmod(u, u2, P); v = addmod(v, v2, P);
             for (uint256 k = 0; k < 4; k++) u = addmod(u, mulmod(c.gamma[46 + k], addmod(p.compVals[cb + 4 * t + k], P - p.ood[46 + k], P), P), P);
-            dv[t] = _dvExt(p, c, tb + 14 * t, u, v, den, db + 5 * t);
+            dv[t] = _dvExt(p, c, tb + 16 * t, pb + 15 * t, u, v, den, db + 6 * t);
         }
     }
 
     /// slice 10: the new columns' DEEP terms (RG KZ KG KX KN at z, KZ KG KN at gz, VV and RG at g^8 z, g^16 z, RG at g^24 z).
-    function _dvExt(Proof calldata p, Ch memory c, uint256 to, uint256 u, uint256 v, uint256[] memory den, uint256 d) internal pure returns (uint256 r) {
+    function _dvExt(Proof calldata p, Ch memory c, uint256 to, uint256 po, uint256 u, uint256 v, uint256[] memory den, uint256 d) internal pure returns (uint256 r) {
         uint256 rg = p.traceVals[to + 11]; uint256 vv = p.traceVals[to + 7];
-        uint256[5] memory a = [rg, p.traceVals[to + 12], p.traceVals[to + 13], p.preVals[to + 12], p.preVals[to + 13]];
+        uint256[8] memory a = [rg, p.traceVals[to + 12], p.traceVals[to + 13], p.preVals[po + 12], p.preVals[po + 13], p.traceVals[to + 14], p.traceVals[to + 15], p.preVals[po + 14]];
         for (uint256 k = 0; k < 5; k++) u = addmod(u, mulmod(c.gamma[50 + k], _sb(a[k], p.ood[50 + k]), P), P);
+        for (uint256 k = 0; k < 3; k++) u = addmod(u, mulmod(c.gamma[64 + k], _sb(a[5 + k], p.ood[64 + k]), P), P);
+        v = addmod(v, mulmod(c.gamma[67], _sb(a[5], p.ood[67]), P), P);
+        v = addmod(v, mulmod(c.gamma[68], _sb(a[6], p.ood[68]), P), P);
         v = addmod(v, mulmod(c.gamma[55], _sb(a[1], p.ood[55]), P), P);
         v = addmod(v, mulmod(c.gamma[56], _sb(a[2], p.ood[56]), P), P);
         v = addmod(v, mulmod(c.gamma[57], _sb(a[4], p.ood[57]), P), P);
@@ -468,6 +501,7 @@ __ZFWD__
         r = addmod(r, mulmod(addmod(mulmod(c.gamma[58], _sb(vv, p.ood[58]), P), mulmod(c.gamma[60], _sb(rg, p.ood[60]), P), P), den[d + 2], P), P);
         r = addmod(r, mulmod(addmod(mulmod(c.gamma[59], _sb(vv, p.ood[59]), P), mulmod(c.gamma[61], _sb(rg, p.ood[61]), P), P), den[d + 3], P), P);
         r = addmod(r, mulmod(mulmod(c.gamma[62], _sb(rg, p.ood[62]), P), den[d + 4], P), P);
+        r = addmod(r, mulmod(mulmod(c.gamma[63], _sb(rg, p.ood[63]), P), den[d + 5], P), P);
     }
 
     /// FRI layers 1..L-1. Calldata packing: for each opened leaf, values the verifier already knows (the folded

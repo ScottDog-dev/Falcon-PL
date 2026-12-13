@@ -16,21 +16,25 @@ fn round(s: [F; 3], r: usize, rk: &[[F; 3]]) -> [F; 3] { let k = &rk[r]; let mut
     if is_full(r) { t = [cube(t[0]), cube(t[1]), cube(t[2])]; } else { t[2] = cube(t[2]); } mds(t) }
 fn pf(h: &str) -> F { let h = h.trim_start_matches("0x"); let h = format!("{:0>64}", h); let mut l = [0u64; 4];
     for i in 0..4 { l[3 - i] = u64::from_str_radix(&h[16 * i..16 * i + 16], 16).unwrap(); } F(l).mul(r2()) }
-const NW: usize = 14; const NP: usize = 14; const NC: usize = NW + NP; const NA: usize = 55;
+const NW: usize = 16; const NP: usize = 15; const NC: usize = NW + NP; const NA: usize = 62;
 // column indices
 const S0: usize = 0; const A0: usize = 3; const A1: usize = 4; const DD: usize = 5; const IX: usize = 6; const VV: usize = 7; const AC: usize = 8;
 const YY: usize = 9; const Y8: usize = 10;
 // slice 10 (C1): RG carried weight register (24-row cycle), KZ / KG per-proof constants Kzc / Kg (constant columns)
 const RG: usize = 11; const KZ: usize = 12; const KG: usize = 13;
+// slice 11 (C2): HH per-point leaf Horner (and T in the Horner block), EA per-query weighted accumulator
+const HH: usize = 14; const EA: usize = 15;
 // slice 8 packing: the four one-hot root flags e0..e3 become ONE column EB (tree index + 1 on path-end blocks, root picked
 // by quadratic interpolation); R1, R2, HF transcript bindings move to fixed-row bindings; YR is replaced by NEW (y is now
 // accumulated on the comp-tree path, the last of the three); Z0 is folded into HS = 2 / FN = 2 on the first row / block.
-const NEW: usize = 14; const ABS: usize = 15; const PATH: usize = 16; const TR: usize = 17; const FORK: usize = 18; const RNG: usize = 19; const EB: usize = 20; const SV: usize = 21;
-const WW: usize = 22; const W8: usize = 23; const HS: usize = 24; const FN: usize = 25;
+const NEW: usize = 16; const ABS: usize = 17; const PATH: usize = 18; const TR: usize = 19; const FORK: usize = 20; const RNG: usize = 21; const EB: usize = 22; const SV: usize = 23;
+const WW: usize = 24; const W8: usize = 25; const HS: usize = 26; const FN: usize = 27;
 // slice 10: KX = register gate / Kzc-Kg end flags (1 on Horner rows 104..127, 2 / 3 on the last row of the two OOD segments), KN = OOD Horner flag
-const KX: usize = 26; const KN: usize = 27;
+const KX: usize = 28; const KN: usize = 29;
+// slice 11: ES = 1 on the accumulate row of each point-end leaf block, 2 on the final-check row of the Horner block
+const ES: usize = 30;
 /// pb = [R0 R1 R2 HF H0], k3 = 1 + 2^D + 2^2D
-fn cons(c: &[F], n: &[F], p: &[F; 13], pb: &[F; 5], k3: F, al: &[F], rho: F, ch: &[F; 4], x5: &[F; 5], gk: &[F; 5]) -> F {
+fn cons(c: &[F], n: &[F], p: &[F; 13], pb: &[F; 5], k3: F, al: &[F], rho: F, ch: &[F; 4], x5: &[F; 6], gk: &[F; 8]) -> F {
     let (full, act, last) = (p[3], p[4], p[5]); let idle = one().sub(act).sub(last); let nl = one().sub(last); let nf = one().sub(full);
     let t = [c[0].add(p[0]), c[1].add(p[1]), c[2].add(p[2])];
     let m = mds([full.mul(cube(t[0])).add(nf.mul(t[0])), full.mul(cube(t[1])).add(nf.mul(t[1])), cube(t[2])]);
@@ -83,18 +87,32 @@ fn cons(c: &[F], n: &[F], p: &[F; 13], pb: &[F; 5], k3: F, al: &[F], rho: F, ch:
     // anchored on Horner rows 0..7: RG = kappa(iz + G igz) (lambda_t), RG(+8) = kappa iz (mu_t), RG(+16) = kappa igz (nu_t).
     // KN: Horner in G^2 over the inner OOD transcript blocks (oz,hz | ogz); KX = 2 / 3 binds KZ = G*acc / KG = G^5*acc. gk = [G, G^2, G^5, wi, 1/(wi-1)]
     let (kx, kn, knn) = (c[KX], c[KN], n[KN]);
-    let g8 = c[HS].mul(gk[3].mul(p[9]).sub(p[8]).mul(gk[4]));
-    let (vv8, vv16, rg8, rg16, rg24) = (x5[0], x5[1], x5[2], x5[3], x5[4]); let kk = kx.mul(kx.sub(one()));
-    let kq = [one().sub(kx).mul(rg24.sub(c[RG])),
-        g8.mul(c[RG].sub(vv16.mul(c[VV].add(gk[0].mul(vv8))))),
-        g8.mul(rg8.sub(vv16.mul(c[VV]))),
-        g8.mul(rg16.sub(vv16.mul(vv8))),
+    let mask = gk[3].mul(p[9]).sub(p[8]).mul(gk[4]); let g8 = c[HS].mul(mask);
+    let (vv8, vv16, rg8, rg16, rg24, rg32) = (x5[0], x5[1], x5[2], x5[3], x5[4], x5[5]); let kk = kx.mul(kx.sub(one()));
+    // slice 11: register period 32: rows 0..7 c1*lambda_t, 8..15 c2*lambda_t, 16..23 G*mu_t, 24..31 nu_t (c1 = G^(5+2aw), c2 = G^5)
+    let lam = vv16.mul(c[VV].add(gk[0].mul(vv8)));
+    let kq = [one().sub(kx).mul(rg32.sub(c[RG])),
+        g8.mul(c[RG].sub(gk[5].mul(lam))),
+        g8.mul(rg8.sub(gk[2].mul(lam))),
+        g8.mul(rg16.sub(gk[0].mul(vv16).mul(c[VV]))),
+        g8.mul(rg24.sub(vv16.mul(vv8))),
         last.mul(knn).mul(n[AC].sub(c[AC].mul(gk[1]).mul(two.sub(knn))).sub(n[A0])),
         kn.mul(nl).mul(n[AC].sub(c[AC])),
         kk.mul(kx.sub(fe(3))).mul(c[KZ].sub(gk[0].mul(c[AC]))),
         kk.mul(kx.sub(two)).mul(c[KG].sub(gk[2].mul(c[AC]))),
         n[KZ].sub(c[KZ]), n[KG].sub(c[KG])];
-    for k in 0..10 { acc = acc.add(al[45 + k].mul(kq[k])); } acc }
+    for k in 0..11 { acc = acc.add(al[45 + k].mul(kq[k])); }
+    // slice 11 (C2): leaf accumulation. HH = per-point Horner in G^2 over the leaf pairs (SV = 1 on point-start leaf blocks),
+    // EA += ES*RG*HH on the point-end row whose register phase holds that point's weight; EA resets on KX = 1 rows.
+    // Horner rows 0..7: HH accumulates T = sum(Kzc*mu_t + G*Kg*nu_t); ES = 2 on Horner row lf-1 checks EA - T == fin(y^8).
+    let (hh, ea, es) = (c[HH], c[EA], c[ES]); let s1 = kx.mul(kx.sub(two)).mul(kx.sub(fe(3))).mul(i2);
+    let cq = [c[NEW].add(c[ABS]).mul(nl).mul(n[HH].sub(hh)),
+        last.mul(n[NEW].add(n[ABS])).mul(n[HH].sub(hh.mul(gk[7]).mul(one().sub(n[SV]))).sub(gk[1].mul(n[A0])).sub(n[A1])),
+        n[EA].sub(ea.mul(one().sub(s1))).sub(es.mul(c[RG]).mul(hh)),
+        c[HS].mul(c[HS].sub(one())).mul(hh),
+        c[HS].mul(fe(3).sub(c[HS])).mul(n[HH].sub(hh).sub(mask.mul(c[KZ].mul(gk[6]).mul(rg16).add(gk[0].mul(c[KG]).mul(rg24))))),
+        es.mul(es.sub(one())).mul(ea.sub(hh).sub(n[AC]))];
+    for k in 0..6 { acc = acc.add(al[56 + k].mul(cq[k])); } acc }
 fn bnd(c: &[F], pb: &[F; 5], al: &[F]) -> F { al[28].mul(c[0].sub(pb[4])).add(al[29].mul(c[1].sub(c[A0]))).add(al[30].mul(c[2].sub(fe(2)))).add(al[31].mul(c[IX])).add(al[32].mul(c[A0].sub(pb[0]))) }
 fn canon_bits(x: F) -> Vec<u8> { let c = x.canon(); let mut b = vec![0u8; 256]; for i in 0..256 { b[i] = ((c[i / 64] >> (i % 64)) & 1) as u8; } b } // LSB first
 fn main() {
@@ -106,7 +124,7 @@ fn main() {
     let chunks: usize = args.iter().position(|a| a == "--chunks").map(|i| args[i + 1].parse().unwrap()).unwrap_or(1);
     let t0 = Instant::now();
     let txt = std::fs::read_to_string(dump).unwrap(); let mut lines = txt.lines();
-    let hd: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).map(|x| x.parse().unwrap()).collect(); let (dd, ipow) = (hd[0], hd[1]);
+    let hd: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).map(|x| x.parse().unwrap()).collect(); let (dd, ipow) = (hd[0], hd[1]); let (mwp, awp, awi) = (hd[3], hd[4], hd[5]);
     let pall: Vec<F> = lines.next().unwrap().split_whitespace().skip(1).map(pf).collect(); let pb = [pall[0], pall[1], pall[2], pall[3], pall[4]];
     // fixed-row bindings: (block, row, col, Some(pub index) | None, value)
     let rest: Vec<&str> = lines.collect();
@@ -139,11 +157,12 @@ fn main() {
     pvals[5][127] = one();
     let mut fpv = vec![F::default(); 128]; let lf = fin.len(); for r in 0..lf { fpv[r] = fin[lf - 1 - r]; } pvals.push(fpv);
     let zeta = root_of_unity(3); let wi = root_of_unity(9); let zch = pall[7]; let b0ch = pall[9];
-    let gch = pall[8]; let gk = [gch, gch.mul(gch), gch.pow_u(5), wi, wi.sub(one()).inv()];
+    let gch = pall[8]; let gk = [gch, gch.mul(gch), gch.pow_u(5), wi, wi.sub(one()).inv(), gch.pow_u(5 + 2 * awi as u64), gch.inv(), gch.pow_u(4)];
+    let lfn = fin.len(); let (mut jl, mut hhv) = (0usize, F::default());
     // slice 10: inner OOD transcript segments: blocks 3 .. 3+ncol+1 = (oz, hz), then ncol blocks of ogz
     let ovl = binds.iter().find(|b| b.1 == 127 && b.3 == Some(6)).unwrap().0 - 2; let ncol = (ovl - 2) / 2;
     let (s1e, s2s, s2e) = (3 + ncol + 1, 3 + ncol + 2, 3 + ovl - 1); let mut ka = F::default(); let (mut kzv, mut kgv) = (F::default(), F::default());
-    let mut hanc: Vec<(usize, [F; 24])> = vec![];
+    let mut hanc: Vec<(usize, [F; 32])> = vec![];
     let chv = [zch, wi.mul(zch), b0ch, b0ch.pow_u(8)];
     { let mut ps = vec![F::default(); 128]; let mut pq = vec![F::default(); 128]; let mut s12 = vec![F::default(); 128]; let mut pk = vec![F::default(); 128]; let mut sk = vec![F::default(); 128]; let mut su = vec![F::default(); 128];
       for t in 0..8 { let zt = zeta.pow_u(t as u64); ps[t] = zt; ps[8 + t] = zt; pq[t] = one(); pq[8 + t] = wi; s12[t] = one(); s12[8 + t] = one(); pk[16 + t] = zt.inv(); sk[16 + t] = one(); }
@@ -184,9 +203,15 @@ fn main() {
             for t in 0..8 { let zt = zeta.pow_u(t as u64); let x = yy.mul(zt); hint[t] = x.sub(chv[0]).inv(); hint[8 + t] = x.sub(chv[1]).inv();
                 let q = r.mul(zt.inv()); let mut sm = F::default(); let mut pw = one(); for _ in 0..8 { sm = sm.add(pw); pw = pw.mul(q); } hint[16 + t] = inv8.mul(sm); }
             if first_h { if cheat == 7 { hint[0] = hint[0].add(one()); } if cheat == 8 { hint[16] = hint[16].add(one()); } first_h = false; } }
-        if op == 9 { let mut w = [F::default(); 24]; for tt in 0..8 { let (iz, igz, kp) = (hint[tt], hint[8 + tt], hint[16 + tt]); w[tt] = kp.mul(iz.add(gch.mul(igz))); w[8 + tt] = kp.mul(iz); w[16 + tt] = kp.mul(igz); }
+        if op == 9 { let mut w = [F::default(); 32]; for tt in 0..8 { let (iz, igz, kp) = (hint[tt], hint[8 + tt], hint[16 + tt]); let lam = kp.mul(iz.add(gch.mul(igz)));
+                w[tt] = gk[5].mul(lam); w[8 + tt] = gk[2].mul(lam); w[16 + tt] = gch.mul(kp.mul(iz)); w[24 + tt] = kp.mul(igz); }
             if cheat == 9 && hanc.is_empty() { w[0] = w[0].add(one()); } hanc.push((bi * 128, w)); }
         let inov = bi >= 3 && bi <= s2e; if inov { ka = if bi == 3 || bi == s2s { a0 } else { ka.mul(gk[1]).add(a0) }; if bi == s1e { kzv = gch.mul(ka); } if bi == s2e { kgv = gk[2].mul(ka); } }
+        // slice 11: leaf pair blocks -> per-point Horner HH; SV = 1 on point starts; ES row = register phase of the point's weight
+        let (mut lstart, mut lrow, isleaf) = (false, 999usize, op == 0 || op == 1); if op == 0 { jl = 0; }
+        if isleaf { let w2 = [mwp / 2, awp / 2, 1][tree_id]; let j = jl; jl += 1;
+            if j < 8 * w2 { lstart = j % w2 == 0; if j % w2 == w2 - 1 { let tau = [0usize, 8, 16][tree_id] + j / w2; lrow = if tau == 0 { 32 } else { tau }; } }
+            hhv = if lstart { gk[1].mul(a0).add(a1) } else { hhv.mul(gk[7]).add(gk[1].mul(a0)).add(a1) }; }
         let (yi, y8i) = if op == 9 { (yy.inv(), y8.inv()) } else { (F::default(), F::default()) };
         let mut hacc = vec![F::default(); 129]; if op == 9 { for r in 0..128 { hacc[r + 1] = if r < lf { hacc[r].mul(y8).add(fin[lf - 1 - r]) } else { hacc[r] }; } }
         for r in 0..128 { let row = bi * 128 + r; for i in 0..3 { cols[i][row] = st[i]; }
@@ -196,7 +221,9 @@ fn main() {
             if isr { cols[A0][row] = b0[r]; cols[A1][row] = b1[r]; acc = acc.add(acc).add(acc).add(acc).add(b0[r].add(b0[r])).add(b1[r]); cols[AC][row] = acc; pre[SV - NW][row] = svr[r]; }
             else if op == 9 { cols[A0][row] = yi; cols[A1][row] = y8i; pre[SV - NW][row] = svb; } else { cols[A0][row] = a0; cols[A1][row] = a1; pre[SV - NW][row] = svb; }
             if inov { cols[AC][row] = ka; pre[KN - NW][row] = if bi == 3 || bi == s2s { fe(2) } else { one() }; }
-            if r == 127 && bi == s1e { pre[KX - NW][row] = fe(2); } if r == 127 && bi == s2e { pre[KX - NW][row] = fe(3); } if op == 9 && r >= 104 { pre[KX - NW][row] = one(); }
+            if r == 127 && bi == s1e { pre[KX - NW][row] = fe(2); } if r == 127 && bi == s2e { pre[KX - NW][row] = fe(3); } if op == 9 && r >= 96 { pre[KX - NW][row] = one(); }
+            if isleaf { cols[HH][row] = hhv; if lstart { pre[SV - NW][row] = one(); } if r == lrow { pre[ES - NW][row] = one(); } }
+            if op == 9 && r == lfn - 1 { pre[ES - NW][row] = fe(2); }
             cols[DD][row] = d; cols[IX][row] = ix; cols[VV][row] = if op == 9 { hint[r] } else { v };
             let fl = match op { 0 => NEW, 1 => ABS, 2 | 3 => PATH, 4 => TR, 5 => FORK, 8 | 9 => 0, _ => RNG }; if fl > 0 && !(op == 4 && bi == 0) { pre[fl - NW][row] = one(); }
             if (op == 2 || op == 3) && e < 3 { pre[EB - NW][row] = fe(e as u64 + 1); }
@@ -204,9 +231,16 @@ fn main() {
         outs = st; prev_rng = isr; }
     eprintln!("range_decomp_fail={rng_fail}");
     // slice 10: fill RG (anchors on Horner rows 0..23, forward through the block, back-filled to the previous Horner block, cyclic)
-    { let nh = hanc.len(); for (h, w) in &hanc { for r in 0..128 { cols[RG][h + r] = w[r % 24]; } }
-      for k in 0..nh { let h = hanc[k].0; let prev = (hanc[(k + nh - 1) % nh].0 + 128) % t; let cnt = (h + t - prev) % t; for i in 1..=cnt { let r = (h + t - i) % t; cols[RG][r] = cols[RG][(r + 24) % t]; } }
-      if cheat == 10 { kzv = kzv.add(one()); } for r in 0..t { cols[KZ][r] = kzv; cols[KG][r] = kgv; } }
+    { let nh = hanc.len(); for (h, w) in &hanc { for r in 0..128 { cols[RG][h + r] = w[r % 32]; } }
+      for k in 0..nh { let h = hanc[k].0; let prev = (hanc[(k + nh - 1) % nh].0 + 128) % t; let cnt = (h + t - prev) % t; for i in 1..=cnt { let r = (h + t - i) % t; cols[RG][r] = cols[RG][(r + 32) % t]; } }
+      if cheat == 10 { kzv = kzv.add(one()); } for r in 0..t { cols[KZ][r] = kzv; cols[KG][r] = kgv; }
+      // slice 11: T in the Horner block (HH rows 0..lf), then EA over the whole trace (cyclic; zero after each Horner reset)
+      for (h, _) in &hanc { let h = *h; cols[HH][h] = F::default(); for r in 0..127 { let cur = cols[HH][h + r];
+          cols[HH][h + r + 1] = if r < lfn && r < 8 { cur.add(kzv.mul(gk[6]).mul(cols[RG][h + r + 16]).add(gch.mul(kgv).mul(cols[RG][h + r + 24]))) } else { cur }; } }
+      let i2 = fe(2).inv(); let mut e = F::default();
+      for r in 0..t { cols[EA][r] = e; let kx = pre[KX - NW][r]; let s1 = kx.mul(kx.sub(fe(2))).mul(kx.sub(fe(3))).mul(i2);
+          e = e.mul(one().sub(s1)).add(pre[ES - NW][r].mul(cols[RG][r]).mul(cols[HH][r])); }
+      eprintln!("ea_wrap_zero={}", e == F::default()); }
     let wt = root_of_unity(log_t); let wn = root_of_unity(log_n); let s = fe(3);
     let tco: Vec<Vec<F>> = cols.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(cols);
     let prco: Vec<Vec<F>> = pre.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(pre);
@@ -231,7 +265,7 @@ fn main() {
         let nd = 1 + nbind; for _ in 0..o.len() { den.push(x.sub(one())); for bw in &bxs { den.push(x.sub(*bw)); } x = x.mul(w8); } batch_inv_inplace(&mut den);
         for k in 0..o.len() { let q = q0 + k; let j = (q + 8) % n8;
             let c: Vec<F> = (0..NC).map(|i| te[i][q]).collect(); let nx: Vec<F> = (0..NC).map(|i| te[i][j]).collect();
-            let x5 = [te[VV][(q + 64) % n8], te[VV][(q + 128) % n8], te[RG][(q + 64) % n8], te[RG][(q + 128) % n8], te[RG][(q + 192) % n8]];
+            let x5 = [te[VV][(q + 64) % n8], te[VV][(q + 128) % n8], te[RG][(q + 64) % n8], te[RG][(q + 128) % n8], te[RG][(q + 192) % n8], te[RG][(q + 256) % n8]];
             let mut bv = cons(&c, &nx, &ptab[q % 1024], &pb, k3, &alpha, rho, &chv, &x5, &gk).mul(zi8[q % 8]).add(bnd(&c, &pb, &alpha).mul(den[nd * k]));
             for (i, b) in binds.iter().enumerate() { bv = bv.add(alpha[NA + i].mul(c[b.2].sub(b.4)).mul(den[nd * k + 1 + i])); }
             o[k] = bv; } });
@@ -245,12 +279,14 @@ fn main() {
     let allc: Vec<&Vec<F>> = tco.iter().chain(prco.iter()).collect();
     // ood layout (slice 10): the 23 slice-9 columns at z and gz in their old order, H0..3, then RG KZ KG KX KN at z (50..54),
     // KZ KG KN at gz (55..57), VV at g^8 z, g^16 z (58, 59), RG at g^8 z, g^16 z, g^24 z (60..62)
-    let oc = |c: usize| if c < 11 { c } else { c + 3 }; let (z8p, z16p, z24p) = (wt.pow_u(8).mul(z), wt.pow_u(16).mul(z), wt.pow_u(24).mul(z));
+    let oc = |c: usize| if c < 11 { c } else { c + 5 }; let (z8p, z16p, z24p, z32p) = (wt.pow_u(8).mul(z), wt.pow_u(16).mul(z), wt.pow_u(24).mul(z), wt.pow_u(32).mul(z));
     let mut ood = vec![]; for c in 0..23 { ood.push(horner(allc[oc(c)], z)); } for c in 0..23 { ood.push(horner(allc[oc(c)], gz)); } for k in 0..4 { ood.push(horner(&hpc[k], z)); }
     for c in [RG, KZ, KG, KX, KN] { ood.push(horner(allc[c], z)); } for c in [KZ, KG, KN] { ood.push(horner(allc[c], gz)); }
     for (c, pt) in [(VV, z8p), (VV, z16p), (RG, z8p), (RG, z16p), (RG, z24p)] { ood.push(horner(allc[c], pt)); }
+    // slice 11: 63 = RG at g^32 z, 64..66 = HH EA ES at z, 67 / 68 = HH EA at gz
+    ood.push(horner(allc[RG], z32p)); for c in [HH, EA, ES] { ood.push(horner(allc[c], z)); } for c in [HH, EA] { ood.push(horner(allc[c], gz)); }
     let mut ob = vec![]; ob.extend_from_slice(&h); for v in &ood { ob.extend_from_slice(&v.be()); } h = kc(&[&ob]);
-    let gamma: Vec<F> = (0..63u64).map(|k| from_hash(&kc(&[&h, &u256(k)]))).collect();
+    let gamma: Vec<F> = (0..69u64).map(|k| from_hash(&kc(&[&h, &u256(k)]))).collect();
     let mut nf = 0usize; while (t >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; }
     let zeta = root_of_unity(3); let zi = zeta.inv(); let mut zinv8 = [one(); 8]; let mut zf = [one(); 8];
     for k in 1..8 { zinv8[k] = zinv8[k - 1].mul(zi); zf[k] = zf[k - 1].mul(zeta); } let inv8 = fe(8).inv();
@@ -261,9 +297,9 @@ fn main() {
         let mut res = vec![F::default(); tq];
         res.par_chunks_mut(CH).enumerate().for_each(|(ci, o)| { let m0 = ci * CH; let mut y = y0.mul(wt.pow_u(m0 as u64));
             let mut den = Vec::with_capacity(17 * o.len());
-            for _ in 0..o.len() { for tt in 0..8 { let x = y.mul(zf[tt]); den.push(x.sub(z)); den.push(x.sub(gz)); den.push(x.sub(z8p)); den.push(x.sub(z16p)); den.push(x.sub(z24p)); } den.push(y); y = y.mul(wt); }
+            for _ in 0..o.len() { for tt in 0..8 { let x = y.mul(zf[tt]); den.push(x.sub(z)); den.push(x.sub(gz)); den.push(x.sub(z8p)); den.push(x.sub(z16p)); den.push(x.sub(z24p)); den.push(x.sub(z32p)); } den.push(y); y = y.mul(wt); }
             batch_inv_inplace(&mut den);
-            for k in 0..o.len() { let mp = m0 + k; let d = &den[41 * k..41 * k + 41]; let mut vv = [F::default(); 8];
+            for k in 0..o.len() { let mp = m0 + k; let d = &den[49 * k..49 * k + 49]; let mut vv = [F::default(); 8];
                 for tt in 0..8 { let m = mp + tt * tq; let mut u = F::default(); let mut w = F::default();
                     for c in 0..23 { let cc = oc(c); u = u.add(gamma[2 * c].mul(v[cc][m].sub(ood[c]))); w = w.add(gamma[2 * c + 1].mul(v[cc][m].sub(ood[23 + c]))); }
                     for c in 0..4 { u = u.add(gamma[46 + c].mul(v[NC + c][m].sub(ood[46 + c]))); }
@@ -272,8 +308,11 @@ fn main() {
                     let e8 = gamma[58].mul(v[VV][m].sub(ood[58])).add(gamma[60].mul(v[RG][m].sub(ood[60])));
                     let e16 = gamma[59].mul(v[VV][m].sub(ood[59])).add(gamma[61].mul(v[RG][m].sub(ood[61])));
                     let e24 = gamma[62].mul(v[RG][m].sub(ood[62]));
-                    vv[tt] = u.mul(d[5 * tt]).add(w.mul(d[5 * tt + 1])).add(e8.mul(d[5 * tt + 2])).add(e16.mul(d[5 * tt + 3])).add(e24.mul(d[5 * tt + 4])); }
-                o[k] = fold8(&vv, beta0.mul(d[40]), &zinv8, inv8); } });
+                    for (i, c) in [HH, EA, ES].iter().enumerate() { u = u.add(gamma[64 + i].mul(v[*c][m].sub(ood[64 + i]))); }
+                    for (i, c) in [HH, EA].iter().enumerate() { w = w.add(gamma[67 + i].mul(v[*c][m].sub(ood[67 + i]))); }
+                    let e32 = gamma[63].mul(v[RG][m].sub(ood[63]));
+                    vv[tt] = u.mul(d[6 * tt]).add(w.mul(d[6 * tt + 1])).add(e8.mul(d[6 * tt + 2])).add(e16.mul(d[6 * tt + 3])).add(e24.mul(d[6 * tt + 4])).add(e32.mul(d[6 * tt + 5])); }
+                o[k] = fold8(&vv, beta0.mul(d[48]), &zinv8, inv8); } });
         for (mp, x) in res.into_iter().enumerate() { cur[r + bl * mp] = x; } }
     let (mut sc, mut wc) = (s.pow_u(8), wn.pow_u(8));
     let mut fri_trees: Vec<Tree> = vec![]; let mut fri_layers: Vec<Vec<F>> = vec![]; let mut fri_roots = vec![];
@@ -291,11 +330,11 @@ fn main() {
     let prove_s = t0.elapsed().as_secs_f64();
     let pa: Vec<F> = pco[..3].iter().flatten().cloned().collect(); let pbv: Vec<F> = pco[3..6].iter().flatten().cloned().collect();
     let header = format!("\"logC\":{},\"logT\":{},\"logBlowup\":{},\"nQueries\":{},\"powBits\":{},\"pub\":[{}],\"rootPre\":{},\"rootTrace\":{},\"rootComp\":{},\"ood\":[{}],\"friRoots\":[{}],\"finalCoeffs\":[{}],\"nonce\":{},\"periodicA\":[{}],\"periodicB\":[{}],\"bind\":[{}]",
-        dd, log_t, lb, nq, pow_bits, hx(&pall), hh(&[ptree.root()]), hh(&[ttree.root()]), hh(&[ctree.root()]), hx(&ood), hh(&fri_roots), hx(fin), nonce, hx(&pa), hx(&pbv), binds.iter().map(|b| { let kind = match b.3 { Some(i) => i as u128, None => 255 };
+        dd | (awi << 8), log_t, lb, nq, pow_bits, hx(&pall), hh(&[ptree.root()]), hh(&[ttree.root()]), hh(&[ctree.root()]), hx(&ood), hh(&fri_roots), hx(fin), nonce, hx(&pa), hx(&pbv), binds.iter().map(|b| { let kind = match b.3 { Some(i) => i as u128, None => 255 };
             format!("\"0x{:x}\"", (((b.0 * 128 + b.1) as u128) << 72) | ((b.2 as u128) << 64) | (kind << 56)) }).collect::<Vec<_>>().join(","));
     let bconst: Vec<F> = binds.iter().map(|b| if b.3.is_none() { b.4 } else { F::default() }).collect();
     let header = format!("{},\"bindConst\":[{}],\"innerFin\":[{}]", header, hx(&bconst), hx(&ifin));
-    let header_bytes = 32 * (ifin.len() + 1) + 32 * (pall.len() + 2 + 63 + fri_roots.len() + fin.len()) + 8 + 64;
+    let header_bytes = 32 * (ifin.len() + 1) + 32 * (pall.len() + 2 + 69 + fri_roots.len() + fin.len()) + 8 + 64;
     let mut sizes = vec![];
     for ci in 0..chunks { let (k0, k1) = (ci * nq / chunks, (ci + 1) * nq / chunks);
         let idx = sorted_unique(qs[k0..k1].to_vec());

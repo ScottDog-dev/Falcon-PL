@@ -146,7 +146,7 @@ fn dump2(air: &dyn Air, p: &Proof) -> String {
     let ov: Vec<F> = p.oz.iter().chain(&p.hz).chain(&p.ogz).cloned().collect(); h = tabs(&h, &ov);
     let hood = h; let gc = fh(&h, 1000); let b0c = fh(&h, 5);
     for rt in &p.fri_roots { h = kc(&[&h, rt]); } h = tabs(&h, &p.fin); h = kc(&[&h, &nb(p.nonce)]); let hf = poseidon::h2f(&h);
-    let z = F::default(); let mut o = format!("H {} {} {}\nP {} {} {} {} {} {} {} {} {} {}\n", dd, p.pow, p.nq, r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex(),
+    let z = F::default(); let mut o = format!("H {} {} {} {} {} {}\nP {} {} {} {} {} {} {} {} {} {}\n", dd, p.pow, p.nq, air.mw() + (air.mw() & 1), air.aw() + (air.aw() & 1), air.aw(), r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex(),
         poseidon::h2f(&hr2).hex(), poseidon::h2f(&hood).hex(), zc.hex(), gc.hex(), b0c.hex());
     // bindings "B block row col pubidx" / constants "C block row col value"; challenge forks are appended after the queries
     let nblk = 3 + ov.len() + p.fri_roots.len() + p.fin.len() + 2 + p.q.iter().map(|q| { let f = |v: usize| (v + 2) / 2; f(q.mv.len()) + f(q.av.len()) + f(q.cv.len()) + q.mp.len() + q.ap.len() + q.cp.len() + 3 }).sum::<usize>();
@@ -167,13 +167,16 @@ fn dump2(air: &dyn Air, p: &Proof) -> String {
     for k in [4u64, 1000, 5] { bl(8, 9, "0".into(), fe(k), z); }
     o }
 fn pfind<P: Fn(&u64) -> bool + Sync>(f: P) -> Option<u64> { let mut b = 0u64; loop { if let Some(x) = (b..b + 65536).into_par_iter().find_first(|x| f(x)) { return Some(x); } b += 65536; } }
-/// slice 10: pad a tree to an even width (each point's leaf values then start at an even position)
-fn padc<'a>(mut v: Vec<&'a [F]>, z: &'a [F]) -> Vec<&'a [F]> { if v.len() % 2 == 1 { v.push(z); } v }
+/// slice 10/11: pad a tree to an even width with a LEADING zero column (each point's values start at an even position,
+/// and the leading zero leaves the point's Horner sum in G^2 unchanged)
+fn padc<'a>(mut v: Vec<&'a [F]>, z: &'a [F]) -> Vec<&'a [F]> { if v.len() % 2 == 1 { v.insert(0, z); } v }
 fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     let dm = dom(lb); let (n, c0, s, wn, wt) = (dm.n, dm.c0, dm.s, dm.wn, dm.wt); let bl = 1usize << lb;
     let interp_lde = |cols: &Vec<Vec<F>>| -> (Vec<Vec<F>>, Vec<Vec<F>>) { let co: Vec<Vec<F>> = cols.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); let l = co.par_iter().map(|c| coset_eval(c, s, wn, n)).collect(); (co, l) };
     let zcol = vec![F::default(); n]; // slice 10: leaf padding column (zero) when a tree width is odd
-    let mc = air.main(); let (mco, ml) = interp_lde(&mc); let mt = commit(&padc(ml.iter().map(|c| &c[..]).collect::<Vec<_>>(), &zcol), c0);
+    let mc = air.main(); let (mco, mut ml) = interp_lde(&mc);
+    // slice 11 test cheat: wrong committed leaf values (every even LDE position of main column 0 + 1), Merkle paths stay valid
+    if std::env::var("FPL_CHEAT_LEAF").is_ok() { for i in (0..n).step_by(2) { ml[0][i] = ml[0][i].add(one()); } } let mt = commit(&padc(ml.iter().map(|c| &c[..]).collect::<Vec<_>>(), &zcol), c0);
     let mut h = kc(&[&h0(air, lb, nq, pow), &mt.root()]); let ch = [fh(&h, 1), fh(&h, 2)];
     let ac = air.aux(&mc, &ch); drop(mc); let (aco, al) = interp_lde(&ac); drop(ac); let at = commit(&padc(al.iter().map(|c| &c[..]).collect::<Vec<_>>(), &zcol), c0);
     h = kc(&[&h, &at.root()]); let alpha = fh(&h, 3); let d = pubs(air.sigs(), ch[0]); let (mw, aw) = (air.mw(), air.aw());
@@ -223,11 +226,11 @@ fn verify(air: &dyn Air, p: &Proof) -> Result<(), &'static str> {
     let (zinv8, zf, inv8) = z8();
     for (k, q) in p.q.iter().enumerate() { let j = qidx(&h, k, c0);
         if q.mv.len() != 8 * mwp || q.av.len() != 8 * awp || q.cv.len() != 16 || q.fri.len() != nf - 1 { return Err("query shape"); }
-        if (mw < mwp && (0..8).any(|t| q.mv[t * mwp + mw] != F::default())) || (aw < awp && (0..8).any(|t| q.av[t * awp + aw] != F::default())) { return Err("pad"); }
+        if (mw < mwp && (0..8).any(|t| q.mv[t * mwp] != F::default())) || (aw < awp && (0..8).any(|t| q.av[t * awp] != F::default())) { return Err("pad"); }
         if !vpath(&p.roots[0], &q.mv, j, &q.mp) { return Err("merkle main"); } if !vpath(&p.roots[1], &q.av, j, &q.ap) { return Err("merkle aux"); } if !vpath(&p.roots[2], &q.cv, j, &q.cp) { return Err("merkle comp"); }
         let y = s.mul(wn.pow_u(j as u64)); let mut v = [F::default(); 8];
         for t in 0..8 { let x = y.mul(zf[t]); let (iz, igz) = (x.sub(z).inv(), x.sub(gz).inv()); let (mut az, mut agz) = (F::default(), F::default());
-            for c in 0..ncol { let f = if c < mw { q.mv[t * mwp + c] } else { q.av[t * awp + c - mw] }; az = az.add(gam[2 * c].mul(f.sub(p.oz[c]))); agz = agz.add(gam[2 * c + 1].mul(f.sub(p.ogz[c]))); }
+            for c in 0..ncol { let f = if c < mw { q.mv[t * mwp + (mwp - mw) + c] } else { q.av[t * awp + (awp - aw) + c - mw] }; az = az.add(gam[2 * c].mul(f.sub(p.oz[c]))); agz = agz.add(gam[2 * c + 1].mul(f.sub(p.ogz[c]))); }
             az = az.add(gam[2 * ncol].mul(q.cv[2 * t].sub(p.hz[0]))).add(gam[2 * ncol + 1].mul(q.cv[2 * t + 1].sub(p.hz[1]))); v[t] = az.mul(iz).add(agz.mul(igz)); }
         let mut e = fold8(&v, beta0.mul(y.inv()), &zinv8, inv8); let (mut sc, mut wc) = (s.pow_u(8), wn.pow_u(8)); let mut jj = j; let mut size = c0;
         for (i, (vals, pth)) in q.fri.iter().enumerate() { let c = size / FOLD; let u = jj & (c - 1); let t = jj / c;

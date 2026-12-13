@@ -1219,3 +1219,77 @@ The honest runs ran one at a time, with no other jobs of mine on the brain. The 
 term C_t, weighted by RG at the matching phase (lambda_t, mu_t). Accumulate Σmu_t and Σnu_t, then check, in the Horner block,
 e = Σ(lambda_t·S_t + mu_t·C_t) − Kzc·Σmu_t − G·Kg·Σnu_t == fin(y^8). The padding zero in an odd segment shifts that segment's
 Horner by a known factor of G^2. Room in (a) is the headroom above, and C2's extra columns will be measured against it.
+
+## 27. M4 slice 11 (step 2C2): leaf accumulation with the carried register and e == fin(y^8) in the circuit, measured
+
+With C2 in place, the outer circuit now does the inner query check end to end for every query: the inner leaf values,
+Merkle paths, query point, DEEP quotients, fold-8 and the final polynomial. Each query must satisfy
+e = sum over t of kappa_t·v_t == fin(y^8), where every input is either absorbed by the sponge or proven in the circuit.
+
+**Inner proof (m3) change.** The pad column is now a LEADING zero (when a tree's width is odd), so a point's Horner sum in G^2 is exact.
+The inner verifier was updated to match, and the inner self-tests pass (tests_failed=0) on the honest dumps. The dump header now
+carries "mwp awp aw" (the padded main and aux widths and the aux width).
+
+**Equation.** With the reversed gammas from section 26, for each point t:
+e = sum_t [c1·lambda_t·HM_t + c2·lambda_t·HA_t + G·mu_t·HC_t] - sum_t [Kzc·mu_t + G·Kg·nu_t], where c1 = G^(5+2aw), c2 = G^5.
+HM_t, HA_t and HC_t are point t's Horner sums in G^2 over the main, aux and comp leaf values.
+
+**Circuit.**
+- **Register.** The period is now 32 instead of 24, and the gate is off on Horner rows 96..127. Rows 0..7 hold c1·lambda_t,
+  8..15 hold c2·lambda_t, 16..23 hold G·mu_t and 24..31 hold nu_t. Each is anchored on Horner rows 0..7 against the B hints.
+  The cycle now uses RG at g^32·z (one more OOD value, so 6 DEEP denominators per point).
+- **HH** (new witness): the per-point Horner over the leaf pair blocks, HH' = HH·G^4·(1 - SV') + G^2·a0' + a1'.
+  It is constant inside the NEW and ABS blocks. SV was free in leaf blocks and now marks point starts, so no new flag column is needed.
+- **EA** (new witness): EA' = EA·(1 - [KX = 1]) + ES·RG·HH. ES (new setup column) is 1 on row tau of each point-end leaf block,
+  where tau is the register phase of that point's weight (t, 8+t or 16+t, and 32 for tau = 0). Because 128 ≡ 0 mod 32, the row is
+  the same in every query. EA is forced to zero on the reset rows, so each query starts from 0.
+- **T and the final check.** On Horner rows 0..7, HH accumulates T = sum(Kzc·mu_t + G·Kg·nu_t) from RG(+16) and RG(+24),
+  starting from HH = 0 at row 0. On Horner row lf-1, ES = 2 checks EA - T == AC(next row), which is fin(y^8).
+- Columns: witness 14 -> 16 (HH, EA), setup 14 -> 15 (ES). 6 new constraints (alpha 56..61), plus 1 for the 4th register
+  anchor. NA = 62, and bindings start at alpha 62. The highest degree is 4 trace columns + 1 periodic, inside the existing bound.
+- aw is fixed by the circuit shape, like rootPre. It is deployed packed in the constructor's logC argument (bits 8 and up), which
+  keeps the constructor signature unchanged.
+
+**Measured on anvil.** All runs used 4 real signatures, inner b64, pow 20, outer pow 20, on the brain with FPL_GPU=1.
+The honest runs ran one at a time, with no other jobs of mine on the brain. The cheats ran afterwards.
+
+| profile | config | outer blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | b64 Q14, 2 chunks | 5,992 (8,192) | 2^20 | 451.0 (455.0) | 10.73 GB | 2 | 12,065,306 | 6,055,724 | 198,792 B (99,908 B) |
+| (a) provable | b64 Q27, 3 chunks | - | 2^21 | not measured in this pass (see notes) | - | - | - | - | - |
+
+- (b) stays at **2 transactions**. Every verify transaction had status 1, and only the last chunk emitted Accepted.
+- Against section 26, (b) costs +695,888 gas (+6.1%) and +11,200 B of calldata (max per tx 94,148 -> 99,908 B).
+- **Prove time caveat:** the (b) prove time (451 s against 169 s in section 26) was measured while the brain was under memory pressure
+  from processes that are not mine (about 103 to 110 GB of 123 GB in use, and swap full). No other job of mine was running. The time is
+  as measured, but it is not comparable to section 26.
+- **Contract size:** the verifier's runtime is now 25,474 B, over the EIP-170 limit of 24,576 B. Anvil was run with
+  --disable-code-size-limit on the forge script (anvil itself already had a raised limit). Before a real deployment, the verifier has to be split,
+  for example by moving the slice 10/11 OOD constraint functions into a library or a helper contract. Deploying it costs 6,931,916 gas.
+- **(a) b64 Q27, 3 chunks: not measured in this pass.** The honest (a) run was started straight after (b), alone, but under the same
+  memory pressure it had not finished after more than 13 minutes (in section 26 it took 6 min 14 s at 19.4 GB peak). It was stopped
+  by exact PID. Extrapolated from (b)'s measured +823 B per query (an estimate, not measured): about 128.5 KB per (a) transaction, so it
+  is expected to fit in 3 chunks. This has to be measured next.
+
+**Tamper tests (forge, 43).**
+- 43/43 pass on the regenerated 2^17 fixture. New tests:
+  - **Wrong leaf value with a valid Merkle path.** The inner prover runs with FPL_CHEAT_LEAF=1, which adds 1 to every even LDE
+    position of main column 0 BEFORE committing, so every opened path is valid. The outer prover reports h_low=false and the proof is rejected.
+  - **Tampered EA at z.** Reverts with "ood".
+  - All the earlier prover cheats (1..10, including a wrong fin with `--cheat 6`) report h_low=false and are rejected.
+- Full size: 43/43 pass with the (b) chunks loaded as the main and staged proofs. The full-size prover cheats (a wrong leaf with a valid path on (b), and a wrong fin on (a)) were not run in this pass, for the same reason as above.
+
+**What remains: the ring/norm gate block and its copy argument.** The outer circuit now checks that the inner FRI and DEEP
+openings are consistent with the inner commitments and the inner final polynomial. It does NOT yet check the inner AIR itself
+at the inner OOD point, that is, the inner verifier's "ood" step: comp_at(z) == hz0 + z^NN·hz1. That step needs:
+1. **Inner AIR constraints at z, in the circuit.** The bits AIR (norm: bit decompositions of s1 and s2 and the squared-norm bound) and the
+   logup AIR (ring: s1 + s2·h = c mod q via NTT-free products) evaluated over oz and ogz (89 columns at z and g·z). This is the
+   ring/norm gate block: one or more fixed blocks per proof that take the oz/ogz values (already absorbed as transcript blocks and
+   held in AC/KN Horner form) as gate inputs.
+2. **Copy argument.** The gate block must read the SAME oz/ogz values that the transcript blocks absorb. The plan is a permutation/logup
+   copy argument between the transcript blocks (where each value is absorbed) and the gate block's input cells, with a challenge drawn
+   after both are committed. Alternatively, the gate inputs can be re-absorbed into a second sponge whose digest is bound to HOOD.
+3. **Inner challenges ch0, ch1 (logup) and alpha (composition)** derived in the circuit from the transcript (like Z, G and B0 in
+   section 22), plus the public-signature term pubs(sigs, ch0), z^NN, and the vanishing and boundary quotients at z.
+4. **Measure the size.** Its cost is per proof, not per query (one gate block set per proof), so it should add rows rather than
+   per-query bytes. The per-transaction calldata impact still has to be measured.
