@@ -21,7 +21,7 @@ contract LoaderW2 is Test {
         uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
         for (uint256 i = 0; i < 10; i++) p.pub[i] = pub[i];
-        for (uint256 i = 0; i < 44; i++) p.ood[i] = ood[i];
+        for (uint256 i = 0; i < 60; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
         rootPre = vm.parseJsonBytes32(j, ".rootPre");
@@ -42,6 +42,7 @@ contract LoaderW2 is Test {
         p.compNodes = vm.parseJsonBytes32Array(j, ".compNodes");
         p.friVals = vm.parseJsonUintArray(j, ".friVals");
         p.friNodes = vm.parseJsonBytes32Array(j, ".friNodes");
+        p.innerFin = vm.parseJsonUintArray(j, ".innerFin");
         prm = [vm.parseJsonUint(j, ".logT"), vm.parseJsonUint(j, ".logBlowup"), vm.parseJsonUint(j, ".nQueries"), vm.parseJsonUint(j, ".powBits")];
     }
     function _deploy(uint256[4] memory prm) internal returns (StarkVerifierW2) {
@@ -193,6 +194,28 @@ contract StarkVerifierW2Test is LoaderW2 {
     function testWrongChallengeCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
         (p, prm) = _load(vm.envOr("STARK_CHEAT4", string("proofs/w2c4.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+    /// slice 7: the public fin list is bound to the fin transcript cells; a changed coefficient breaks the binding
+    function testWrongInnerFinRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.innerFin[0] = addmod(p.innerFin[0], 1, PP);
+        vm.expectRevert(); v.verify(p);
+    }
+    function testShortInnerFinRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); uint256[] memory f = new uint256[](p.innerFin.length - 1);
+        for (uint256 i = 0; i < f.length; i++) f[i] = p.innerFin[i]; p.innerFin = f;
+        vm.expectRevert(); v.verify(p);
+    }
+    /// prover flips one direction bit in the y running product (index bits unchanged)
+    function testWrongBitCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT5", string("proofs/w2c5.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+    /// prover publishes a wrong fin coefficient (and runs Horner over it)
+    function testWrongFinCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT6", string("proofs/w2c6.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 }

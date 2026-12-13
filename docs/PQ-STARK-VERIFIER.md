@@ -981,3 +981,58 @@ Proving ran on the brain with FPL_GPU=1, with other load on the machine.
    now unblocked: Z, G and B0 are proven values in the circuit, and the weights are powers of G.
 2. The ring/norm gate block.
 3. Packing the fixed columns, aiming for 1 tx for (b).
+
+## 23. M4 slice 7 (step 2A): query point y, y^8, inner fin as a public periodic column, Horner block per query
+
+This is sub-slice A of step 2 (section 22). It does **not** yet check DEEP or the fold: that comes in B (inverses and fold
+weights as checked hints) and C (leaf accumulation and the final equation e == fin(y^8)). After A the circuit computes,
+for every query, y = 3·wn^j and fin(y^8) from the proven index bits and the transcript-bound fin, but nothing compares
+fin(y^8) with a folded DEEP value yet.
+
+**Inner proof (m3 dump2):** an "I" line with the inner final-polynomial coefficients, and one Horner block (op 9) per query
+after the index-range block. The inner proof itself is unchanged.
+
+**Outer circuit:**
+- 2 new witness columns: YY (y) and Y8 (y^8).
+- 6 new setup columns: WW and W8 (wn^(2^d) and its 8th power on main-tree path blocks, 1 elsewhere), YR (reset at the
+  query's first leaf block and at row 0), HS (Horner rows), FN (fin transcript blocks), Z0 (accumulator zero start).
+- 1 new periodic column FP (period 128). Rows 0..L-1 hold fin in Horner order, from the **public** fin list. The verifier
+  evaluates it at z^(T/128) by barycentric interpolation, with one batched inversion.
+- 8 new transition constraints (alpha 33..40):
+  - YY and Y8 are constant inside a block. At a block boundary, y <- y·(1 + d·(W - 1)), reset to 3 and 3^8.
+  - Horner: AC' = AC·Y8 + FP on the HS rows, with AC = 0 at Z0.
+  - Fin binding accumulator: AC' = AC·rho + a0 across the fin transcript blocks.
+- 1 new fixed-row binding (kind 254). It ties the accumulator at the last fin block to Horner(fin, rho), computed on-chain
+  from the public fin. rho = keccak(pub, fin) is drawn after HF (which commits the in-circuit transcript cells) and fin are
+  fixed. The public fin is also hashed into the outer transcript before the alphas.
+- Proof struct: + innerFin (64 values). The verifier is now 28 committed columns (11 witness + 17 setup), and the ood
+  vector has 60 entries.
+
+**Measured on anvil.** All runs used 4 real signatures, Poseidon/logUp inner proofs at inner b64 with pow 20, and outer
+pow 20. Proving ran on the brain with FPL_GPU=1. In this pass the full-size runs overlapped each other on the brain (the
+b honest run shared the machine with the two cheat runs for its last minutes), so the prove times are wall-clock under
+load, not clean timings.
+
+| profile | config | inner blocks (padded) | outer rows | prove s (wall) | peak RSS | txs | verify gas total | max gas / tx | calldata total (max / tx) |
+|---|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | b64 Q14, 2 chunks | 5,936 (8,192) | 2^20 | 420.8 (424.6) | 9.82 GB | 2 | 10,726,124 | 5,372,902 | 187,496 B (93,924 B) |
+
+- Compared with section 22 at the same config, (b) costs +1,931,089 gas (+22%) and +35,200 B of calldata (8 more columns
+  opened per query, plus fin).
+- StarkVerifierW2 now costs 5,434,781 gas to deploy.
+
+**Tamper tests (forge, 36 tests).**
+- 36/36 pass on the 2^17 fixture, including the new tests: a wrong public fin coefficient, a fin list one coefficient
+  short, a prover that flips one direction bit in the y product (index bits unchanged; the prover reports h_low=false),
+  and a prover that publishes a wrong fin (h_low=false, and the binding fails).
+- Full size: on the (b) chunks, the honest, staged, tampered, binding, challenge and wrong-inner-fin tests pass.
+- Full-size cheat (b): `--cheat 5` (one flipped bit in the y product), 2 chunks. The prover reported h_low=false, and the verifier rejected
+  each chunk.
+- (a) b64 at 3 tx: see the addendum below.
+
+One brain run note: the brain binary printed the wrong vector into the JSON "innerFin" field. A shadowed variable printed
+the outer final coefficients instead; the proof itself used the inner fin. This is fixed in source, and the full-size JSONs
+were restored from the dump's I line (tools: /workspace/pqw4/fixfin.py, not committed). The fixture proofs were regenerated
+with the fixed binary.
+
+**Next:** B (iz_t, igz_t, kappa_t as product-checked hints), then C (leaf accumulation and e == fin(y^8)).
