@@ -11,6 +11,7 @@ const MIN_FINAL: usize = 16;
 const CH: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(C)]
 struct F([u64; 4]);
 fn geq(a: &[u64; 4]) -> bool { for i in (0..4).rev() { if a[i] != P[i] { return a[i] > P[i]; } } true }
 fn subp(a: &mut [u64; 4]) { let mut br = 0u64; for i in 0..4 { let (d1, b1) = a[i].overflowing_sub(P[i]); let (d2, b2) = d1.overflowing_sub(br); a[i] = d2; br = (b1 | b2) as u64; } }
@@ -48,7 +49,11 @@ fn root_of_unity(lg: u32) -> F { let pm1 = [0u64, 0, 0, 0x0800000000000011]; let
     for i in 0..4 { let lo = pm1[i] >> lg; let hi = if i < 3 && lg > 0 { pm1[i + 1] << (64 - lg) } else { 0 }; e[i] = lo | hi; } fe(3).pow(&e) }
 fn u256(x: u64) -> H32 { let mut o = [0u8; 32]; o[24..].copy_from_slice(&x.to_be_bytes()); o }
 fn kc(parts: &[&[u8]]) -> H32 { let mut k = Keccak256::new(); for p in parts { k.update(p); } k.finalize().into() }
+#[cfg(gpu)] extern "C" { fn fpl_gpu_ntt(a: *mut F, w: *const F, one: *const F, n: usize, lg: i32) -> i32; }
+#[cfg(gpu)] static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[allow(dead_code)] fn gpu_on() -> bool { static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *G.get_or_init(|| std::env::var("FPL_GPU").map(|v| v == "1").unwrap_or(false)) }
 fn ntt(a: &mut [F], w: F) {
+    #[cfg(gpu)] { if a.len() >= (1 << 16) && gpu_on() { let _g = GPU_LOCK.lock().unwrap(); let o = one(); let rc = unsafe { fpl_gpu_ntt(a.as_mut_ptr(), &w, &o, a.len(), a.len().trailing_zeros() as i32) }; assert_eq!(rc, 0, "gpu ntt"); return; } }
     let n = a.len(); let lg = n.trailing_zeros();
     for i in 0..n { let j = i.reverse_bits() >> (usize::BITS - lg); if i < j { a.swap(i, j); } }
     let mut tw = vec![one(); n / 2]; for k in 1..n / 2 { tw[k] = tw[k - 1].mul(w); }

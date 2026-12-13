@@ -594,3 +594,33 @@ Each row is a proof of Poseidon permutations at the sizes the inner verifier nee
 - A full outer proof of a real ring/norm inner proof.
 
 ESTIMATE: wiring adds a permutation/lookup argument (about 3-6 more columns) and the arithmetic adds about 10-25% rows. At the 2^21 row count, (b) would likely move from 1 tx to 2 txs, or would need b64.
+
+
+## 17. M4 slice 2: outer prover RAM cut (streamed) + GPU NTT
+
+### 17.1 What changed (fpl-stark-pos v0.5, tools/pq-stark/m4)
+- **Streamed LDE.** The n = bl x T evaluation domain is processed as bl cosets of size T, one at a time. A Merkle leaf's 8 points (j + t*n/8) always lie in the same coset (j mod bl), so leaf hashes and the DEEP + first-fold values are produced coset by coset. No n-sized column is ever held. It takes three passes: trace leaves, composition leaves, then DEEP/fold.
+- **Composition on an 8T sub-coset only** (deg H < 4T). The upper 4T coefficients double as the low-degree check. Periodic columns there come from a 1,024-entry table.
+- **Query openings** are evaluated from coefficients (Horner) instead of read from stored LDE columns.
+- **GPU (optional):** FPL_GPU_LIB at build time and FPL_GPU=1 at run time route NTTs of 2^16 points or more to libfplgpu.so. That library holds our v2 HIP kernels (LDS first stages + radix-4) plus an FFI entry point with cached on-device twiddles (gpu/fplgpu.hip).
+  - Merkle leaf hashing stays on the CPU, because our GPU leaf kernel assumes contiguous 8-value leaves while these leaves are interleaved across columns.
+- **Correctness:** proofs are byte-identical to the previous prover. Checked for p10 and p20 b32 Q16 (CPU streamed vs old), and for the GPU vs CPU-streamed outputs of p20 b32, p20 b64, p21 b32 (both chunks) and p21 b64 (both chunks). The 14/14 forge tests pass on the regenerated fixtures.
+
+### 17.2 Measured (brain; 20-bit PoW; same proofs, so same calldata and gas as section 16)
+- Gas for (a) b64 was measured on anvil this pass. The other gas figures are from section 16 for byte-identical proofs.
+- The brain had about 25-29 GB free (Ollama untouched).
+
+| Profile | Rows | Blowup/Q | Txs | Gas total | Calldata B | Old prove s / RAM (16.3) | Streamed CPU s / RAM | Streamed + GPU NTT s / RAM |
+|---|---|---|---|---|---|---|---|---|
+| (b) conjectured | 2^20 | b32 Q16 | 1 | 5,008,521 | 83,236 | 20.2 / 11.3 GB | 37.5 / 1.5 GB | 19.2 / 1.5 GB |
+| (b) conjectured | 2^20 | b64 Q14 | 1 | 4,475,754 | 75,492 | 40.4 / 22.2 GB | 72.7 / 1.9 GB | 37.7 / 2.0 GB |
+| (a) provable | 2^21 | b32 Q32 | 2 | 10,685,335 | 86,660 + 86,788 | 39.6 / 22.5 GB | 78.2 / 3.0 GB | 41.2 / 2.9 GB |
+| (a) provable | 2^21 | b64 Q27 | 2 | 9,242,826 (4,473,807 + 4,769,019) | 74,468 + 79,012 | not run (about 45 GB) | 153.0 / 3.6 GB | 78.7 / 3.7 GB |
+
+- RAM targets are met: (b) is at most 2.0 GB (target 8 GB) and (a) at most 3.7 GB (target 16 GB).
+- Streaming alone doubles CPU time, because it runs bl x 14 NTTs of size T instead of 7 NTTs of size n and recomputes twiddles per call. The GPU NTT recovers that, so total time is back to the old in-memory prover's at a fraction of the RAM.
+- Profile (a) at b64 now runs: 9.24M gas over 2 txs, versus 10.69M at b32.
+- Remaining CPU cost is the Keccak leaf hashing and the DEEP arithmetic. The next levers are a GPU leaf kernel for interleaved leaves and moving the DEEP/fold step onto the GPU (estimate: roughly another 2x, not measured).
+
+### 17.3 Step 2 (I/O wiring, in-circuit DEEP/FRI, outer proof of a real inner proof): not done this pass
+Not started; the RAM cut and the GPU path took this pass. The design and estimate are in section 16.4.
