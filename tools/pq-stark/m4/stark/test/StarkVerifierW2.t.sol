@@ -21,7 +21,7 @@ contract LoaderW2 is Test {
         uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
         for (uint256 i = 0; i < 10; i++) p.pub[i] = pub[i];
-        for (uint256 i = 0; i < 50; i++) p.ood[i] = ood[i];
+        for (uint256 i = 0; i < 63; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
         rootPre = vm.parseJsonBytes32(j, ".rootPre");
@@ -223,6 +223,23 @@ contract StarkVerifierW2Test is LoaderW2 {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
         (p, prm) = _load(vm.envOr("STARK_CHEAT7", string("proofs/w2c7.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
+    }
+
+    function testWrongRegisterCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT9", string("proofs/w2c9.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+
+    function testWrongKzCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT10", string("proofs/w2c10.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+
+    function testTamperedRegisterOodRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.ood[62] ^= 1; // RG at g^24 z (slice 10)
+        vm.expectRevert(bytes("ood")); v.verify(p);
     }
     /// slice 9: prover puts a wrong fold weight hint (kappa_0 + 1)
     function testWrongKappaHintCheatRejected() public {
