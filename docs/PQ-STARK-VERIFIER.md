@@ -862,3 +862,63 @@ version is in the table. Ways to bring (b) back to 1 tx (not done here, so not m
   the safe plan.
 - **Composition RAM (item 4):** not done. The 8T composition holds NC*8T values, which is now the biggest RAM term
   (see the table).
+
+
+## 21. Next pass: inner FRI layers, and what "complete recursion" still needs (status + plan, no new measurements)
+
+### Item 1 (inner FRI-layer Merkle paths): there are none to wire
+The inner trace has NN = 512 rows. With fold 8 and MIN_FINAL = 16, nfolds() = 1, so the inner FRI is one fold from the
+DEEP layer straight to a final polynomial of 512/8 = 64 coefficients, which the transcript absorbs in clear. There are
+no committed FRI layers, no FRI roots and no FRI Merkle paths. The three layer-0 trees (main, aux, comp) are the only
+inner Merkle trees, and section 19/20 already wire all of them.
+
+Checked on the measured slice-5 block lists. Transcript blocks = 3 roots + 180 OOD values (2 x 89 columns + 2) + 0 FRI
+roots + 64 final coefficients + 1 nonce = 248, in all three dumps (fixture, (b) b64 and (a) b64).
+
+So the remaining recursion work is arithmetic only. It is listed below with labelled ESTIMATES. None of it is built
+yet. Item 3 (anvil at (b) 2 tx and (a) 3 tx with full-size cheats) has to wait for it.
+
+### Item 2: design for the in-circuit DEEP, fold and final check, and the ring/norm check
+1. **Challenges in-circuit:** ch1, ch2, alpha, z, gamma and beta0 are hash2(h_i, k) branches off the transcript chain.
+   They use the fork block type that already exists, with the branch point held in a carried column. Two inner changes
+   (Poseidon mode) make this cheap:
+   - (a) use h2f (identity on canonical output) instead of from_hash's top-bit mask, so no decomposition is needed;
+   - (b) derive the DEEP gammas as powers of one challenge g (gamma_k = g^(k+1)) instead of 2*89+2 independent
+     hashes. The z-term and gz-term weights of a column then differ by a factor g, and the whole DEEP sum becomes one
+     Horner-style accumulation.
+2. **DEEP + fold + final check per query, using linearity:** fold8 is linear in the 8 DEEP values. So
+   e = sum_t lambda_t * sum_c g^(2c+1) f_(t,c) - K, where:
+   - lambda_t = kappa_t/(x_t - z) + g*kappa_t/(x_t - gz), with kappa_t the fold8 Lagrange weight at r = beta0/y;
+   - y = s * wn^j comes from the same index bits (ix) that slice 5 already binds;
+   - K is one per-proof constant made from the OOD values.
+
+   The accumulation can run inside the existing leaf-sponge blocks, because they already carry every opened value
+   (a0, a1). It needs extra columns: an accumulator, a running power, and the current lambda.
+
+   A per-query prelude block computes y, the 8 x_t, the 16 inverses (witness inverse plus a product check), r, kappa_t and
+   lambda_t. A closing block checks e == sum_m fin_m * (y^8)^m. That is a Horner pass over the 64 final coefficients,
+   which are already in the transcript.
+3. **Ring/norm check at z (inner comp_at):** evaluate the inner AIR's constraint groups at z over the 180 OOD values with
+   ch1, ch2, alpha and the public statement polynomials. This is a fixed arithmetic circuit evaluated once per proof.
+   The clean way is a small arithmetic-gate block type (out = a*b + c) whose operands are tied to earlier values. That
+   needs either a copy/permutation argument (a second, challenge-dependent phase in the outer STARK, so a RAP with an
+   aux commitment in prover and verifier) or carried registers for a hand-scheduled gate list.
+
+### ESTIMATES (not measured)
+- Blocks:
+  - challenges: about 190 fork blocks;
+  - per-query prelude and closing: about 4 blocks per query;
+  - ring/norm gate list: a few thousand gates, about 20 to 40 blocks at 128 gates per block.
+
+  (b) b64 grows from about 5.9k to about 6.3k blocks and stays at 2^20. (a) b64 grows from about 11.2k to about 11.6k and
+  stays at 2^21.
+- Columns: about +4 to +6 for the DEEP/fold accumulation, plus +2 to +4 for gates and copies. With the permutation
+  argument, there is an aux trace and a second commitment.
+- Calldata: about +1.5 to +3 KB per query. (b) at 2 transactions and (a) at 3 should still fit (today the largest chunks
+  are 76.9 KB and 99.5 KB), but it will be close for (a). This is why the column packing step matters next.
+- Work: in-circuit challenges with the gamma-powers change, then DEEP/fold/final, then the ring/norm gate block with a
+  copy argument. Each step needs prover, verifier, tamper tests and anvil runs.
+
+### Housekeeping in this commit
+- Removed the two Cargo.lock files that slice 5 committed by accident.
+- Removed the FPL_DBG debug hook from wire2_main.rs. The cleaned prover reproduces the fixture proof byte for byte.

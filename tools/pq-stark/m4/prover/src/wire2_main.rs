@@ -138,8 +138,6 @@ fn main() {
     let z = from_hash(&kc(&[&h, &u256(100)])); let gz = wt.mul(z);
     let allc: Vec<&Vec<F>> = tco.iter().chain(prco.iter()).collect();
     let mut ood = vec![]; for c in &allc { ood.push(horner(c, z)); } for c in &allc { ood.push(horner(c, gz)); } for k in 0..4 { ood.push(horner(&hpc[k], z)); }
-    if std::env::var("FPL_DBG").is_ok() { let y = z.pow_u((t / 128) as u64); let mut pz = [F::default(); 6]; for k in 0..6 { pz[k] = horner(&pco[k], y); }
-        eprintln!("DBG_Z {}", z.hex()); for k in 0..28 { let mut al = vec![F::default(); NA]; al[k] = one(); eprintln!("T {} {}", k, cons(&ood[..NC], &ood[NC..2 * NC], &pz, &pb, k3, &al).hex()); } }
     let mut ob = vec![]; ob.extend_from_slice(&h); for v in &ood { ob.extend_from_slice(&v.be()); } h = kc(&[&ob]);
     let gamma: Vec<F> = (0..(2 * NC + 4) as u64).map(|k| from_hash(&kc(&[&h, &u256(k)]))).collect();
     let mut nf = 0usize; while (t >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; }
