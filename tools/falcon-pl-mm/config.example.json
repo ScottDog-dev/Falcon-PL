@@ -16,6 +16,9 @@
   "amm_max_pool_frac": "0.02",
   "tick_s": 20,
   "alert_min_interval_s": 900,
+  "book_alert_confirm_ticks": 4,
+  "inv_alert_confirm_ticks": 2,
+  "alert_repeat_s": 21600,
   "treasury_wallets": ["mmtreasury01"],
   "pairs": {
     "ETH-FPL": {

@@ -45,4 +45,10 @@ Plain wallet-to-wallet transfers between MM bot wallets only (no minting, faucet
 * `falcon-mm`: set `wallet_transfer_first: true` and a `topup` block (see config.example.json). Existing daily caps still apply; transfers wait for commit so the maker tick never reuses a stale sequence.
 * Standalone `mm.py` (BTC4-FPL, USDC-FPL): set `TOPUP_ENABLED=1` and the `TOPUP_*` keys in the env file. The top-up runs inside the maker process between ticks, because that process owns the maker wallets' sequence numbers. Treasury sends take a shared file lock (`treasury.lock`).
 * Alerts: treasury at/below floor or under `low_runway_days` of measured draw, and one throttled group-below-target alert. Always logged as `ALERT ...` lines; posted through the existing Discord webhook path when one is configured.
+### Alert behaviour (#node-alerts)
+
+* **Daily cap**: one message per pair per London day (with used vs cap), not one per tick. The cap only gates taker trades, AMM swaps and treasury-sourced transfers. Wallet-to-wallet top-ups between the bots' own wallets do not count, and makers are never gated by it.
+* **Inventory**: alerts only when a wallet is below the refill threshold (`topup.low_pct` of target, 80% by default) for `inv_alert_confirm_ticks` ticks, once, with a reminder every `alert_repeat_s` (6h) and a recovery message. Being slightly under target while top-up has not triggered is log-only.
+* **Book**: bids or asks at 0 for `book_alert_confirm_ticks` consecutive checks (default 4) fires one alert (EMPTY vs one-sided), reminds every `alert_repeat_s`, and posts one recovery message. A single empty snapshot (for example between quote refreshes) is ignored. Condition state is kept in state.json, so a restart does not re-fire.
+* **Quote lifetime**: set `expiry_blocks` (maker orders) well above one tick of wall time. At ~4 s per block and ~75 s per loop, 20 blocks left the book empty most of the time; 60 keeps it continuously quoted. `taker_expiry_blocks` (optional) sets the taker's own order lifetime separately; empty uses `expiry_blocks`.
 * Read-only plan: `python3 topup.py plan /etc/falcon-pl-mm/mm-usdc.env`
