@@ -81,6 +81,8 @@ class MmConfig:
     amm_max_pool_frac: Decimal = Decimal("0.02")
     rebalance_enabled: bool = True
     wallet_transfer_first: bool = True
+    # Optional [topup] section: low_pct/keep_pct thresholds, treasury_floors, max_run, commit_wait_s, low_runway_days.
+    topup: dict[str, Any] = field(default_factory=dict)
     state_dir: str = "/var/lib/falcon-mm"
     health_file: str = "/var/lib/falcon-mm/health.json"
     state_file: str = "/var/lib/falcon-mm/state.json"
@@ -183,6 +185,7 @@ def load_config(path: str) -> MmConfig:
         cancel_all_file=_s(raw.get("cancel_all_file")),
         tick_s=float(raw.get("tick_s", 20)),
         alert_min_interval_s=int(raw.get("alert_min_interval_s", 900)),
+        topup=dict(raw.get("topup") or {}),
     )
 
 

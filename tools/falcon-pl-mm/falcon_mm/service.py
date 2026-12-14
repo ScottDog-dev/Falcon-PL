@@ -13,12 +13,13 @@ from .alerts import AlertGate, post_alert
 from .caps import DailyCaps
 from .config import MmConfig, PairConfig, pair_to_mm_env, public_summary
 from .inventory import WalletBal, below_target, gaps_for_pair, snapshot, total
-from .rebalance import AmmSwap, Transfer, plan_amm_swaps, plan_wallet_transfers
+from .rebalance import AmmSwap, Transfer, plan_amm_swaps, plan_wallet_transfers, plan_wallet_transfers_ex
 
 # Reuse the proven pair-generic maker/taker, including the one-sided book fix.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mm  # noqa: E402
 import mmtaker  # noqa: E402
+import topup  # noqa: E402
 
 
 def load_json(path: str, default):
@@ -140,13 +141,24 @@ class Engine:
                 now=now,
             )
 
+        tcfg = self.cfg.topup or {}
         if self.cfg.rebalance_enabled and self.cfg.wallet_transfer_first:
-            xfers = plan_wallet_transfers(bals, gaps)
+            floors = {k: int(v) for k, v in (tcfg.get("treasury_floors") or {}).items()}
+            treasuries = [t for t in self.cfg.treasury_wallets if t in bals]
+            xfers, unmet, capped = plan_wallet_transfers_ex(
+                bals, gaps,
+                treasuries=treasuries, floors=floors,
+                low_pct=int(tcfg.get("low_pct", 100)), keep_pct=int(tcfg.get("keep_pct", 100)),
+                fee_buffer_fpl=int(tcfg.get("fee_reserve_fpl", 2)),
+                max_run={k: int(v) for k, v in (tcfg.get("max_run") or {}).items()},
+                donors=pair.maker_wallets,
+            )
+            self._topup_alerts(pair, bals, unmet, floors, tcfg, now=now)
             for xf in xfers:
                 if not self._within_caps(pair, xf.asset, xf.amount, now=now):
                     summ["cap_blocked"] = True
                     continue
-                out = self._submit_transfer(env, xf)
+                out = self._submit_transfer(env, xf, io=io, treasuries=treasuries, tcfg=tcfg)
                 summ["transfers"].append({"src": xf.src, "dest": xf.dest, "asset": xf.asset, "amount": xf.amount, "result": _short(out)})
                 if "accepted" in out:
                     self.caps.record(
@@ -232,13 +244,59 @@ class Engine:
             )
         return ok
 
-    def _submit_transfer(self, env: dict, xf: Transfer) -> str:
-        if xf.asset == "FPL":
-            return self._ctl(env, "pay", "--from", xf.src, "--to", xf.dest, "--amount", str(xf.amount))
-        return self._ctl(
-            env, "pay-asset", "--from", xf.src, "--to", xf.dest,
-            "--asset", xf.asset, "--amount", str(xf.amount),
-        )
+    def _submit_transfer(self, env: dict, xf: Transfer, io=None, treasuries=(), tcfg: dict | None = None) -> str:
+        """Send one transfer. Live mode waits for the donor's sequence to move so the maker tick that
+        follows never reuses it; treasury sends hold the shared treasury lock and are logged for runway."""
+        def go() -> str:
+            if xf.asset == "FPL":
+                return self._ctl(env, "pay", "--from", xf.src, "--to", xf.dest, "--amount", str(xf.amount))
+            return self._ctl(
+                env, "pay-asset", "--from", xf.src, "--to", xf.dest,
+                "--asset", xf.asset, "--amount", str(xf.amount),
+            )
+
+        is_tre = xf.src in treasuries
+        if self.cfg.dry_writes or io is None:
+            return go()
+        seq0 = None
+        try:
+            seq0 = int(io.account(xf.src)[2])
+        except Exception:
+            pass
+        with (topup.treasury_lock() if is_tre else topup._null()):
+            out = go()
+            if "accepted" in out and seq0 is not None:
+                end = time.time() + float((tcfg or {}).get("commit_wait_s", 60))
+                while time.time() < end:
+                    time.sleep(2)
+                    try:
+                        if int(io.account(xf.src)[2]) > seq0:
+                            break
+                    except Exception:
+                        pass
+        if "accepted" in out and is_tre:
+            try:
+                topup.record_treasury_out(xf.asset, xf.amount)
+            except Exception as e:
+                print("treasury outflow log failed", type(e).__name__, flush=True)
+        return out
+
+    def _topup_alerts(self, pair: PairConfig, bals: dict, unmet: dict, floors: dict, tcfg: dict, now: float | None = None) -> None:
+        """Treasury low-water (with days of runway) and one throttled group-below-target alert."""
+        try:
+            for t in self.cfg.treasury_wallets:
+                b = bals.get(t)
+                if b is not None and floors:
+                    topup.treasury_check(
+                        t, {**b.assets, "FPL": b.fpl}, [pair.base_asset, "FPL"], floors,
+                        env_file=self.cfg.discord_env_file, low_runway_days=float(tcfg.get("low_runway_days", 3)), now=now,
+                    )
+            wallets = pair.all_wallets()
+            have = {a: sum(bals[w].get(a) for w in wallets if w in bals) for a in pair.inventory_targets}
+            tgt = {a: int(v) * len(wallets) for a, v in pair.inventory_targets.items()}
+            topup.group_check(pair.pair, unmet, have, tgt, env_file=self.cfg.discord_env_file, now=now)
+        except Exception as e:
+            print("topup alerts failed", type(e).__name__, flush=True)
 
     def _submit_swap(self, env: dict, sw: AmmSwap) -> str:
         # who: first maker with inventory of token_in; IO doesn't pick here — caller can refine.

@@ -36,3 +36,13 @@ python3 -m unittest tools/falcon-pl-mm/test_mm.py tools/falcon-pl-mm/test_falcon
 ```
 
 Existing units (`falcon-pl-mm`, `falcon-pl-mmtaker`, and the ETH/USDC copies) stay in place until a pair is proven. If you have to stop a process, kill the exact PID only — never `pkill`.
+
+## Automatic wallet top-ups (topup.py)
+
+Plain wallet-to-wallet transfers between MM bot wallets only (no minting, faucet, AMM swaps or bridge actions).
+
+* A wallet below `low_pct` (80%) of its inventory target is topped up to 100% of target, first from maker wallets holding more than `keep_pct` (125%) of target, then from the treasury wallet down to a per-asset floor. Takers never donate.
+* `falcon-mm`: set `wallet_transfer_first: true` and a `topup` block (see config.example.json). Existing daily caps still apply; transfers wait for commit so the maker tick never reuses a stale sequence.
+* Standalone `mm.py` (BTC4-FPL, USDC-FPL): set `TOPUP_ENABLED=1` and the `TOPUP_*` keys in the env file. The top-up runs inside the maker process between ticks, because that process owns the maker wallets' sequence numbers. Treasury sends take a shared file lock (`treasury.lock`).
+* Alerts: treasury at/below floor or under `low_runway_days` of measured draw, and one throttled group-below-target alert. Always logged as `ALERT ...` lines; posted through the existing Discord webhook path when one is configured.
+* Read-only plan: `python3 topup.py plan /etc/falcon-pl-mm/mm-usdc.env`

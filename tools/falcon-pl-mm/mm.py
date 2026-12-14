@@ -519,6 +519,13 @@ def main():
         state = load_json(sp, {})
         io = IO(cfg)
         try:
+            # Wallet-to-wallet top-up between ticks, in this process (so it can't race our own order
+            # submissions). No-op unless TOPUP_ENABLED=1 in the env file. See topup.py.
+            import topup
+            topup.maybe_run(cfg, state, busy=set((state.get("pending") or {}).keys()))
+        except Exception as e:
+            print("topup error", type(e).__name__, flush=True)
+        try:
             summ = tick(cfg, io, state)
         except Exception as e:
             summ = {
