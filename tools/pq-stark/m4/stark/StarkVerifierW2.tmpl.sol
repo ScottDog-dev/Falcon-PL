@@ -51,6 +51,10 @@ __ZFWD__
     /// slice 13 (D1b): staged signature data, keyed by keccak(seed H0, ch0, Z); terms = [h(ch0), c(ch0), bound] per signature, ch0^512 + 1, Z^512
     mapping(bytes32 => bool) public sigStaged;
     mapping(bytes32 => uint256[]) internal sigT;
+    /// slice 15 (exp 1): staged inner OOD values. Keyed by the outer transcript hash after rootComp; holds the copy-binding sums
+    /// A = sum alpha_i / (z - x_i) and B = sum alpha_i innerOod_i / (z - x_i), so each chunk's binding term is A0(z) A - B.
+    mapping(bytes32 => bool) public innerStaged;
+    mapping(bytes32 => uint256[2]) internal innerAB;
     event SigsStaged(bytes32 indexed key, uint256 seed, uint256 nSigs);
     uint256 public immutable nFolds;
     uint256 public immutable finalLen;
@@ -65,10 +69,10 @@ __ZFWD__
     mapping(bytes32 => uint256) public doneMask;
     /// Fixed-row bindings of the challenge slice: col(omega^row) = pub[kind] (kind < 15) or bindVal (kind 255).
     /// The layout is fixed by the deployer with the proof shape (like rootPre), never chosen by the prover.
-    uint256[] public bindX;
-    uint256[] public bindCol;
-    uint256[] public bindKind;
-    uint256[] public bindVal;
+    /// slice 15 (exp 4): the binding table lives in a code-only data contract (one EXTCODECOPY per verification instead of
+    /// 4 cold SLOADs per binding); 96 B per binding: x = omega^row, (col << 8 | kind), constant value.
+    address public immutable bindData;
+    uint256 public immutable nBind;
 
     struct Proof {
         uint256[15] pub;
@@ -89,10 +93,8 @@ __ZFWD__
         uint256[] friVals;
         bytes32[] friNodes;
         uint256[] innerFin;
-        /// slice 14: inner OOD values oz | hz | ogz, each bound to the transcript cell that absorbs it (D3), read by the inner AIR check (D2)
-        uint256[] innerOod;
     }
-    struct Ch { uint256[62] alpha; uint256[69] gamma; uint256 z; uint256 gz; uint256[] betas; uint256 rho; uint256 finR; uint256 z8; uint256 z16; uint256 z24; uint256 z32; }
+    struct Ch { uint256[62] alpha; uint256[69] gamma; uint256 z; uint256 gz; uint256[] betas; uint256 rho; uint256 finR; uint256 z8; uint256 z16; uint256 z24; uint256 z32; uint256 oA; uint256 oB; }
 
     event Accepted(bytes32 session);
     event ChunkVerified(bytes32 session, uint256 k0, uint256 k1);
@@ -113,12 +115,16 @@ __ZFWD__
         omegaN = _expmod(G, (P - 1) >> (_logT + _logBlowup));
         uint256 wt = _expmod(G, (P - 1) >> _logT);
         omegaT = wt; gLast = _expmod(wt, P - 2);
-        require(_bind.length == _bindC.length && _bind.length <= 64, "bind");
+        require(_bind.length == _bindC.length && _bind.length <= 64, "bind"); nBind = _bind.length;
+        bytes memory tb = new bytes(96 * _bind.length);
         for (uint256 i = 0; i < _bind.length; i++) {
             uint256 r = _bind[i] >> 72; uint256 col = (_bind[i] >> 64) & 0xff; uint256 kd = (_bind[i] >> 56) & 0xff;
             require(r > 0 && r < t && col < 23 && (kd < 15 || kd >= 254) && _bindC[i] < P, "bind");
-            bindX.push(_expmod(wt, r)); bindCol.push(col); bindKind.push(kd); bindVal.push(_bindC[i]);
+            uint256 x = _expmod(wt, r); uint256 m = (col << 8) | kd; uint256 bc = _bindC[i];
+            assembly ("memory-safe") { let q := add(add(tb, 32), mul(i, 96)) mstore(q, x) mstore(add(q, 32), m) mstore(add(q, 64), bc) }
         }
+        bytes memory ic = abi.encodePacked(hex"61", uint16(tb.length + 1), hex"80600c6000396000f300", tb);
+        address bd; assembly { bd := create(0, add(ic, 32), mload(ic)) } require(bd != address(0), "bind data"); bindData = bd;
     }
 
     /// Verifies queries [k0, k1) of a proof. Returns the transcript hash (session id).
@@ -162,16 +168,25 @@ __ZFWD__
     }
     function sigTerm(bytes32 key, uint256 i) external view returns (uint256) { return sigT[key][i]; }
 
+    /// slice 15 (exp 1): one staged transaction per proof with the inner OOD values (oz | hz | ogz). Runs the inner AIR check (D2)
+    /// once and stores the D3 copy-binding sums for this proof's outer transcript (pub, innerFin, rootTrace, rootComp).
+    function stageInner(uint256[15] calldata pub, uint256[] calldata innerFin, bytes32 rootTrace, bytes32 rootComp, uint256[] calldata v) external returns (bytes32 hk) {
+        bytes32 sk = keccak256(abi.encodePacked(pub[4], pub[12], pub[7]));
+        require(sigStaged[sk], "sigs");
+        require(v.length == 2 * (mwInner + awInner) + 2, "inner ood len");
+        for (uint256 i = 0; i < v.length; i++) require(v[i] < P, "inner ood range");
+        require(StarkW2Inner.check(v, pub[7], pub[12], pub[13], pub[14], sigT[sk], mwInner, awInner), "inner ood");
+        bytes32 h0 = keccak256(abi.encodePacked(logT, pub, innerFin, rootPre, rootTrace));
+        hk = keccak256(abi.encodePacked(h0, rootComp));
+        uint256 z = uint256(keccak256(abi.encodePacked(hk, uint256(100)))) & MASK;
+        (uint256 a, uint256 b) = StarkW2Inner.oodAB(v, z, omegaT, h0, 62 + nBind);
+        innerAB[hk] = [a, b]; innerStaged[hk] = true;
+    }
+
     function _transcript(Proof calldata p, Ch memory c) internal view returns (bytes32 h) {
         uint256 L = nFolds;
         require(p.friRoots.length == L - 1 && p.finalCoeffs.length == finalLen, "shape");
         for (uint256 i = 0; i < 15; i++) require(p.pub[i] < P, "pub");
-        { bytes32 sk = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
-          require(sigStaged[sk], "sigs");
-          require(p.innerOod.length == 2 * (mwInner + awInner) + 2, "inner ood len");
-          for (uint256 i = 0; i < p.innerOod.length; i++) require(p.innerOod[i] < P, "inner ood range");
-          // slice 14 (D2): the inner verifier's "ood" step, comp_at(z) == hz0 + z^512 hz1, over the bound OOD values
-          require(StarkW2Inner.check(p.innerOod, p.pub[7], p.pub[12], p.pub[13], p.pub[14], sigT[sk], mwInner, awInner), "inner ood"); }
         for (uint256 i = 0; i < 69; i++) require(p.ood[i] < P, "ood range");
         c.betas = new uint256[](L);
         require(p.innerFin.length >= 1 && p.innerFin.length <= 127, "fin len");
@@ -182,6 +197,8 @@ __ZFWD__
         for (uint256 k = 0; k < 62; k++) c.alpha[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
         bytes32 h0 = h;
         h = keccak256(abi.encodePacked(h, p.rootComp));
+        // slice 15: the inner OOD values (and so the signatures, D2 and the D3 sums) must have been staged for exactly this transcript
+        require(innerStaged[h], "inner"); { uint256[2] memory ab = innerAB[h]; c.oA = ab[0]; c.oB = ab[1]; }
         c.z = uint256(keccak256(abi.encodePacked(h, uint256(100)))) & MASK;
         c.gz = mulmod(omegaT, c.z, P);
         { uint256 w8 = _powSmall(omegaT, 8); c.z8 = mulmod(w8, c.z, P); c.z16 = mulmod(w8, c.z8, P); c.z24 = mulmod(w8, c.z16, P); c.z32 = mulmod(w8, c.z24, P); }
@@ -297,15 +314,8 @@ __ZFWD__
 
     /// Sum over bindings of alpha_(33+i) * (col_i(z) - target_i) / (z - omega^row_i).
     function _bindTerms(Proof calldata p, Ch memory c, bytes32 h0) internal view returns (uint256 e) {
-        uint256 n = bindX.length;
-        for (uint256 i = 0; i < n; i++) {
-            uint256 kd = bindKind[i];
-            uint256 tg = kd < 15 ? p.pub[kd] : (kd == 254 ? c.finR : bindVal[i]);
-            uint256 a = uint256(keccak256(abi.encodePacked(h0, 62 + i))) & MASK;
-            uint256 num = mulmod(a, _sb(p.ood[bindCol[i]], tg), P);
-            e = addmod(e, mulmod(num, _expmod(_sb(c.z, bindX[i]), P - 2), P), P);
-        }
-        e = addmod(e, StarkW2Inner.oodBind(p.innerOod, p.ood[3], c.z, omegaT, h0, 62 + n), P);
+        e = StarkW2Inner.bindSum(bindData, nBind, c.z, c.finR, p.pub, p.ood, h0);
+        e = addmod(e, _sb(mulmod(p.ood[3], c.oA, P), c.oB), P);
     }
 
     function _checkOod(Proof calldata p, Ch memory c, bytes32 h0) internal view {
@@ -405,44 +415,46 @@ __ZFWD__
         }
     }
 
-    /// cnt columns of one leaf row: sum gamma[gb+2k]*(a - ood[oz+k]) and sum gamma[gb+2k+1]*(a - ood[20+oz+k])
-    function _dvN(uint256[] calldata vals, uint256 o, uint256 cnt, uint256[69] calldata ood, uint256 oz, uint256[69] memory gm)
-        internal pure returns (uint256 u, uint256 v)
-    {
-        for (uint256 k = 0; k < cnt; k++) {
-            uint256 a = vals[o + k];
-            u = addmod(u, mulmod(gm[2 * (oz + k)], addmod(a, P - ood[oz + k], P), P), P);
-            v = addmod(v, mulmod(gm[2 * (oz + k) + 1], addmod(a, P - ood[23 + oz + k], P), P), P);
-        }
-    }
-
+    /// slice 15 (exp 4): one assembly block per query (all 8 coset points): sum gamma*(col - ood) over the 23 base columns at z
+    /// and g*z, the 4 composition columns, and the slice 10 extension columns, divided by the batched-inverse denominators.
     function _deepVals(Proof calldata p, Ch memory c, uint256 i, uint256[] memory den) internal pure returns (uint256[8] memory dv) {
         uint256 tb = i * 128; uint256 pb = i * 120; uint256 cb = i * 32; uint256 db = i * 48;
-        for (uint256 t = 0; t < 8; t++) {
-            (uint256 u, uint256 v) = _dvN(p.traceVals, tb + 16 * t, 11, p.ood, 0, c.gamma);
-            (uint256 u2, uint256 v2) = _dvN(p.preVals, pb + 15 * t, 12, p.ood, 11, c.gamma);
-            u = addmod(u, u2, P); v = addmod(v, v2, P);
-            for (uint256 k = 0; k < 4; k++) u = addmod(u, mulmod(c.gamma[46 + k], addmod(p.compVals[cb + 4 * t + k], P - p.ood[46 + k], P), P), P);
-            dv[t] = _dvExt(p, c, tb + 16 * t, pb + 15 * t, u, v, den, db + 6 * t);
+        require(tb + 128 <= p.traceVals.length && pb + 120 <= p.preVals.length && cb + 32 <= p.compVals.length && db + 48 <= den.length, "dv");
+        uint256[69] memory gm = c.gamma; uint256[69] calldata od = p.ood;
+        uint256[] calldata tv = p.traceVals; uint256[] calldata pv = p.preVals; uint256[] calldata cv = p.compVals;
+        assembly ("memory-safe") {
+            function term(m, o, k, x) -> y { y := mulmod(mload(add(m, shl(5, k))), addmod(x, sub(P, calldataload(add(o, shl(5, k)))), P), P) }
+            let tp := add(tv.offset, shl(5, tb)) let pp := add(pv.offset, shl(5, pb)) let cp := add(cv.offset, shl(5, cb))
+            let dp := add(add(den, 32), shl(5, db))
+            for { let t := 0 } lt(t, 8) { t := add(t, 1) } {
+                let u := 0 let v := 0
+                for { let k := 0 } lt(k, 11) { k := add(k, 1) } {
+                    let x := calldataload(add(tp, shl(5, k)))
+                    u := addmod(u, mulmod(mload(add(gm, shl(6, k))), addmod(x, sub(P, calldataload(add(od, shl(5, k)))), P), P), P)
+                    v := addmod(v, mulmod(mload(add(gm, add(shl(6, k), 32))), addmod(x, sub(P, calldataload(add(od, add(shl(5, k), 736)))), P), P), P)
+                }
+                for { let k := 0 } lt(k, 12) { k := add(k, 1) } {
+                    let x := calldataload(add(pp, shl(5, k)))
+                    let j := add(k, 11)
+                    u := addmod(u, mulmod(mload(add(gm, shl(6, j))), addmod(x, sub(P, calldataload(add(od, shl(5, j)))), P), P), P)
+                    v := addmod(v, mulmod(mload(add(gm, add(shl(6, j), 32))), addmod(x, sub(P, calldataload(add(od, add(shl(5, j), 736)))), P), P), P)
+                }
+                for { let k := 0 } lt(k, 4) { k := add(k, 1) } { u := addmod(u, term(gm, od, add(46, k), calldataload(add(cp, shl(5, k)))), P) }
+                let rg := calldataload(add(tp, 352)) let vv := calldataload(add(tp, 224))
+                let t12 := calldataload(add(tp, 384)) let t13 := calldataload(add(tp, 416)) let t14 := calldataload(add(tp, 448)) let t15 := calldataload(add(tp, 480))
+                let p13 := calldataload(add(pp, 416))
+                u := addmod(u, addmod(addmod(term(gm, od, 50, rg), term(gm, od, 51, t12), P), addmod(term(gm, od, 52, t13), term(gm, od, 53, calldataload(add(pp, 384))), P), P), P)
+                u := addmod(u, addmod(addmod(term(gm, od, 54, p13), term(gm, od, 64, t14), P), addmod(term(gm, od, 65, t15), term(gm, od, 66, calldataload(add(pp, 448))), P), P), P)
+                v := addmod(v, addmod(addmod(term(gm, od, 67, t14), term(gm, od, 68, t15), P), addmod(addmod(term(gm, od, 55, t12), term(gm, od, 56, t13), P), term(gm, od, 57, p13), P), P), P)
+                let r := addmod(mulmod(u, mload(dp), P), mulmod(v, mload(add(dp, 32)), P), P)
+                r := addmod(r, mulmod(addmod(term(gm, od, 58, vv), term(gm, od, 60, rg), P), mload(add(dp, 64)), P), P)
+                r := addmod(r, mulmod(addmod(term(gm, od, 59, vv), term(gm, od, 61, rg), P), mload(add(dp, 96)), P), P)
+                r := addmod(r, mulmod(term(gm, od, 62, rg), mload(add(dp, 128)), P), P)
+                r := addmod(r, mulmod(term(gm, od, 63, rg), mload(add(dp, 160)), P), P)
+                mstore(add(dv, shl(5, t)), r)
+                tp := add(tp, 512) pp := add(pp, 480) cp := add(cp, 128) dp := add(dp, 192)
+            }
         }
-    }
-
-    /// slice 10: the new columns' DEEP terms (RG KZ KG KX KN at z, KZ KG KN at gz, VV and RG at g^8 z, g^16 z, RG at g^24 z).
-    function _dvExt(Proof calldata p, Ch memory c, uint256 to, uint256 po, uint256 u, uint256 v, uint256[] memory den, uint256 d) internal pure returns (uint256 r) {
-        uint256 rg = p.traceVals[to + 11]; uint256 vv = p.traceVals[to + 7];
-        uint256[8] memory a = [rg, p.traceVals[to + 12], p.traceVals[to + 13], p.preVals[po + 12], p.preVals[po + 13], p.traceVals[to + 14], p.traceVals[to + 15], p.preVals[po + 14]];
-        for (uint256 k = 0; k < 5; k++) u = addmod(u, mulmod(c.gamma[50 + k], _sb(a[k], p.ood[50 + k]), P), P);
-        for (uint256 k = 0; k < 3; k++) u = addmod(u, mulmod(c.gamma[64 + k], _sb(a[5 + k], p.ood[64 + k]), P), P);
-        v = addmod(v, mulmod(c.gamma[67], _sb(a[5], p.ood[67]), P), P);
-        v = addmod(v, mulmod(c.gamma[68], _sb(a[6], p.ood[68]), P), P);
-        v = addmod(v, mulmod(c.gamma[55], _sb(a[1], p.ood[55]), P), P);
-        v = addmod(v, mulmod(c.gamma[56], _sb(a[2], p.ood[56]), P), P);
-        v = addmod(v, mulmod(c.gamma[57], _sb(a[4], p.ood[57]), P), P);
-        r = addmod(mulmod(u, den[d], P), mulmod(v, den[d + 1], P), P);
-        r = addmod(r, mulmod(addmod(mulmod(c.gamma[58], _sb(vv, p.ood[58]), P), mulmod(c.gamma[60], _sb(rg, p.ood[60]), P), P), den[d + 2], P), P);
-        r = addmod(r, mulmod(addmod(mulmod(c.gamma[59], _sb(vv, p.ood[59]), P), mulmod(c.gamma[61], _sb(rg, p.ood[61]), P), P), den[d + 3], P), P);
-        r = addmod(r, mulmod(mulmod(c.gamma[62], _sb(rg, p.ood[62]), P), den[d + 4], P), P);
-        r = addmod(r, mulmod(mulmod(c.gamma[63], _sb(rg, p.ood[63]), P), den[d + 5], P), P);
     }
 
     /// FRI layers 1..L-1. Calldata packing: for each opened leaf, values the verifier already knows (the folded
@@ -792,9 +804,27 @@ library StarkW2Inner {
         require(ok, "modexp");
         r = abi.decode(res, (uint256));
     }
+    /// slice 15 (exp 4): generic fixed-row bindings, table read with one EXTCODECOPY, one batch inversion for all denominators
+    function bindSum(address bd, uint256 n, uint256 z, uint256 finR, uint256[15] calldata pub, uint256[69] calldata ood, bytes32 h0)
+        external view returns (uint256 e)
+    {
+        uint256[] memory tb = new uint256[](3 * n);
+        assembly ("memory-safe") { extcodecopy(bd, add(tb, 32), 1, mul(n, 96)) }
+        uint256[] memory pre = new uint256[](n); uint256 pr = 1;
+        for (uint256 i = 0; i < n; i++) { pr = mulmod(pr, _sb(z, tb[3 * i]), P); pre[i] = pr; }
+        uint256 inv = _expmod(pr, P - 2);
+        for (uint256 j = n; j > 0; j--) { uint256 i = j - 1;
+            uint256 di = i == 0 ? inv : mulmod(inv, pre[i - 1], P); inv = mulmod(inv, _sb(z, tb[3 * i]), P);
+            uint256 m = tb[3 * i + 1]; uint256 kd = m & 0xff;
+            uint256 tg = kd < 15 ? pub[kd] : (kd == 254 ? finR : tb[3 * i + 2]);
+            uint256 a = uint256(keccak256(abi.encodePacked(h0, 62 + i))) & MASK;
+            e = addmod(e, mulmod(mulmod(a, _sb(ood[m >> 8], tg), P), di, P), P);
+        }
+    }
     /// D3: sum over i of alpha_(k0+i) (A0(z) - innerOod_i) / (z - omega^(128 (3 + i))): transcript block 3 + i absorbs innerOod_i
-    /// on row 0 (A0). One batch inversion for all denominators.
-    function oodBind(uint256[] calldata v, uint256 a0z, uint256 z, uint256 wt, bytes32 h0, uint256 k0) public view returns (uint256 e) {
+    /// D3 sums for the staged inner OOD values: A = sum alpha_(k0+i) / (z - x_i), B = sum alpha_(k0+i) v_i / (z - x_i), where
+    /// x_i = omega^(128 (3 + i)) is the row-0 cell of transcript block 3 + i that absorbs v_i (A0). One batch inversion.
+    function oodAB(uint256[] calldata v, uint256 z, uint256 wt, bytes32 h0, uint256 k0) public view returns (uint256 sa, uint256 sbv) {
         uint256 n = v.length; uint256[] memory den = new uint256[](n); uint256[] memory pre = new uint256[](n);
         uint256 st = wt; for (uint256 i = 0; i < 7; i++) st = mulmod(st, st, P);
         uint256 x = mulmod(mulmod(st, st, P), st, P); uint256 pr = 1;
@@ -802,8 +832,8 @@ library StarkW2Inner {
         uint256 inv = _expmod(pr, P - 2);
         for (uint256 j = n; j > 0; j--) { uint256 i = j - 1;
             uint256 di = i == 0 ? inv : mulmod(inv, pre[i - 1], P); inv = mulmod(inv, den[i], P);
-            uint256 a = uint256(keccak256(abi.encodePacked(h0, k0 + i))) & MASK;
-            e = addmod(e, mulmod(mulmod(a, _sb(a0z, v[i]), P), di, P), P); }
+            uint256 ad = mulmod(uint256(keccak256(abi.encodePacked(h0, k0 + i))) & MASK, di, P);
+            sa = addmod(sa, ad, P); sbv = addmod(sbv, mulmod(ad, v[i], P), P); }
     }
     /// group accumulator: A[2g] = sum, A[2g+1] = alpha power (each group starts at alpha^0; combined with offsets at the end)
     function _ad(uint256[8] memory A, uint256 g, uint256 v, uint256 al) private pure {

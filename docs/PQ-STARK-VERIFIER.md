@@ -1429,3 +1429,81 @@ Section 29 and this slice were not measured at full-size (a). The (a) honest run
 - The active services configured for qwen4:office are brain.service (LOCAL_OPENAI_MODEL=qwen4:office, through 11434/v1) and voice-trial.service (VOICE_TRIAL_MODEL=qwen4:office, through 11434). ollama-preload.service (a oneshot that preloads both models) is inactive.
 - The exact caller was not identified. (a) and the (a) wrong-fin cheat (--cheat 6) remain pending until the reloader is found.
 
+
+
+## 32. Compression pass, experiment 1 (slice 15): inner OOD values staged once per proof
+
+The inner OOD values (oz | hz | ogz, 182 values) and the D3 copy-binding sums used to travel in every verify chunk (about 5.8 KB each).
+They now go in one new staged transaction per proof, `stageInner(pub, innerFin, rootTrace, rootComp, v)`, which:
+- requires the signatures for `(pub[4], pub[12], pub[7])` to be staged (D1b);
+- range-checks v and runs the D2 inner AIR check once (`StarkW2Inner.check`, "inner ood" on failure);
+- recomputes the outer transcript prefix h0 = keccak(logT, pub, innerFin, rootPre, rootTrace), hk = keccak(h0, rootComp) and the outer z;
+- computes the D3 sums A = sum_k alpha_k / (z - w^row_k) and B = sum_k alpha_k * v_k / (z - w^row_k) with ONE batch inversion (`oodAB`), and stores (A, B) under hk.
+
+Each chunk then requires `innerStaged[hk]` for exactly its own transcript (else "inner") and adds ood[3]*A - B to the binding sum, so a chunk can
+only verify against inner OOD values that passed D2 for this exact proof. The Proof struct no longer has innerOod.
+
+Measured (anvil, no code-size flags, existing proofs re-sent):
+
+| run | before (section 30) | after exp 1 | change |
+|---|---|---|---|
+| small 2^17, 2 chunks | 14,478,016 gas, 107,332 / 106,628 B | 13,166,228 gas, 101,508 / 100,804 B | -1,311,788 gas (-9.1%), -5,824 B per tx |
+| small 2^17, 1 tx | 12,526,251 gas, 197,892 B | 11,870,153 gas, 192,068 B | -656,098 gas |
+
+The new stageInner transaction costs 712,924 to 717,239 gas (8,484 B of calldata at full size), once per proof, so it pays for itself at 2 chunks and more so at 3+.
+Tests: the harness stages sigs then inner; new tests "unstaged inner rejected" and "inner staged for another proof rejected"; the inner AIR cheat is
+now rejected at stageInner ("inner ood") and at verify ("inner").
+
+## 33. Compression pass, experiment 4: hot-loop gas
+
+Three changes, all with the same checks:
+1. **Binding table in code.** The 28 generic fixed-row bindings were 4 storage arrays (4 cold SLOADs each) and one modexp per binding. The constructor
+   now writes them (x = w^row, col<<8|kind, constant) into a code-only data contract read with one EXTCODECOPY, and `StarkW2Inner.bindSum`
+   does one batch inversion for all denominators. Small 2 chunks: 13,166,228 -> 12,420,516 (-372,856 per chunk).
+2. **DEEP sums in assembly.** The per-query DEEP composition (23 base columns at z and g*z, 4 composition columns, the slice 10 extension columns)
+   was Solidity with a bounds check on every element. It is now one assembly block per query over calldata row pointers; the whole row ranges
+   (128 / 120 / 32 values, 48 denominators) are checked once per query with a require ("dv"). Small 2 chunks: 12,420,516 -> 9,064,424.
+3. Measured but not changed: Merkle verification is already an assembly multiproof over keccak (355k gas for 3 trees x 16 queries), and the FRI layers
+   cost about 1.64M for 16 queries (fill 0.40M, Merkle 0.19M, fold and x-power 0.79M). The FRI fill loop is the next candidate but _fri is at the
+   via-IR stack limit, so it was left for later. (There is no Poseidon on-chain; the outer commitments are keccak.)
+
+## 34. Compression pass, experiment 3: queries vs proof-of-work at the same claimed security
+
+Conjectured bits = Q * logBlowup + pow. Blowup was not raised: lb7 would double prover RAM (about 24 GB at full size), which breaks the brain's 12 GiB margin.
+
+| run | config (bits) | verify gas | txs | bytes per tx | prove | peak RAM |
+|---|---|---|---|---|---|---|
+| small 2^17 | Q16 lb4 pow8 (72) | 9,064,424 | 2 | 101,508 / 100,804 | (not re-run) | |
+| small 2^17 | **Q14 lb4 pow16 (72)** | **8,115,117** | 2 | 88,644 / 88,900 | 14.0 s | 3.29 GB |
+| (b) full | Q14 lb6 pow20 (104) | 9,093,204 | 2 | 99,460 / 99,588 | 180.1 s (section 30) | 12.32 GB |
+| (b) full | **Q12 lb6 pow32 (104)** | **8,051,729** | 2 | 86,564 / 86,532 | 209.7 s (212.4 s wall) | 12.32 GB |
+
+The 2^32 keccak grind adds about 30 s on the brain (32 threads, FPL_GPU=1 for the rest). Caveat: this keeps the conjectured bits equal; under the
+provable (Johnson-bound) analysis each query is worth less than logBlowup bits, so trading queries for grinding lowers provable bits slightly.
+
+## 35. Compression pass, experiment 2: calldata shaping (not adopted)
+
+- Merkle auth paths are already deduplicated across queries (sorted unique multiproofs per tree and per FRI layer), and FRI leaves already omit the
+  values the verifier knows.
+- A full-size (b) chunk is 99,460 B with only 1,456 zero bytes (1.5%): the payload is uniformly random 252-bit field elements and hashes, so zero-byte-friendly
+  encodings cannot help.
+- Packing 252-bit elements tightly would save 4 bits per word, about 1,554 B per chunk (about 25k gas at 16 gas/byte), and would add unpacking on every read.
+- With EIP-7623 the calldata floor for a (b) chunk is about 3.93M gas against 4.0-4.5M used, so bytes are the binding cost; the effective byte cut is fewer
+  queries (section 34), not encoding.
+
+## 36. Compression pass summary (14 Dec 2026)
+
+| run | before | after | txs | max bytes per tx | prove | peak RAM |
+|---|---|---|---|---|---|---|
+| small 2^17, 2 chunks | 14,478,016 | 9,064,424 (Q16), 8,115,117 (Q14 pow16) | 2 | 107,332 -> 88,900 | 14.0 s (Q14) | 3.29 GB |
+| small 2^17, 1 tx | 12,526,251 | 8,130,644 | 1 | 197,892 -> 192,068 | | |
+| **(b) full, 2 chunks** | **14,085,121** | **8,051,729** (Q12 pow32) | 2 | 105,412 -> 86,564 | 180.1 -> 209.7 s | 12.32 GB (same) |
+
+Per proof including the staged transactions, (b) goes from 15,112,218 (verify + stageSigs) to 9,795,906 (verify + stageSigs 1,027,089 + stageInner 717,088).
+Deploy: verifier 7,543,694 -> 5,963,706 gas. Runtime sizes: StarkVerifierW2 23,714 B (862 B under EIP-170), StarkW2Inner 6,006, StarkW2Ood 5,511, StarkW2Sig 1,096.
+Checks: forge 62/62 on the 2^17 fixture (all 14 prover cheats including cheat 13 and the inner AIR cheat, plus the tamper tests); full-size (b) inner AIR cheat
+at Q12 pow32 rejected with "inner ood" at stageInner.
+
+**Recommended configuration:** contract with slices 15 (staged inner OOD, bind table in code, assembly DEEP); outer (b) Q12 lb6 pow32 (104 conjectured bits),
+2 chunks; small test fixtures Q14 lb4 pow16.
+

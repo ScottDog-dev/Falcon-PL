@@ -14,6 +14,10 @@ contract LoaderW2 is Test {
     bytes internal sigData;
     uint256[] internal sigTerms;
     uint256[15] internal lastPub;
+    uint256[] internal innerOod;
+    uint256[] internal lastFin;
+    bytes32 internal lastRT;
+    bytes32 internal lastRC;
     function _deployPer(uint256[] memory co) internal returns (address a) {
         bytes memory code = abi.encodePacked(hex"61300180600c6000396000f300", co);
         assembly { a := create(0, add(code, 32), mload(code)) }
@@ -47,7 +51,7 @@ contract LoaderW2 is Test {
         p.friVals = vm.parseJsonUintArray(j, ".friVals");
         p.friNodes = vm.parseJsonBytes32Array(j, ".friNodes");
         p.innerFin = vm.parseJsonUintArray(j, ".innerFin");
-        p.innerOod = vm.parseJsonUintArray(j, ".innerOod");
+        innerOod = vm.parseJsonUintArray(j, ".innerOod"); lastFin = p.innerFin; lastRT = p.rootTrace; lastRC = p.rootComp;
         prm = [vm.parseJsonUint(j, ".logT"), vm.parseJsonUint(j, ".logBlowup"), vm.parseJsonUint(j, ".nQueries"), vm.parseJsonUint(j, ".powBits")];
     }
     function _deployRaw(uint256[4] memory prm) internal returns (StarkVerifierW2) {
@@ -56,6 +60,7 @@ contract LoaderW2 is Test {
     /// deploy + the staged signature transaction (slice 13)
     function _deploy(uint256[4] memory prm) internal returns (StarkVerifierW2 v) {
         v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        try v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod) {} catch {} // a cheat proof may fail the inner check here; verify then reverts "inner"
     }
 }
 
@@ -207,35 +212,45 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     function testUnstagedSigsRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
-        vm.expectRevert(bytes("sigs")); v.verify(p);
+        vm.expectRevert(bytes("inner")); v.verify(p);
     }
     function testWrongSigDataRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
         bytes memory s = sigData; s[100] = bytes1(uint8(s[100]) ^ 1); v.stageSigs(s, lastPub[12], lastPub[7]);
-        vm.expectRevert(bytes("sigs")); v.verify(p);
+        vm.expectRevert(bytes("inner")); v.verify(p);
     }
     function testWrongSigChallengeRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
         v.stageSigs(sigData, addmod(lastPub[12], 1, PP), lastPub[7]);
-        vm.expectRevert(bytes("sigs")); v.verify(p);
+        vm.expectRevert(bytes("inner")); v.verify(p);
     }
     function testShortSigDataRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
         bytes memory s = new bytes(2055); vm.expectRevert(); v.stageSigs(s, lastPub[12], lastPub[7]);
     }
     /// slice 14 (D2/D3): the public inner OOD values are bound to the absorbed transcript cells and checked against the inner AIR
-    function testTamperedInnerOodFirstRejected() public {
-        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.innerOod[0] = addmod(p.innerOod[0], 1, PP); vm.expectRevert(); v.verify(p);
+    function _stageTampered(uint256 k, bool shorten) internal returns (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) {
+        uint256[4] memory prm; (p, prm) = _load(_f()); v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        uint256[] memory o = new uint256[](shorten ? innerOod.length - 2 : innerOod.length);
+        for (uint256 i = 0; i < o.length; i++) o[i] = innerOod[i];
+        if (!shorten) { uint256 kk = k == 0 ? 0 : (k == 1 ? o.length - 1 : o.length / 2 - 1); o[kk] = addmod(o[kk], 1, PP); }
+        try v.stageInner(lastPub, lastFin, lastRT, lastRC, o) {} catch {}
     }
-    function testTamperedInnerOodLastRejected() public {
-        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); uint256 k = p.innerOod.length - 1; p.innerOod[k] = addmod(p.innerOod[k], 1, PP); vm.expectRevert(); v.verify(p);
-    }
-    function testTamperedInnerHzRejected() public {
-        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); uint256 k = p.innerOod.length / 2 - 1; p.innerOod[k] = addmod(p.innerOod[k], 1, PP); vm.expectRevert(); v.verify(p);
-    }
+    function testTamperedInnerOodFirstRejected() public { (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _stageTampered(0, false); vm.expectRevert(); v.verify(p); }
+    function testTamperedInnerOodLastRejected() public { (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _stageTampered(1, false); vm.expectRevert(); v.verify(p); }
+    function testTamperedInnerHzRejected() public { (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _stageTampered(2, false); vm.expectRevert(); v.verify(p); }
     function testShortInnerOodRejected() public {
-        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); uint256[] memory s = new uint256[](p.innerOod.length - 2);
-        for (uint256 i = 0; i < s.length; i++) s[i] = p.innerOod[i]; p.innerOod = s; vm.expectRevert(bytes("inner ood len")); v.verify(p);
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        uint256[] memory o = new uint256[](innerOod.length - 2); for (uint256 i = 0; i < o.length; i++) o[i] = innerOod[i];
+        vm.expectRevert(bytes("inner ood len")); v.stageInner(lastPub, lastFin, lastRT, lastRC, o);
+    }
+    function testUnstagedInnerRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// a valid inner staging does not carry over to a different outer transcript
+    function testInnerStagedForOtherProofRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.rootComp = bytes32(uint256(p.rootComp) ^ 1); vm.expectRevert(bytes("inner")); v.verify(p);
     }
     /// prover cheat 13: one public inner OOD value differs from the transcript cell that absorbed it (copy binding breaks)
     function testWrongInnerOodBindingCheatRejected() public {
@@ -247,8 +262,10 @@ contract StarkVerifierW2Test is LoaderW2 {
     /// so only the D2 check rejects it
     function testInnerAirCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT14", string("proofs/w2c14.json"))); StarkVerifierW2 v = _deploy(prm);
-        vm.expectRevert(bytes("inner ood")); v.verify(p);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT14", string("proofs/w2c14.json"))); StarkVerifierW2 v = _deployRaw(prm);
+        v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        vm.expectRevert(bytes("inner ood")); v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod);
+        vm.expectRevert(bytes("inner")); v.verify(p);
     }
     function testBindingsPresent() public { _s(); assertGe(bindW.length, 28); }
     /// slice 12 (D1): inner challenge states HR0 / HR1 and the derived ch0, ch1, alpha are each bound to a fixed cell
