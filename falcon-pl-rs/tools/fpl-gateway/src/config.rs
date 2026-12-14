@@ -116,6 +116,45 @@ pub struct Config {
     /// Optional fills-store market data API (candles, history, ticker, pairs).
     #[serde(default)]
     pub market_data: MarketConfig,
+    /// Monthly-quota behaviour: grace margin, usage alerts, upgrade link.
+    #[serde(default)]
+    pub quota: QuotaConfig,
+}
+
+/// [quota]: everything optional. Defaults keep the old behaviour (hard stop
+/// at the tier quota) and add log-line alerts at 80% and 100%.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct QuotaConfig {
+    /// Extra units allowed past the monthly quota, as a percent of it.
+    /// 0 (default) = hard stop exactly at the quota.
+    pub grace_pct: f64,
+    /// Percent-of-quota thresholds; each fires one alert per key per month.
+    pub alert_thresholds_pct: Vec<u8>,
+    /// Optional alert webhook (https, or loopback http). Empty = log line only.
+    pub alert_webhook_url: String,
+    /// "json" (default; full alert object) or "discord" ({"content": text}).
+    pub alert_webhook_format: String,
+    /// Name of an env var holding a bearer token for the webhook (never the token itself).
+    pub alert_webhook_token_env: String,
+    /// Optional JSONL file every alert is appended to (e.g. /var/lib/fpl-gateway/quota-alerts.jsonl).
+    pub alerts_path: Option<PathBuf>,
+    /// Shown in quota_exhausted errors so callers know where to get more units.
+    pub upgrade_url: String,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            grace_pct: 0.0,
+            alert_thresholds_pct: vec![80, 100],
+            alert_webhook_url: String::new(),
+            alert_webhook_format: "json".into(),
+            alert_webhook_token_env: "FPL_GATEWAY_ALERT_WEBHOOK_TOKEN".into(),
+            alerts_path: None,
+            upgrade_url: "https://falcon-fpl.com/developers/pricing".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -227,6 +266,17 @@ impl Config {
             anyhow::ensure!(ok, "market_data.url must be https, loopback http, or a Tailscale http://100. address");
             anyhow::ensure!(self.market_data.timeout_ms >= 100, "market_data.timeout_ms must be >= 100");
         }
+        let q = &self.quota;
+        anyhow::ensure!(q.grace_pct.is_finite() && (0.0..=100.0).contains(&q.grace_pct), "quota.grace_pct must be 0..=100");
+        anyhow::ensure!(q.alert_thresholds_pct.iter().all(|t| (1..=200).contains(t)), "quota.alert_thresholds_pct values must be 1..=200");
+        if !q.alert_webhook_url.is_empty() {
+            let u = &q.alert_webhook_url;
+            anyhow::ensure!(
+                u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost"),
+                "quota.alert_webhook_url must be https (or loopback http)"
+            );
+        }
+        anyhow::ensure!(matches!(q.alert_webhook_format.as_str(), "json" | "discord"), "quota.alert_webhook_format must be json or discord");
         if self.cors_origins.iter().any(|o| o == "*") {
             tracing::warn!("cors_origins contains \"*\": any website can call this gateway from a browser");
         }
@@ -260,6 +310,7 @@ impl Config {
             portal: PortalConfig::default(),
             abuse: AbuseLimits::default(),
             market_data: MarketConfig::default(),
+            quota: QuotaConfig::default(),
         }
     }
 }

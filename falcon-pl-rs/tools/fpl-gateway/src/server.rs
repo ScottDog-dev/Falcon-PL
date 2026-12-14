@@ -15,7 +15,7 @@ use crate::auth::{self, KeyStore};
 use crate::billing;
 use crate::brief;
 use crate::config::{Config, Tier};
-use crate::limits::{now_unix, ClientBuckets, Deny, Limiter, SharedBucket};
+use crate::limits::{hard_limit, iso_utc, month_of, now_unix, ClientBuckets, Deny, Limiter, QuotaAlert, SharedBucket};
 use crate::market::{self, MarketClient, MarketErr};
 use crate::metrics::Metrics;
 use crate::stream::{self, StreamGuards, StreamTickets};
@@ -125,6 +125,7 @@ async fn cors(State(st): S, req: axum::extract::Request, next: axum::middleware:
             h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
             h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type, x-api-key"));
             h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+            h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("x-quota-limit, x-quota-remaining, x-quota-reset, retry-after"));
             h.insert(header::VARY, HeaderValue::from_static("Origin"));
         }
     }
@@ -178,7 +179,6 @@ async fn rpc(State(st): S, headers: HeaderMap, body: Bytes) -> Response {
         return reply(StatusCode::BAD_REQUEST, rpc_err(&null, -32600, "batch requests are not supported"));
     }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method_name = req.get("method").and_then(Value::as_str).unwrap_or("");
 
     // 1. auth
     let Some(presented) = auth::extract(&headers) else {
@@ -188,7 +188,15 @@ async fn rpc(State(st): S, headers: HeaderMap, body: Bytes) -> Response {
     let Some((key_id, tier)) = found else {
         return unauthorized(&st, &headers, &id, "invalid API key");
     };
+    // Every authenticated reply carries X-Quota-Limit / -Remaining / -Reset.
+    let mut resp = rpc_authed(&st, id, &req, &key_id, tier).await;
+    add_quota_headers(&st, &mut resp, &key_id, tier);
+    resp
+}
+
+async fn rpc_authed(st: &Arc<AppState>, id: Value, req: &Value, key_id: &str, tier: Tier) -> Response {
     let t = tier.as_str();
+    let method_name = req.get("method").and_then(Value::as_str).unwrap_or("");
 
     // 2. allowlist
     let Some(m) = allowlist::lookup(method_name) else {
@@ -205,17 +213,11 @@ async fn rpc(State(st): S, headers: HeaderMap, body: Bytes) -> Response {
     };
 
     // 3. rate + quota (metered on admit)
-    if let Err(d) = st.limiter.admit(&st.cfg, &key_id, tier, m.cost, m.is_tx_submit, Instant::now(), now_unix()) {
-        let (outcome, msg, retry) = match d {
-            Deny::RateLimited { retry_after } => ("rate_limited", "rate limit exceeded".to_string(), Some(retry_after)),
-            Deny::TxRateLimited { retry_after } => ("tx_rate_limited", "tx submit rate exceeded".to_string(), Some(retry_after)),
-            Deny::QuotaExhausted { quota } => ("quota_exhausted", format!("monthly quota of {quota} units used; resets 1st of the month 00:00 UTC"), None),
-        };
+    let admitted = st.limiter.admit_method(&st.cfg, key_id, tier, m.name, m.cost, m.is_tx_submit, Instant::now(), now_unix());
+    deliver_alerts(st);
+    if let Err(d) = admitted {
+        let (outcome, r) = deny_response(st, &id, tier, d);
         st.metrics.req(t, m.name, outcome);
-        let mut r = reply(StatusCode::TOO_MANY_REQUESTS, rpc_err(&id, -32005, &msg));
-        if let Some(s) = retry {
-            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
-        }
         return r;
     }
 
@@ -274,10 +276,125 @@ async fn usage(State(st): S, headers: HeaderMap) -> Response {
         return unauthorized(&st, &headers, &Value::Null, "missing or invalid API key");
     };
     let l = st.cfg.limits(tier);
-    let u = st.limiter.usage(&id).unwrap_or_default();
-    let cur = crate::limits::month_of(now_unix());
-    let used = if u.month == cur { u.units } else { 0 };
-    reply(StatusCode::OK, json!({"key_id": id, "tier": tier.as_str(), "month": cur, "units_used": used, "monthly_quota": l.monthly_quota, "rps": l.rps, "burst": l.burst, "tx_submit_per_min": l.tx_submit_per_min}))
+    let now = now_unix();
+    let cur = month_of(now);
+    let u = st.limiter.usage(&id).filter(|u| u.month == cur).unwrap_or_default();
+    let q = st.limiter.status(&st.cfg, &id, tier, now);
+    let grace_units = hard_limit(l.monthly_quota, st.cfg.quota.grace_pct) - l.monthly_quota;
+    let mut r = reply(
+        StatusCode::OK,
+        json!({
+            "key_id": id, "tier": tier.as_str(), "month": cur,
+            "units_used": q.used, "units_remaining": q.remaining, "monthly_quota": l.monthly_quota,
+            "grace_units": grace_units, "reset": iso_utc(q.reset_unix), "reset_unix": q.reset_unix,
+            "requests": u.requests, "rejected": u.rejected,
+            "units_by_method": u.methods, "rejected_by": u.rejected_by, "alerts_sent_pct": u.alerts_sent,
+            "upgrade_url": st.cfg.quota.upgrade_url,
+            "rps": l.rps, "burst": l.burst, "tx_submit_per_min": l.tx_submit_per_min
+        }),
+    );
+    add_quota_headers(&st, &mut r, &id, tier);
+    r
+}
+
+/// JSON-RPC error code for a used-up monthly quota (distinct from -32005 rate limits).
+pub const QUOTA_EXHAUSTED_CODE: i64 = -32006;
+
+/// 429 reply for a limiter refusal: JSON-RPC error with a machine-readable
+/// error.data.reason and a Retry-After header. For quota_exhausted the
+/// Retry-After is the time left until the monthly reset, so well-behaved
+/// clients stop instead of hammering the gateway.
+pub(crate) fn deny_response(st: &AppState, id: &Value, tier: Tier, d: Deny) -> (&'static str, Response) {
+    let (outcome, code, msg, data, retry) = match d {
+        Deny::RateLimited { retry_after } => {
+            ("rate_limited", -32005, "rate limit exceeded".to_string(), json!({"reason":"rate_limited","retry_after_secs":retry_after}), retry_after)
+        }
+        Deny::TxRateLimited { retry_after } => {
+            ("tx_rate_limited", -32005, "tx submit rate exceeded".to_string(), json!({"reason":"tx_rate_limited","retry_after_secs":retry_after}), retry_after)
+        }
+        Deny::QuotaExhausted { quota, reset_unix } => {
+            let retry = reset_unix.saturating_sub(now_unix()).max(1);
+            let reset = iso_utc(reset_unix);
+            let up = &st.cfg.quota.upgrade_url;
+            let msg = format!(
+                "monthly quota of {quota} units used on the {} tier; resets {reset} (1st of the month 00:00 UTC). Do not retry before the reset. More units: upgrade at {up}",
+                tier.as_str()
+            );
+            let data = json!({"reason":"quota_exhausted","tier":tier.as_str(),"monthly_quota":quota,"reset":reset,"reset_unix":reset_unix,"retry_after_secs":retry,"upgrade_url":up});
+            ("quota_exhausted", QUOTA_EXHAUSTED_CODE, msg, data, retry)
+        }
+    };
+    let mut r = reply(StatusCode::TOO_MANY_REQUESTS, json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg,"data":data}}));
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry));
+    (outcome, r)
+}
+
+/// X-Quota-Limit (tier quota), X-Quota-Remaining (floored at 0), X-Quota-Reset (unix seconds).
+pub(crate) fn add_quota_headers(st: &AppState, r: &mut Response, key_id: &str, tier: Tier) {
+    let q = st.limiter.status(&st.cfg, key_id, tier, now_unix());
+    let h = r.headers_mut();
+    h.insert("x-quota-limit", HeaderValue::from(q.limit));
+    h.insert("x-quota-remaining", HeaderValue::from(q.remaining));
+    h.insert("x-quota-reset", HeaderValue::from(q.reset_unix));
+}
+
+pub fn alert_text(a: &QuotaAlert) -> String {
+    format!(
+        "Falcon Cloud key {} ({} tier) reached {}% of its monthly quota: {} of {} units used in {}. Resets {}.",
+        a.key_id,
+        a.tier.as_str(),
+        a.threshold_pct,
+        a.units,
+        a.monthly_quota,
+        a.month,
+        iso_utc(a.reset_unix)
+    )
+}
+
+pub fn alert_json(a: &QuotaAlert) -> Value {
+    json!({"event":"quota_alert","key_id":a.key_id,"tier":a.tier.as_str(),"threshold_pct":a.threshold_pct,"units":a.units,
+           "monthly_quota":a.monthly_quota,"month":a.month,"reset":iso_utc(a.reset_unix),"text":alert_text(a)})
+}
+
+/// Deliver queued quota alerts: always a WARN log line (target
+/// fpl_gateway::quota_alert), plus the optional JSONL file and webhook from
+/// [quota]. Webhook posts run in the background and never block a request.
+pub(crate) fn deliver_alerts(st: &AppState) {
+    let alerts = st.limiter.drain_alerts();
+    if alerts.is_empty() {
+        return;
+    }
+    let qc = &st.cfg.quota;
+    for a in alerts {
+        tracing::warn!(target: "fpl_gateway::quota_alert", key = %a.key_id, tier = a.tier.as_str(), threshold_pct = a.threshold_pct, units = a.units, monthly_quota = a.monthly_quota, month = %a.month, "quota alert");
+        let rec = alert_json(&a);
+        if let Some(p) = qc.alerts_path.as_ref() {
+            use std::io::Write;
+            let res = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| writeln!(f, "{rec}"));
+            if let Err(e) = res {
+                tracing::warn!("quota alert file: {e}");
+            }
+        }
+        if !qc.alert_webhook_url.is_empty() {
+            let body = if qc.alert_webhook_format == "discord" { json!({"content": alert_text(&a)}) } else { rec };
+            let url = qc.alert_webhook_url.clone();
+            let token = std::env::var(&qc.alert_webhook_token_env).ok().filter(|t| !t.is_empty());
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
+                    let mut rq = c.post(&url).json(&body);
+                    if let Some(t) = token {
+                        rq = rq.bearer_auth(t);
+                    }
+                    match rq.send().await {
+                        Ok(r) if r.status().is_success() => {}
+                        Ok(r) => tracing::warn!(status = r.status().as_u16(), "quota alert webhook refused"),
+                        Err(e) => tracing::warn!("quota alert webhook failed: {}", e.without_url()),
+                    }
+                });
+            }
+        }
+    }
 }
 
 fn health_reply(up: bool) -> Response {
@@ -368,7 +485,7 @@ async fn metrics(State(st): S) -> Response {
     let n = st.keys.read().len();
     Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
-        .body(Body::from(st.metrics.render(n)))
+        .body(Body::from(st.metrics.render(n) + &crate::metrics::render_key_usage(&st.limiter.snapshot(), &month_of(now_unix()))))
         .unwrap()
 }
 
