@@ -46,6 +46,8 @@ __ZFWD__
     uint256 public immutable powInner;
     uint256 public immutable nqInner;
     uint256 public immutable lbInner;
+    /// slice 14: inner main width (logC bits 48..); inner OOD count = 2 (mw + aw) + 2
+    uint256 public immutable mwInner;
     /// slice 13 (D1b): staged signature data, keyed by keccak(seed H0, ch0, Z); terms = [h(ch0), c(ch0), bound] per signature, ch0^512 + 1, Z^512
     mapping(bytes32 => bool) public sigStaged;
     mapping(bytes32 => uint256[]) internal sigT;
@@ -87,6 +89,8 @@ __ZFWD__
         uint256[] friVals;
         bytes32[] friNodes;
         uint256[] innerFin;
+        /// slice 14: inner OOD values oz | hz | ogz, each bound to the transcript cell that absorbs it (D3), read by the inner AIR check (D2)
+        uint256[] innerOod;
     }
     struct Ch { uint256[62] alpha; uint256[69] gamma; uint256 z; uint256 gz; uint256[] betas; uint256 rho; uint256 finR; uint256 z8; uint256 z16; uint256 z24; uint256 z32; }
 
@@ -96,7 +100,7 @@ __ZFWD__
     constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC) {
         require(_logT >= 8 && _perA.code.length == 12289 && _perB.code.length == 12289, "per");
         perA = _perA; perB = _perB; rootPre = _rootPre;
-        awInner = (_logC >> 8) & 0xffff; powInner = (_logC >> 24) & 0xff; nqInner = (_logC >> 32) & 0xffff; _logC = _logC & 0xff;
+        awInner = (_logC >> 8) & 0xffff; powInner = (_logC >> 24) & 0xff; nqInner = (_logC >> 32) & 0xffff; mwInner = (_logC >> 48) & 0xffff; _logC = _logC & 0xff;
         lbInner = _logC >= 6 ? _logC - 6 : 0;
         require(_logC >= 4 && _logC <= 40 && awInner < 4096, "logC");
         k3 = 1 + (1 << _logC) + (1 << (2 * _logC));
@@ -162,7 +166,12 @@ __ZFWD__
         uint256 L = nFolds;
         require(p.friRoots.length == L - 1 && p.finalCoeffs.length == finalLen, "shape");
         for (uint256 i = 0; i < 15; i++) require(p.pub[i] < P, "pub");
-        require(sigStaged[keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]))], "sigs");
+        { bytes32 sk = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
+          require(sigStaged[sk], "sigs");
+          require(p.innerOod.length == 2 * (mwInner + awInner) + 2, "inner ood len");
+          for (uint256 i = 0; i < p.innerOod.length; i++) require(p.innerOod[i] < P, "inner ood range");
+          // slice 14 (D2): the inner verifier's "ood" step, comp_at(z) == hz0 + z^512 hz1, over the bound OOD values
+          require(StarkW2Inner.check(p.innerOod, p.pub[7], p.pub[12], p.pub[13], p.pub[14], sigT[sk], mwInner, awInner), "inner ood"); }
         for (uint256 i = 0; i < 69; i++) require(p.ood[i] < P, "ood range");
         c.betas = new uint256[](L);
         require(p.innerFin.length >= 1 && p.innerFin.length <= 127, "fin len");
@@ -246,31 +255,7 @@ __ZFWD__
         e = addmod(e, mulmod(al[21], mulmod(mulmod(last, rng, P), _sb(mulmod(_sb(o[7], mulmod(o[18], o[8], P)), kk, P), o[6]), P), P), P);
     }
 
-    /// hand-off by the next block's op (v22..v24)
-    function _cC(uint256[69] memory o, uint256 last, uint256 hf, uint256[62] memory al) internal pure returns (uint256 e) {
-        uint256 nw = o[34]; uint256 ab = o[35]; uint256 pa = o[36]; uint256 tr = o[37]; uint256 fk = o[38]; uint256 dn = o[28]; uint256 nd = _sb(1, dn);
-        uint256 x = addmod(mulmod(nw, _sb(o[23], o[26]), P), mulmod(ab, _sb(_sb(o[23], o[0]), o[26]), P), P);
-        x = addmod(x, mulmod(pa, addmod(mulmod(nd, _sb(o[23], o[0]), P), mulmod(dn, _sb(o[23], o[26]), P), P), P), P);
-        x = addmod(x, addmod(mulmod(tr, _sb(o[23], o[0]), P), mulmod(fk, _sb(o[23], hf), P), P), P);
-        e = mulmod(al[22], mulmod(last, x, P), P);
-        x = addmod(mulmod(nw, _sb(o[24], o[27]), P), mulmod(ab, _sb(_sb(o[24], o[1]), o[27]), P), P);
-        x = addmod(x, mulmod(pa, addmod(mulmod(nd, _sb(o[24], o[26]), P), mulmod(dn, _sb(o[24], o[0]), P), P), P), P);
-        x = addmod(x, mulmod(addmod(tr, fk, P), _sb(o[24], o[26]), P), P);
-        e = addmod(e, mulmod(al[23], mulmod(last, x, P), P), P);
-        x = addmod(addmod(mulmod(nw, o[25], P), mulmod(ab, _sb(o[25], o[2]), P), P), mulmod(addmod(addmod(pa, tr, P), fk, P), _sb(o[25], 2), P), P);
-        e = addmod(e, mulmod(al[24], mulmod(last, x, P), P), P);
-    }
 
-    /// fork k binding, transcript-input root binding, path-end / HF binding (v25..v27)
-    function _cD(uint256[69] memory o, uint256 last, uint256[15] calldata R, uint256[62] memory al) internal pure returns (uint256 e) {
-        e = mulmod(al[25], mulmod(o[15], _sb(o[3], o[18]), P), P);
-        // slice 8: path-end root by quadratic interpolation over eb in {1,2,3} -> R0, R1, R2 (eb = 0: no binding)
-        uint256 eb = o[17]; uint256 m1 = _sb(eb, 1); uint256 m2 = _sb(eb, 2); uint256 m3 = _sb(eb, 3);
-        uint256 q = mulmod(mulmod(mulmod(R[0], m2, P), m3, P), INV2, P);
-        q = _sb(q, mulmod(mulmod(R[1], m1, P), m3, P));
-        q = addmod(q, mulmod(mulmod(mulmod(R[2], m1, P), m2, P), INV2, P), P);
-        e = addmod(e, mulmod(al[27], mulmod(mulmod(mulmod(last, o[13], P), eb, P), _sb(o[0], q), P), P), P);
-    }
 
     /// slice 7: periodic fin column at y = z^(T/128): rows r < L hold fin[L-1-r]. Barycentric over the 128-subgroup,
     /// one batched inversion.
@@ -320,6 +305,7 @@ __ZFWD__
             uint256 num = mulmod(a, _sb(p.ood[bindCol[i]], tg), P);
             e = addmod(e, mulmod(num, _expmod(_sb(c.z, bindX[i]), P - 2), P), P);
         }
+        e = addmod(e, StarkW2Inner.oodBind(p.innerOod, p.ood[3], c.z, omegaT, h0, 62 + n), P);
     }
 
     function _checkOod(Proof calldata p, Ch memory c, bytes32 h0) internal view {
@@ -330,7 +316,7 @@ __ZFWD__
         for (uint256 i = 0; i < logT - 7; i++) y = mulmod(y, y, P);
         uint256[6] memory pv = _periodic(y);
         uint256[69] memory o = p.ood;
-        uint256 e = addmod(addmod(_cA(o, pv, c.alpha), _cB(o, pv[5], k3, c.alpha), P), addmod(_cC(o, pv[5], p.pub[3], c.alpha), _cD(o, pv[5], p.pub, c.alpha), P), P);
+        uint256 e = addmod(addmod(_cA(o, pv, c.alpha), _cB(o, pv[5], k3, c.alpha), P), addmod(StarkW2Ood.cC(o, pv[5], p.pub[3], c.alpha), StarkW2Ood.cD(o, pv[5], p.pub, c.alpha), P), P);
         e = addmod(e, StarkW2Ood.cE(o, pv[5], _finPer(p.innerFin, y), c.rho, c.alpha), P);
         { uint256[6] memory hp = _hintPer(y); e = addmod(e, StarkW2Ood.cH(o, hp, p.pub[7], p.pub[9], c.alpha), P);
           uint256 wi = _expmod(G, (P - 1) >> 9);
@@ -739,6 +725,30 @@ library StarkW2Ood {
         e = addmod(e, mulmod(al[39], mulmod(mulmod(o[22], nl, P), _sb(o[31], o[8]), P), P), P);
         e = addmod(e, mulmod(al[40], mulmod(mulmod(last, o[45], P), _sb(_sb(o[31], mulmod(mulmod(o[8], rho, P), _sb(2, o[45]), P)), o[26]), P), P), P);
     }
+    /// hand-off by the next block's op (v22..v24)
+    function cC(uint256[69] memory o, uint256 last, uint256 hf, uint256[62] memory al) public pure returns (uint256 e) {
+        uint256 nw = o[34]; uint256 ab = o[35]; uint256 pa = o[36]; uint256 tr = o[37]; uint256 fk = o[38]; uint256 dn = o[28]; uint256 nd = _sb(1, dn);
+        uint256 x = addmod(mulmod(nw, _sb(o[23], o[26]), P), mulmod(ab, _sb(_sb(o[23], o[0]), o[26]), P), P);
+        x = addmod(x, mulmod(pa, addmod(mulmod(nd, _sb(o[23], o[0]), P), mulmod(dn, _sb(o[23], o[26]), P), P), P), P);
+        x = addmod(x, addmod(mulmod(tr, _sb(o[23], o[0]), P), mulmod(fk, _sb(o[23], hf), P), P), P);
+        e = mulmod(al[22], mulmod(last, x, P), P);
+        x = addmod(mulmod(nw, _sb(o[24], o[27]), P), mulmod(ab, _sb(_sb(o[24], o[1]), o[27]), P), P);
+        x = addmod(x, mulmod(pa, addmod(mulmod(nd, _sb(o[24], o[26]), P), mulmod(dn, _sb(o[24], o[0]), P), P), P), P);
+        x = addmod(x, mulmod(addmod(tr, fk, P), _sb(o[24], o[26]), P), P);
+        e = addmod(e, mulmod(al[23], mulmod(last, x, P), P), P);
+        x = addmod(addmod(mulmod(nw, o[25], P), mulmod(ab, _sb(o[25], o[2]), P), P), mulmod(addmod(addmod(pa, tr, P), fk, P), _sb(o[25], 2), P), P);
+        e = addmod(e, mulmod(al[24], mulmod(last, x, P), P), P);
+    }
+    /// fork k binding, transcript-input root binding, path-end / HF binding (v25..v27)
+    function cD(uint256[69] memory o, uint256 last, uint256[15] calldata R, uint256[62] memory al) public pure returns (uint256 e) {
+        e = mulmod(al[25], mulmod(o[15], _sb(o[3], o[18]), P), P);
+        // slice 8: path-end root by quadratic interpolation over eb in {1,2,3} -> R0, R1, R2 (eb = 0: no binding)
+        uint256 eb = o[17]; uint256 m1 = _sb(eb, 1); uint256 m2 = _sb(eb, 2); uint256 m3 = _sb(eb, 3);
+        uint256 q = mulmod(mulmod(mulmod(R[0], m2, P), m3, P), INV2, P);
+        q = _sb(q, mulmod(mulmod(R[1], m1, P), m3, P));
+        q = addmod(q, mulmod(mulmod(mulmod(R[2], m1, P), m2, P), INV2, P), P);
+        e = addmod(e, mulmod(al[27], mulmod(mulmod(mulmod(last, o[13], P), eb, P), _sb(o[0], q), P), P), P);
+    }
 }
 
 /// slice 13 (D1b): signature-data library (linked; called once per staged signature set, never per chunk).
@@ -766,5 +776,86 @@ library StarkW2Sig {
             require(b < (1 << 63), "sig bound"); d[3 * i + 2] = b;
         }
         d[3 * n] = addmod(_p512(r), 1, P); d[3 * n + 1] = _p512(z);
+    }
+}
+
+/// slice 14 (D2 + D3): inner AIR check at the inner OOD point and the copy bindings of the inner OOD values (linked library).
+library StarkW2Inner {
+    uint256 internal constant P = 0x800000000000011000000000000000000000000000000000000000000000001;
+    uint256 internal constant MASK = (1 << 251) - 1;
+    uint256 internal constant QI = 12289;
+    uint256 internal constant SOFF = 8192;
+    uint256 internal constant KOFF = 8388608;
+    function _sb(uint256 a, uint256 b) internal pure returns (uint256) { return addmod(a, P - b, P); }
+    function _expmod(uint256 b, uint256 e) internal view returns (uint256 r) {
+        (bool ok, bytes memory res) = address(5).staticcall(abi.encodePacked(uint256(32), uint256(32), uint256(32), b, e, P));
+        require(ok, "modexp");
+        r = abi.decode(res, (uint256));
+    }
+    /// D3: sum over i of alpha_(k0+i) (A0(z) - innerOod_i) / (z - omega^(128 (3 + i))): transcript block 3 + i absorbs innerOod_i
+    /// on row 0 (A0). One batch inversion for all denominators.
+    function oodBind(uint256[] calldata v, uint256 a0z, uint256 z, uint256 wt, bytes32 h0, uint256 k0) public view returns (uint256 e) {
+        uint256 n = v.length; uint256[] memory den = new uint256[](n); uint256[] memory pre = new uint256[](n);
+        uint256 st = wt; for (uint256 i = 0; i < 7; i++) st = mulmod(st, st, P);
+        uint256 x = mulmod(mulmod(st, st, P), st, P); uint256 pr = 1;
+        for (uint256 i = 0; i < n; i++) { den[i] = _sb(z, x); pr = mulmod(pr, den[i], P); pre[i] = pr; x = mulmod(x, st, P); }
+        uint256 inv = _expmod(pr, P - 2);
+        for (uint256 j = n; j > 0; j--) { uint256 i = j - 1;
+            uint256 di = i == 0 ? inv : mulmod(inv, pre[i - 1], P); inv = mulmod(inv, den[i], P);
+            uint256 a = uint256(keccak256(abi.encodePacked(h0, k0 + i))) & MASK;
+            e = addmod(e, mulmod(mulmod(a, _sb(a0z, v[i]), P), di, P), P); }
+    }
+    /// group accumulator: A[2g] = sum, A[2g+1] = alpha power (each group starts at alpha^0; combined with offsets at the end)
+    function _ad(uint256[8] memory A, uint256 g, uint256 v, uint256 al) private pure {
+        A[2 * g] = addmod(A[2 * g], mulmod(v, A[2 * g + 1], P), P); A[2 * g + 1] = mulmod(A[2 * g + 1], al, P);
+    }
+    function _vals(uint256[] calldata o, uint256 b) private pure returns (uint256[4] memory v) {
+        v[0] = _sb(addmod(o[b + 2], mulmod(o[b + 3], 512, P), P), SOFF);
+        v[1] = _sb(addmod(o[b + 4], mulmod(o[b + 5], 512, P), P), SOFF);
+        v[2] = _sb(addmod(addmod(o[b + 6], mulmod(o[b + 7], 512, P), P), mulmod(o[b + 8], 262144, P), P), KOFF);
+        v[3] = o[b];
+    }
+    struct Q { uint256 r; uint256 be; uint256 al; uint256 rn1; uint256 nc; uint256 mw; uint256 aw; uint256 rs; uint256 rsn; }
+    function _sig(uint256[] calldata o, uint256[] memory d, Q memory q, uint256[8] memory A, uint256 s) private pure {
+        uint256 b = 12 * s; uint256 bn = q.nc + 2 + b; uint256 a = q.mw + 1 + 9 * s; uint256 an = q.nc + 2 + a;
+        uint256[4] memory v = _vals(o, b); uint256[4] memory vn = _vals(o, bn);
+        for (uint256 p = 0; p < 5; p++) { uint256 gv = o[a + 4 + p]; uint256 u = _sb(q.be, o[b + 2 + 2 * p]); uint256 w = _sb(q.be, o[b + 3 + 2 * p]);
+            _ad(A, 0, _sb(mulmod(mulmod(gv, u, P), w, P), addmod(u, w, P)), q.al); q.rs = addmod(q.rs, gv, P); q.rsn = addmod(q.rsn, o[an + 4 + p], P); }
+        _ad(A, 1, _sb(_sb(_sb(o[bn + 1], o[b + 1]), mulmod(vn[0], vn[0], P)), mulmod(vn[1], vn[1], P)), q.al);
+        for (uint256 l = 9; l < 12; l++) _ad(A, 1, _sb(o[bn + l], o[b + l]), q.al);
+        uint256 an0 = o[q.nc + 2 + q.mw];
+        for (uint256 t = 0; t < 4; t++) _ad(A, 1, _sb(_sb(o[an + t], o[a + t]), mulmod(an0, vn[t], P)), q.al);
+        _ad(A, 2, _sb(_sb(o[b + 1], mulmod(v[0], v[0], P)), mulmod(v[1], v[1], P)), q.al);
+        for (uint256 t = 0; t < 4; t++) _ad(A, 2, _sb(o[a + t], v[t]), q.al);
+        uint256 bits = addmod(addmod(o[b + 9], mulmod(o[b + 10], 512, P), P), mulmod(o[b + 11], 262144, P), P);
+        _ad(A, 3, _sb(addmod(o[b + 1], bits, P), d[3 * s + 2]), q.al);
+        _ad(A, 3, _sb(_sb(_sb(addmod(o[a], mulmod(o[a + 1], d[3 * s], P), P), d[3 * s + 1]), mulmod(QI, o[a + 2], P)), mulmod(q.rn1, o[a + 3], P)), q.al);
+    }
+    /// D2: the inner logup AIR (LookupAir::eval) at z and g z, composed exactly like the inner prover's comp_at, against hz0 + z^512 hz1.
+    /// o = oz (mw + aw) | hz0 hz1 | ogz (mw + aw); d = staged [h(ch0), c(ch0), bound] per signature, ch0^512 + 1, Z^512.
+    function check(uint256[] calldata o, uint256 z, uint256 r, uint256 be, uint256 al, uint256[] memory d, uint256 mw, uint256 aw) public view returns (bool) {
+        require(mw >= 14 && (mw - 2) % 12 == 0 && aw == 1 + 9 * ((mw - 2) / 12) + 2, "inner shape");
+        uint256 ns = (mw - 2) / 12; require(d.length == 3 * ns + 2, "inner d");
+        Q memory q = Q(r, be, al, d[3 * ns], mw + aw, mw, aw, 0, 0);
+        uint256[8] memory A; A[1] = 1; A[3] = 1; A[5] = 1; A[7] = 1;
+        for (uint256 s = 0; s < ns; s++) _sig(o, d, q, A, s);
+        uint256 nc = q.nc; uint256 tc = 12 * ns; uint256 g0 = nc + 2;
+        uint256 it = o[mw + aw - 2]; uint256 sm = o[mw + aw - 1];
+        _ad(A, 0, _sb(mulmod(it, _sb(be, o[tc]), P), 1), al);
+        _ad(A, 1, _sb(o[g0 + mw], mulmod(o[mw], r, P)), al);
+        _ad(A, 1, _sb(_sb(o[g0 + tc], o[tc]), 1), al);
+        _ad(A, 1, addmod(_sb(_sb(o[g0 + mw + aw - 1], sm), q.rsn), mulmod(o[g0 + tc + 1], o[g0 + mw + aw - 2], P), P), al);
+        _ad(A, 2, _sb(o[mw], 1), al); _ad(A, 2, o[tc], al);
+        _ad(A, 2, addmod(_sb(sm, q.rs), mulmod(o[tc + 1], it, P), P), al);
+        _ad(A, 3, sm, al);
+        uint256 z512 = z; for (uint256 i = 0; i < 9; i++) z512 = mulmod(z512, z512, P);
+        uint256 gl = _expmod(_expmod(3, (P - 1) >> 9), P - 2);
+        uint256 zi = _expmod(_sb(z512, 1), P - 2);
+        uint256 cz = mulmod(A[0], zi, P);
+        uint256 off = A[1];
+        cz = addmod(cz, mulmod(off, mulmod(A[2], mulmod(_sb(z, gl), zi, P), P), P), P); off = mulmod(off, A[3], P);
+        cz = addmod(cz, mulmod(off, mulmod(A[4], _expmod(_sb(z, 1), P - 2), P), P), P); off = mulmod(off, A[5], P);
+        cz = addmod(cz, mulmod(off, mulmod(A[6], _expmod(_sb(z, gl), P - 2), P), P), P);
+        return cz == addmod(o[nc], mulmod(z512, o[nc + 1], P), P);
     }
 }

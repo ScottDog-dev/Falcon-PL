@@ -124,7 +124,7 @@ fn main() {
     let chunks: usize = args.iter().position(|a| a == "--chunks").map(|i| args[i + 1].parse().unwrap()).unwrap_or(1);
     let t0 = Instant::now();
     let txt = std::fs::read_to_string(dump).unwrap(); let mut lines = txt.lines();
-    let hd: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).map(|x| x.parse().unwrap()).collect(); let (dd, ipow) = (hd[0], hd[1]); let (mwp, awp, awi) = (hd[3], hd[4], hd[5]);
+    let hd: Vec<usize> = lines.next().unwrap().split_whitespace().skip(1).map(|x| x.parse().unwrap()).collect(); let (dd, ipow) = (hd[0], hd[1]); let (mwp, awp, awi) = (hd[3], hd[4], hd[5]); let mwi = hd.get(6).cloned().unwrap_or(0);
     let pall: Vec<F> = lines.next().unwrap().split_whitespace().skip(1).map(pf).collect(); let pb = [pall[0], pall[1], pall[2], pall[3], pall[4]];
     // fixed-row bindings: (block, row, col, Some(pub index) | None, value)
     let rest: Vec<&str> = lines.collect();
@@ -146,7 +146,11 @@ fn main() {
     let mut facc = F::default(); for v in &fin_tr { facc = facc.mul(rho).add(*v); }
     let mut ftg = F::default(); for v in &fin { ftg = ftg.mul(rho).add(*v); }
     binds.push((ni - 1, 127, AC, Some(254), ftg));
-    for (bi, b) in bk.iter().enumerate() { if b.0 == 4 && (b.1 == 1 || b.1 == 2) { binds.push((bi, 0, A0, Some(b.1), pall[b.1])); } if b.0 == 4 && b.1 == 3 { binds.push((bi, 127, 0, Some(3), pall[3])); } } let nbind = binds.len(); let _ = facc;
+    for (bi, b) in bk.iter().enumerate() { if b.0 == 4 && (b.1 == 1 || b.1 == 2) { binds.push((bi, 0, A0, Some(b.1), pall[b.1])); } if b.0 == 4 && b.1 == 3 { binds.push((bi, 127, 0, Some(3), pall[3])); } } // slice 14 (D3 copy argument): every inner OOD value absorbed by the transcript (blocks 3.., A0 on row 0) is bound to the
+    // public list innerOod, which the verifier's inner AIR check (D2) reads. Cheat 13: one public value differs from its absorbed cell.
+    let ovl0 = binds.iter().find(|b| b.1 == 127 && b.3 == Some(6)).unwrap().0 - 2; let mut iood: Vec<F> = (0..ovl0).map(|i| bk[3 + i].3).collect();
+    if cheat == 13 { iood[0] = iood[0].add(one()); } for i in 0..ovl0 { binds.push((3 + i, 0, A0, Some(9999), iood[i])); }
+    let nbind = binds.len(); let _ = facc;
     let nb = bk.len().next_power_of_two().max(2); while bk.len() < nb { bk.push((0, 9, Some(F::default()), F::default(), F::default())); }
     let t = nb * 128; let log_t = t.trailing_zeros();
     let k3 = one().add(fe(2).pow_u(dd as u64)).add(fe(2).pow_u(2 * dd as u64));
@@ -330,15 +334,15 @@ fn main() {
     let prove_s = t0.elapsed().as_secs_f64();
     let pa: Vec<F> = pco[..3].iter().flatten().cloned().collect(); let pbv: Vec<F> = pco[3..6].iter().flatten().cloned().collect();
     let header = format!("\"logC\":{},\"logT\":{},\"logBlowup\":{},\"nQueries\":{},\"powBits\":{},\"pub\":[{}],\"rootPre\":{},\"rootTrace\":{},\"rootComp\":{},\"ood\":[{}],\"friRoots\":[{}],\"finalCoeffs\":[{}],\"nonce\":{},\"periodicA\":[{}],\"periodicB\":[{}],\"bind\":[{}]",
-        dd | (awi << 8) | (ipow << 24) | (hd[2] << 32), log_t, lb, nq, pow_bits, hx(&pall), hh(&[ptree.root()]), hh(&[ttree.root()]), hh(&[ctree.root()]), hx(&ood), hh(&fri_roots), hx(fin), nonce, hx(&pa), hx(&pbv), binds.iter().map(|b| { let kind = match b.3 { Some(i) => i as u128, None => 255 };
+        dd | (awi << 8) | (ipow << 24) | (hd[2] << 32) | (mwi << 48), log_t, lb, nq, pow_bits, hx(&pall), hh(&[ptree.root()]), hh(&[ttree.root()]), hh(&[ctree.root()]), hx(&ood), hh(&fri_roots), hx(fin), nonce, hx(&pa), hx(&pbv), binds.iter().filter(|b| b.3 != Some(9999)).map(|b| { let kind = match b.3 { Some(i) => i as u128, None => 255 };
             format!("\"0x{:x}\"", (((b.0 * 128 + b.1) as u128) << 72) | ((b.2 as u128) << 64) | (kind << 56)) }).collect::<Vec<_>>().join(","));
-    let bconst: Vec<F> = binds.iter().map(|b| if b.3.is_none() { b.4 } else { F::default() }).collect();
-    let header = format!("{},\"bindConst\":[{}],\"innerFin\":[{}]", header, hx(&bconst), hx(&ifin));
+    let bconst: Vec<F> = binds.iter().filter(|b| b.3 != Some(9999)).map(|b| if b.3.is_none() { b.4 } else { F::default() }).collect();
+    let header = format!("{},\"bindConst\":[{}],\"innerFin\":[{}],\"innerOod\":[{}]", header, hx(&bconst), hx(&ifin), hx(&iood));
     // slice 13 (D1b): staged signature bytes and the expected signature terms (not part of the chunk calldata)
     let sgd = rest.iter().find(|l| l.starts_with("S ")).map(|l| l[2..].trim().to_string()).unwrap_or("0x".into());
     let sgt: Vec<F> = rest.iter().find(|l| l.starts_with("D ")).map(|l| l.split_whitespace().skip(1).map(pf).collect()).unwrap_or(vec![]);
     let header = format!("{},\"sigData\":\"{}\",\"sigTerms\":[{}]", header, sgd, hx(&sgt));
-    let header_bytes = 32 * (ifin.len() + 1) + 32 * (pall.len() + 2 + 69 + fri_roots.len() + fin.len()) + 8 + 64;
+    let header_bytes = 32 * (iood.len() + 1) + 32 * (ifin.len() + 1) + 32 * (pall.len() + 2 + 69 + fri_roots.len() + fin.len()) + 8 + 64;
     let mut sizes = vec![];
     for ci in 0..chunks { let (k0, k1) = (ci * nq / chunks, (ci + 1) * nq / chunks);
         let idx = sorted_unique(qs[k0..k1].to_vec());

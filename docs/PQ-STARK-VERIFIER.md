@@ -1374,3 +1374,58 @@ Deploy gas: verifier 7,515,537; StarkW2Ood 983,470; StarkW2Sig 290,789.
 
 **Not done in this pass:** D2 (the in-circuit gate block for the inner AIR at z and g·z, and comp_at(z) == hz0 + z^NN·hz1) and D3 (the second-sponge copy argument bound to HOOD). D1b supplies their per-proof constants: the signature terms, ch0^512 + 1 and Z^512.
 
+
+## 30. M4 slice 14 (steps D2 + D3): the inner AIR check at the inner OOD point, and the copy binding of the inner OOD values, measured
+
+With this slice the verifier performs the inner verifier's "ood" step, comp_at(z) == hz0 + z^512·hz1, for the inner logup AIR. Together with sections 20 to 29, every check of the inner verifier is now enforced.
+
+**D3, the copy argument (changed from the section 28 plan).** Each inner OOD value is absorbed by exactly one transcript block: oz, then hz, then ogz, in blocks 3.., with the value in A0 on row 0. The prover now publishes the list innerOod (2(mw + aw) + 2 values, 180 for 4 signatures), and every entry is bound to its absorbing cell by a fixed-row boundary constraint: alpha_k (A0(z) - innerOod_i) / (z - omega^(128(3+i))). This uses the same mechanism as the 28 existing bindings, with no storage reads, positions computed from omega^128, and one batch inversion for all 180 denominators.
+- The section 28 plan was a second Poseidon sponge bound to HOOD. Binding each cell gives the same guarantee (the checked values ARE the absorbed values, and the absorbed values are chained into HOOD and the inner query challenges), with no new columns, no extra sponge rows and no extra challenge round.
+- Cost: 5,760 B of calldata per chunk, plus the binding gas.
+- Prover cheat 13 publishes one value that differs from its absorbed cell. It reports h_low=false and is rejected.
+
+**D2, the inner AIR check.** Instead of an in-circuit gate block, the verifier evaluates LookupAir::eval over the bound innerOod values at z and g·z (main, aux, and the pair, Horner, ring and table constraints) in a new linked library, StarkW2Inner. It composes them exactly like the inner prover's comp_at (all-rows / transition / first-row / last-row groups, alpha powers in push order, denominators from z^512 - 1). The inputs are:
+- the in-circuit challenges ch0, ch1 and alpha (pub[12..14]) and the inner z (pub[7]);
+- the staged public-signature terms from section 29 (h(ch0), c(ch0), bound, ch0^512 + 1).
+
+The inner main width is packed into logC (bits 48..). The verifier checks the shape (mw = 12·ns + 2, aw = 9·ns + 3, the staged term count is 3·ns + 2) and the innerOod length.
+- An in-circuit gate block would add rows to every proof plus a copy argument. The evaluation is about 90 constraints over values that are already bound, so doing it in the verifier is cheaper and much simpler, at the cost of the per-chunk calldata above.
+
+**Contract sizes (EIP-170 limit 24,576 B).** The slice 4 constraint groups (cC, cD) moved into StarkW2Ood to make room.
+
+| contract | runtime size | deploy gas |
+|---|---|---|
+| StarkVerifierW2 | 23,830 B (746 B under) | 7,543,694 |
+| StarkW2Ood | 5,511 B | 1,211,161 |
+| StarkW2Inner | 5,347 B | 1,246,057 |
+| StarkW2Sig | 1,096 B | 290,789 |
+
+**Measured on anvil.** Every transaction had status 1, no code-size flags were used, and the stage transaction is unchanged (1,027,097 gas).
+
+| run | txs | verify gas total | per tx | calldata total (per tx) | vs section 29 |
+|---|---|---|---|---|---|
+| small 2^17, 2 chunks | 2 | 14,478,016 | 7,259,318 / 7,218,698 | 213,960 B (107,332 / 106,628) | +1,429,323 gas (+11.0%) |
+| small 2^17, 1 tx | 1 | 12,526,251 | | 197,892 B | +705,072 gas |
+| **(b) full size**, b64 Q14, 2 chunks | 2 | **14,085,121** | 7,045,688 / 7,039,433 | 210,696 B (105,284 / 105,412; **25,660 B under 128 KiB**) | +1,419,836 gas (+11.2%) |
+
+- (b) prove: 180.1 s (182.9 s wall), peak RSS 12.32 GB, 5,995 blocks (8,192 padded), FPL_GPU=1. Both Ollama models were loaded and gpt-oss:120b was serving at the same time.
+- D2 and D3 gas were not measured separately. The increase is per chunk: the 180-value binding sum, the inner AIR evaluation, and about 5.8 KB of calldata.
+- (a) is not measured with D2/D3 (see section 31). With 3 chunks it had 2,588 B of room, so adding about 5.8 KB per chunk means (a) is expected to need 4 chunks unless the innerOod calldata is moved into the staged transaction (planned for the compression pass).
+
+**Tamper tests.**
+- **forge: 60/60** on the regenerated 2^17 fixture (54 earlier tests plus 6 new): innerOod first (oz), last (ogz) and hz entries tampered, each rejected; short innerOod rejected ("inner ood len"); cheat 13 (wrong copy binding) rejected; and the inner AIR cheat rejected.
+- **Inner AIR cheat:** the inner prover runs with FPL_CHEAT_AIR=1, which adds 1 to one main-trace cell before commitment, so the commitments, DEEP and FRI stay consistent and only comp_at(z) fails. The inner self-test reports tests_failed=1. The OUTER proof is honest (h_low=true), so only D2 can catch it, and it is rejected with "inner ood".
+- **Full size (b):**
+  - The honest chunks pass the honest, signature-term and inner-OOD tamper tests (6/6 per chunk).
+  - The inner AIR cheat (outer h_low=true, 2 chunks) was rejected on both chunks with "inner ood".
+- All 12 earlier prover cheats were regenerated and are rejected (h_low=false).
+
+## 31. Full-size (a): blocked (14 Dec 2026), and what reloads qwen4:office
+
+Section 29 and this slice were not measured at full-size (a). The (a) honest run needs about 21 GB with a 12 GiB margin, which means unloading qwen4:office. Within about 35 s of an unload, qwen4:office is loaded again:
+- With the ollama-gate PINNED list temporarily reduced to gpt-oss:120b, an unload at 06:12:11 UK was followed by POST /api/generate from 127.0.0.1 at the upstream port at 06:12:46 (a 13.46 s load).
+- Ollama logged "llama-server model predicted to exceed available memory, evicting" (predicted 36.0 GiB against 28.4 GiB available in its Vulkan accounting) and evicted gpt-oss:120b, which was reloaded at 06:13:00 to 06:14:04.
+- The gate's journal showed no request at that time, and no established connection to 11435 was visible afterwards.
+- The active services configured for qwen4:office are brain.service (LOCAL_OPENAI_MODEL=qwen4:office, through 11434/v1) and voice-trial.service (VOICE_TRIAL_MODEL=qwen4:office, through 11434). ollama-preload.service (a oneshot that preloads both models) is inactive.
+- The exact caller was not identified. (a) and the (a) wrong-fin cheat (--cheat 6) remain pending until the reloader is found.
+

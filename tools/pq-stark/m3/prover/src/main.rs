@@ -151,7 +151,7 @@ fn dump2(air: &dyn Air, p: &Proof) -> String {
     let ov: Vec<F> = p.oz.iter().chain(&p.hz).chain(&p.ogz).cloned().collect(); h = tabs(&h, &ov);
     let hood = h; let gc = fh(&h, 1000); let b0c = fh(&h, 5);
     for rt in &p.fri_roots { h = kc(&[&h, rt]); } h = tabs(&h, &p.fin); h = kc(&[&h, &nb(p.nonce)]); let hf = poseidon::h2f(&h);
-    let z = F::default(); let mut o = format!("H {} {} {} {} {} {}\nP {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n", dd, p.pow, p.nq, air.mw() + (air.mw() & 1), air.aw() + (air.aw() & 1), air.aw(), r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex(),
+    let z = F::default(); let mut o = format!("H {} {} {} {} {} {} {}\nP {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n", dd, p.pow, p.nq, air.mw() + (air.mw() & 1), air.aw() + (air.aw() & 1), air.aw(), air.mw(), r[0].hex(), r[1].hex(), r[2].hex(), hf.hex(), poseidon::h2f(&hh0).hex(),
         poseidon::h2f(&hr2).hex(), poseidon::h2f(&hood).hex(), zc.hex(), gc.hex(), b0c.hex(), poseidon::h2f(&hr0).hex(), poseidon::h2f(&hr1).hex(), c0v.hex(), c1v.hex(), alv.hex());
     // bindings "B block row col pubidx" / constants "C block row col value"; challenge forks are appended after the queries
     let nblk = 3 + ov.len() + p.fri_roots.len() + p.fin.len() + 2 + p.q.iter().map(|q| { let f = |v: usize| (v + 2) / 2; f(q.mv.len()) + f(q.av.len()) + f(q.cv.len()) + q.mp.len() + q.ap.len() + q.cp.len() + 3 }).sum::<usize>();
@@ -182,7 +182,10 @@ fn prove(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> (Proof, bool) {
     let dm = dom(lb); let (n, c0, s, wn, wt) = (dm.n, dm.c0, dm.s, dm.wn, dm.wt); let bl = 1usize << lb;
     let interp_lde = |cols: &Vec<Vec<F>>| -> (Vec<Vec<F>>, Vec<Vec<F>>) { let co: Vec<Vec<F>> = cols.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); let l = co.par_iter().map(|c| coset_eval(c, s, wn, n)).collect(); (co, l) };
     let zcol = vec![F::default(); n]; // slice 10: leaf padding column (zero) when a tree width is odd
-    let mc = air.main(); let (mco, mut ml) = interp_lde(&mc);
+    let mut mc = air.main();
+    // slice 14 test cheat: a main-trace cell that breaks the inner AIR (the commitments, DEEP and FRI stay consistent; only comp_at(z) fails)
+    if std::env::var("FPL_CHEAT_AIR").is_ok() { mc[0][5] = mc[0][5].add(one()); }
+    let (mco, mut ml) = interp_lde(&mc);
     // slice 11 test cheat: wrong committed leaf values (every even LDE position of main column 0 + 1), Merkle paths stay valid
     if std::env::var("FPL_CHEAT_LEAF").is_ok() { for i in (0..n).step_by(2) { ml[0][i] = ml[0][i].add(one()); } } let mt = commit(&padc(ml.iter().map(|c| &c[..]).collect::<Vec<_>>(), &zcol), c0);
     let mut h = kc(&[&h0(air, lb, nq, pow), &mt.root()]); let ch = [fh(&h, 1), fh(&h, 2)];

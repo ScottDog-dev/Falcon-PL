@@ -47,6 +47,7 @@ contract LoaderW2 is Test {
         p.friVals = vm.parseJsonUintArray(j, ".friVals");
         p.friNodes = vm.parseJsonBytes32Array(j, ".friNodes");
         p.innerFin = vm.parseJsonUintArray(j, ".innerFin");
+        p.innerOod = vm.parseJsonUintArray(j, ".innerOod");
         prm = [vm.parseJsonUint(j, ".logT"), vm.parseJsonUint(j, ".logBlowup"), vm.parseJsonUint(j, ".nQueries"), vm.parseJsonUint(j, ".powBits")];
     }
     function _deployRaw(uint256[4] memory prm) internal returns (StarkVerifierW2) {
@@ -221,6 +222,33 @@ contract StarkVerifierW2Test is LoaderW2 {
     function testShortSigDataRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
         bytes memory s = new bytes(2055); vm.expectRevert(); v.stageSigs(s, lastPub[12], lastPub[7]);
+    }
+    /// slice 14 (D2/D3): the public inner OOD values are bound to the absorbed transcript cells and checked against the inner AIR
+    function testTamperedInnerOodFirstRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); p.innerOod[0] = addmod(p.innerOod[0], 1, PP); vm.expectRevert(); v.verify(p);
+    }
+    function testTamperedInnerOodLastRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); uint256 k = p.innerOod.length - 1; p.innerOod[k] = addmod(p.innerOod[k], 1, PP); vm.expectRevert(); v.verify(p);
+    }
+    function testTamperedInnerHzRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); uint256 k = p.innerOod.length / 2 - 1; p.innerOod[k] = addmod(p.innerOod[k], 1, PP); vm.expectRevert(); v.verify(p);
+    }
+    function testShortInnerOodRejected() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s(); uint256[] memory s = new uint256[](p.innerOod.length - 2);
+        for (uint256 i = 0; i < s.length; i++) s[i] = p.innerOod[i]; p.innerOod = s; vm.expectRevert(bytes("inner ood len")); v.verify(p);
+    }
+    /// prover cheat 13: one public inner OOD value differs from the transcript cell that absorbed it (copy binding breaks)
+    function testWrongInnerOodBindingCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT13", string("proofs/w2c13.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(); v.verify(p);
+    }
+    /// inner proof whose committed trace breaks the inner AIR (FPL_CHEAT_AIR): the outer proof itself is honest (h_low = true),
+    /// so only the D2 check rejects it
+    function testInnerAirCheatRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p;
+        (p, prm) = _load(vm.envOr("STARK_CHEAT14", string("proofs/w2c14.json"))); StarkVerifierW2 v = _deploy(prm);
+        vm.expectRevert(bytes("inner ood")); v.verify(p);
     }
     function testBindingsPresent() public { _s(); assertGe(bindW.length, 28); }
     /// slice 12 (D1): inner challenge states HR0 / HR1 and the derived ch0, ch1, alpha are each bound to a fixed cell
