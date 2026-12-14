@@ -171,12 +171,24 @@ __ZFWD__
     /// with SHAKE256 on chain (StarkW2Hdr), checks every h against the committee, rebuilds the inner public bytes (h | c | bound),
     /// and derives the inner seed H0 from them. A proof therefore only verifies for signatures over exactly these headers.
     function stageHeaders(bytes calldata hdrs, bytes calldata sb, bytes32[] calldata com, uint256 ch0, uint256 z) external returns (bytes32 key) {
+        key = _stage(hdrs, sb, com, ch0, z, keccak256(abi.encodePacked(com)));
+    }
+    function _stage(bytes calldata hdrs, bytes calldata sb, bytes32[] calldata com, uint256 ch0, uint256 z, bytes32 cid) internal returns (bytes32 key) {
         require(ch0 < P && z < P, "sig ch");
         bytes memory s = StarkW2Hdr.build(hdrs, sb, com);
         (uint256 seed, uint256[] memory d) = StarkW2Sig.terms(s, ch0, z, lbInner, nqInner, powInner);
         key = keccak256(abi.encodePacked(seed, ch0, z));
-        sigStaged[key] = true; sigTH[key] = keccak256(abi.encodePacked(d)); bytes32 hh = keccak256(hdrs); headersOf[key] = hh; comOf[key] = keccak256(abi.encodePacked(com));
+        sigStaged[key] = true; sigTH[key] = keccak256(abi.encodePacked(d)); bytes32 hh = keccak256(hdrs); headersOf[key] = hh; comOf[key] = cid;
         emit HeadersStaged(key, hh, hdrs);
+    }
+
+    /// round 5 EXPERIMENTAL (exp 3, threshold sampling): the signer set is one Merkle root over N key hashes (keccak(h bytes), zero
+    /// padded to 2^depth, node = keccak(left | right)). Per header exactly t = 4 signers are sampled from keccak(height | parent)
+    /// (StarkW2Sample.sample) and each proves membership with a depth-d path. leaves lists 6 slots per header: the sampled keys in
+    /// slots 1, 2, 4, 5 (the member indices the signature blob carries), slots 0 and 3 must be zero (no keccak preimage, so the
+    /// blob cannot use them). The recorded committee per header is keccak(root | N | 0 0 0 0): the bridge stores one id per set.
+    function stageHeadersSampled(bytes calldata hdrs, bytes calldata sb, bytes32 root, uint256 nset, bytes32[] calldata leaves, bytes32[] calldata paths, uint256 ch0, uint256 z) external returns (bytes32 key) {
+        key = _stage(hdrs, sb, leaves, ch0, z, StarkW2Sample.checkSet(hdrs, root, nset, leaves, paths));
     }
 
     /// slice 15 (exp 1): one staged transaction per proof with the inner OOD values (oz | hz | ogz). Runs the inner AIR check (D2)
@@ -911,7 +923,7 @@ library StarkW2Inner {
         v[2] = _sb(addmod(addmod(o[b + 6], mulmod(o[b + 7], 512, P), P), mulmod(o[b + 8], 262144, P), P), KOFF);
         v[3] = o[b];
     }
-    struct Q { uint256 r; uint256 be; uint256 al; uint256 rn1; uint256 nc; uint256 mw; uint256 aw; uint256 rs; uint256 rsn; }
+    struct Q { uint256 r; uint256 be; uint256 al; uint256 rn1; uint256 nc; uint256 mw; uint256 aw; uint256 rs; uint256 rsn; uint256 ring; uint256 lin; uint256 linn; uint256 bp; }
     function _sig(uint256[] calldata o, uint256[] memory d, Q memory q, uint256[8] memory A, uint256 s) private pure {
         uint256 b = 12 * s; uint256 bn = q.nc + 2 + b; uint256 a = q.mw + 1 + 9 * s; uint256 an = q.nc + 2 + a;
         uint256[4] memory v = _vals(o, b); uint256[4] memory vn = _vals(o, bn);
@@ -927,14 +939,35 @@ library StarkW2Inner {
         _ad(A, 3, _sb(addmod(o[b + 1], bits, P), d[3 * s + 2]), q.al);
         _ad(A, 3, _sb(_sb(_sb(addmod(o[a], mulmod(o[a + 1], d[3 * s], P), P), d[3 * s + 1]), mulmod(QI, o[a + 2], P)), mulmod(q.rn1, o[a + 3], P)), q.al);
     }
+    function _lin(uint256[4] memory v, Q memory q) private pure returns (uint256) {
+        return mulmod(q.bp, _sb(_sb(v[0], mulmod(QI, v[2], P)), mulmod(q.rn1, v[3], P)), P);
+    }
+    /// round 5 EXPERIMENTAL (AggAir, FPL_AGG=1): per signature only A_s2 stays; s1, k, m of all signatures share A_lin and the
+    /// ring identities are one random linear combination with rho = beta. aux per sig: [A_s2, 5 inverses] at mw + 1 + 6 s.
+    function _sigA(uint256[] calldata o, uint256[] memory d, Q memory q, uint256[8] memory A, uint256 s) private pure {
+        uint256 b = 12 * s; uint256 bn = q.nc + 2 + b; uint256 a = q.mw + 1 + 6 * s; uint256 an = q.nc + 2 + a;
+        uint256[4] memory v = _vals(o, b); uint256[4] memory vn = _vals(o, bn);
+        for (uint256 p = 0; p < 5; p++) { uint256 gv = o[a + 1 + p]; uint256 u = _sb(q.be, o[b + 2 + 2 * p]); uint256 w = _sb(q.be, o[b + 3 + 2 * p]);
+            _ad(A, 0, _sb(mulmod(mulmod(gv, u, P), w, P), addmod(u, w, P)), q.al); q.rs = addmod(q.rs, gv, P); q.rsn = addmod(q.rsn, o[an + 1 + p], P); }
+        _ad(A, 1, _sb(_sb(_sb(o[bn + 1], o[b + 1]), mulmod(vn[0], vn[0], P)), mulmod(vn[1], vn[1], P)), q.al);
+        for (uint256 l = 9; l < 12; l++) _ad(A, 1, _sb(o[bn + l], o[b + l]), q.al);
+        _ad(A, 1, _sb(_sb(o[an], o[a]), mulmod(o[q.nc + 2 + q.mw], vn[1], P)), q.al);
+        _ad(A, 2, _sb(_sb(o[b + 1], mulmod(v[0], v[0], P)), mulmod(v[1], v[1], P)), q.al);
+        _ad(A, 2, _sb(o[a], v[1]), q.al);
+        uint256 bits = addmod(addmod(o[b + 9], mulmod(o[b + 10], 512, P), P), mulmod(o[b + 11], 262144, P), P);
+        _ad(A, 3, _sb(addmod(o[b + 1], bits, P), d[3 * s + 2]), q.al);
+        q.ring = addmod(q.ring, mulmod(q.bp, _sb(mulmod(o[a], d[3 * s], P), d[3 * s + 1]), P), P);
+        q.lin = addmod(q.lin, _lin(v, q), P); q.linn = addmod(q.linn, _lin(vn, q), P); q.bp = mulmod(q.bp, q.be, P);
+    }
     /// D2: the inner logup AIR (LookupAir::eval) at z and g z, composed exactly like the inner prover's comp_at, against hz0 + z^512 hz1.
     /// o = oz (mw + aw) | hz0 hz1 | ogz (mw + aw); d = staged [h(ch0), c(ch0), bound] per signature, ch0^512 + 1, Z^512.
     function check(uint256[] calldata o, uint256 z, uint256 r, uint256 be, uint256 al, uint256[] memory d, uint256 mw, uint256 aw) public view returns (bool) {
-        require(mw >= 14 && (mw - 2) % 12 == 0 && aw == 1 + 9 * ((mw - 2) / 12) + 2, "inner shape");
+        require(mw >= 14 && (mw - 2) % 12 == 0, "inner shape");
         uint256 ns = (mw - 2) / 12; require(d.length == 3 * ns + 2, "inner d");
-        Q memory q = Q(r, be, al, d[3 * ns], mw + aw, mw, aw, 0, 0);
+        bool agg = aw == 1 + 6 * ns + 3; require(agg || aw == 1 + 9 * ns + 2, "inner shape");
+        Q memory q = Q(r, be, al, d[3 * ns], mw + aw, mw, aw, 0, 0, 0, 0, 0, 1);
         uint256[8] memory A; A[1] = 1; A[3] = 1; A[5] = 1; A[7] = 1;
-        for (uint256 s = 0; s < ns; s++) _sig(o, d, q, A, s);
+        for (uint256 s = 0; s < ns; s++) { if (agg) _sigA(o, d, q, A, s); else _sig(o, d, q, A, s); }
         uint256 nc = q.nc; uint256 tc = 12 * ns; uint256 g0 = nc + 2;
         uint256 it = o[mw + aw - 2]; uint256 sm = o[mw + aw - 1];
         _ad(A, 0, _sb(mulmod(it, _sb(be, o[tc]), P), 1), al);
@@ -944,6 +977,10 @@ library StarkW2Inner {
         _ad(A, 2, _sb(o[mw], 1), al); _ad(A, 2, o[tc], al);
         _ad(A, 2, addmod(_sb(sm, q.rs), mulmod(o[tc + 1], it, P), P), al);
         _ad(A, 3, sm, al);
+        if (agg) { uint256 la = mw + aw - 3; uint256 g0a = g0 + mw;
+            _ad(A, 1, _sb(_sb(o[g0 + la], o[la]), mulmod(o[g0a], q.linn, P)), al);
+            _ad(A, 2, _sb(o[la], q.lin), al);
+            _ad(A, 3, addmod(o[la], q.ring, P), al); }
         uint256 z512 = z; for (uint256 i = 0; i < 9; i++) z512 = mulmod(z512, z512, P);
         uint256 gl = _expmod(_expmod(3, (P - 1) >> 9), P - 2);
         uint256 zi = _expmod(_sb(z512, 1), P - 2);
@@ -969,6 +1006,37 @@ library StarkW2Inner {
 
 
 
+
+/// round 5 EXPERIMENTAL (exp 3): threshold sampling helpers (shared by the verifier and the local test script)
+library StarkW2Sample {
+    function depth(uint256 n) internal pure returns (uint256 d) { while ((1 << d) < n) d++; }
+    /// t = 4 distinct indices: x_c = keccak256(seed | c) mod n, first 4 distinct, sorted ascending
+    function sample(bytes32 seed, uint256 n) internal pure returns (uint256[4] memory ix) {
+        uint256 got; uint256 c;
+        while (got < 4) { uint256 x = uint256(keccak256(abi.encodePacked(seed, c))) % n; c++; bool dup;
+            for (uint256 i = 0; i < got; i++) if (ix[i] == x) dup = true;
+            if (!dup) { uint256 j = got; while (j > 0 && ix[j - 1] > x) { ix[j] = ix[j - 1]; j--; } ix[j] = x; got++; } }
+    }
+    /// membership of the sampled signers of every header; returns the committee id keccak(per header: root | N | 0 0 0 0)
+    function checkSet(bytes calldata hdrs, bytes32 rt, uint256 nset, bytes32[] calldata leaves, bytes32[] calldata paths) public pure returns (bytes32) {
+        uint256 nh = hdrs.length / 76; uint256 dep = depth(nset);
+        require(nset >= 4 && leaves.length == 6 * nh && paths.length == 4 * nh * dep, "sampled len");
+        bytes memory cm = new bytes(0);
+        for (uint256 j = 0; j < nh; j++) {
+            require(leaves[6 * j] == bytes32(0) && leaves[6 * j + 3] == bytes32(0), "unsampled slot");
+            uint256[4] memory ix = sample(keccak256(hdrs[76 * j:76 * j + 40]), nset);
+            for (uint256 k = 0; k < 4; k++) {
+                uint256 slot = k < 2 ? k + 1 : k + 2;
+                require(root(leaves[6 * j + slot], ix[k], paths[(4 * j + k) * dep:(4 * j + k + 1) * dep]) == rt, "member");
+            }
+            cm = abi.encodePacked(cm, rt, bytes32(nset), bytes32(0), bytes32(0), bytes32(0), bytes32(0));
+        }
+        return keccak256(cm);
+    }
+    function root(bytes32 leaf, uint256 idx, bytes32[] calldata path) internal pure returns (bytes32 h) {
+        h = leaf; for (uint256 i = 0; i < path.length; i++) { h = (idx >> i) & 1 == 0 ? keccak256(abi.encodePacked(h, path[i])) : keccak256(abi.encodePacked(path[i], h)); }
+    }
+}
 
 /// round 3 (header binding): Falcon-512 HashToPoint on chain. For each header (4 signatures), SHAKE256(nonce || msg) runs as
 /// four Keccak-f[1600] instances in parallel (one 64-bit lane of each instance per 256-bit word), and c is sampled exactly

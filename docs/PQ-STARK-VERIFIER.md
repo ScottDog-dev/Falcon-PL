@@ -1846,3 +1846,129 @@ The memory watchdog never fired.
 - choosing the genesis tip and committee schedule;
 - getting the committee to sign handover records, or opening next_committee_root on chain instead;
 - external review, then the single Copilot review.
+
+
+## 53. Round 5 (14 Dec 2026): three gas experiments, each one measured
+
+Every number in sections 53 to 57 is a measured result unless it is labelled as an estimate. The setup is the same as section 52: inner lb10 Q9 pow20, outer lb6 Q12 pow32, fold 2+8, one verify tx, anvil receipts, optimizer_runs = 1000. Proofs were made on the brain under the memory watchdog, which aborts a run if gpt-oss leaves 11434 or MemAvailable drops below 12 GB. All the round-5 code is **experimental** and opt-in:
+- prover: FPL_AGG=1, FPL_PAD_COLS=n, FPL_SET=dir;
+- contract: stageHeadersSampled and the aw = 6 ns + 4 inner shape;
+- test-key tool: testsign --set N.
+
+When no flag is set, the default proofs and contract paths behave exactly as in round 4.
+
+Between proofs, verifyTx varies by about ±40k gas because the query positions differ. Differences smaller than that are noise.
+
+## 54. Experiment 1: HashToPoint inside the inner proof — hits a memory wall
+
+**Approach.** Real Keccak was not built. The test used a sizing stand-in (PadAir, FPL_PAD_COLS): n constant main columns with the constraint next = cur. This is **not** Keccak. It only reproduces the trace width.
+- A one-round-per-row Keccak-f[1600] AIR needs about 2,633 columns (the published plonky3 layout).
+- With 512 rows, that width holds 21 permutations. That covers about 2 signatures of HashToPoint.
+- One full header needs about 36 permutations, which is about 5,266 columns.
+- All runs used 1 real header (353131).
+
+| pad columns | what it stands for | inner m3 | outer wire2 |
+|---|---|---|---|
+| 1,024 | about 39% of one Keccak row (scaling point) | OK: prove 140.2 s, wall 165.5 s, maxrss 18.75 GB. Outer needs 40,635 blocks, padded to 65,536 (logT 23; baseline 1 header is logT 19). | **wall**: watchdog abort after 16 s at MemAvailable 11 GB |
+| 2,633 | about half a header's HashToPoint (about 2 sigs) | **wall**: watchdog abort after 9 s at MemAvailable 9 GB. A retry with 33.5 GB free aborted after 8 s (MemAvailable fell to 11 GB). | not reached |
+| 5,266 | 1 full header | not attempted (2,633 already hits the wall) | – |
+
+**Why it walls (estimate).**
+- The inner LDE costs 512 × 1024 × 32 B = 16.8 MB per column. That is about 44 GB for 2,633 columns before any Merkle work.
+- The outer prover grows with the number of inner columns × Q. At logT 23 it would need about 16 times the 8.5 GB measured at logT 19.
+- With both models loaded, the brain had 15 to 33 GB free during these runs.
+
+**Conclusion.** HashToPoint-in-proof can't run on this machine at the current shape. It would need a different inner design: a Keccak AIR spread over more rows (NN of 4,096 or more with a narrower layout), a SNARK-friendly XOF in the protocol, or a larger prover box. It saves about 1.15M gas per header only if it can be proven.
+
+## 55. Experiment 2: aggregated ring checks (AggAir, FPL_AGG=1) — works
+
+**How it works.**
+- Each signature keeps only the A_s2 accumulator, because it gets multiplied by h_s(r).
+- The s1, k and m terms of all signatures share one accumulator, A_lin.
+- The 8 per-signature ring identities become one random linear combination with ρ = β (the logUp challenge).
+- Inner aux columns drop from 75 to 52 (aw = 1 + 6·ns + 3). Main columns are unchanged.
+- The contract mirror is StarkW2Inner._sigA. It detects agg mode from aw.
+
+**Soundness.** The E_s(r) are fixed by the main commitment before (r, β) are drawn. So Σ β^s E_s = 0 with some E_s ≠ 0 has probability at most 7/p (below 2^-247). The bits are unchanged: outer 104 claimed / 68 provable, inner 110 / 65.
+
+| | round 4 baseline, 2 real headers | **agg, 2 real headers** | round 4, 1 real header | **agg, 1 real header** |
+|---|---|---|---|---|
+| gas per header (stage + inner + verify) | 4,168,422 | **4,113,586** | 6,441,920 | **6,430,565** |
+| ... plus submitHeaders | 4,240,112 | **4,185,299** | 6,550,448 | **6,539,125** |
+| stageHeaders / stageInner | 2,857,771 / 863,126 | 2,857,973 / 760,696 | 1,490,449 / 530,672 | 1,490,551 / 482,050 |
+| verifyTx (gas, bytes) | 4,615,946, 92,964 B | 4,608,503, 92,836 B | 4,420,799, 85,124 B | 4,457,964, 86,244 B |
+| submitHeaders | 143,381 | 143,425 | 108,528 | 108,560 |
+| outer blocks (padded) | 7,245 (8,192) | 5,931 (8,192) | 4,053 (4,096) | 3,339 (4,096) |
+| prove inner + outer (wall) | 22.6 s + 198.4 s | 22.9 s + 309.8 s* | 12.2 s + 80.1 s | 12.8 s + 185.1 s* |
+| peak RAM (maxrss) | 16.96 GB | 16.69 GB | 9.20 GB | 8.52 GB |
+
+\* The brain's GPU and CPU were shared during these runs (load average about 19), so the outer wall times are not comparable with round 4. The outer trace size is the same, padded to 8,192 / 4,096.
+
+**Result.** The measured saving is about 55k gas per header on the pair, almost all of it in stageInner (−102k per proof). On 1 header the saving is about 11k, which is inside verifyTx noise.
+
+**Cheats on the full-size agg pair (all rejected).**
+- AIR cheat: stageInner reverts with "inner ood" and verify with "inner".
+- Cheat 13.
+- The 4 header cheats.
+- Wrong committee.
+- The box-side test mode and the small proofs also rejected the wrong message, tampered s2 and the cheat prover.
+
+## 56. Experiment 3: threshold sampling over a committed signer set — works, but costs gas
+
+**Design.**
+- The signer set is one keccak Merkle root over N key hashes, keccak(h bytes), zero-padded to 2^depth.
+- For each header, exactly t = 4 signers are sampled: x_c = keccak(keccak(height | parent) | c) mod N, taking the first 4 distinct values, sorted.
+- stageHeadersSampled checks a depth-d path for each sampled signer, through StarkW2Sample.checkSet (an external library, so the verifier stays at 24,412 B).
+- Filler slots 0 and 3 must be zero, so a signature blob can't use an unchecked slot.
+- The verifier records the committee per header as keccak(root | N | 0 0 0 0). The bridge is unchanged and holds one id for the whole set (one epoch).
+
+**Why membership is checked on chain and not in the proof.** The contract needs the h bytes anyway, for on-chain HashToPoint and the inner seed. So proving membership in the proof would not remove any calldata, and keccak paths on chain are cheaper.
+
+Test sets were made with testsign --set N. Only public keys were written. Real chain data does not map, because the chain picks its 6-seat committee by its own lottery and not by this sampling.
+
+| | round 4, 2 test headers (4-of-6) | **sampled, N = 32, t = 4** | **sampled, N = 128, t = 4** | **sampled N = 128 + agg** |
+|---|---|---|---|---|
+| gas per header (stage + inner + verify) | 4,147,699 | **4,196,704** | **4,187,938** | **4,153,245** |
+| ... plus submitHeaders | 4,217,171 | **4,264,285** | **4,255,525** | **4,220,832** |
+| stage / stageInner | 2,858,913 / 863,606 | 2,919,987 / 863,886 | 2,937,399 / 863,682 | 2,937,399 / 761,032 |
+| stage calldata | 9,348 B (real pair) | 10,756 B | 11,268 B | 11,268 B |
+| verifyTx (gas, bytes) | 4,572,878, 91,716 B | 4,609,535, 93,060 B | 4,574,795, 92,676 B | 4,608,059, 92,708 B |
+| submitHeaders | 138,945 | 135,161 | 135,173 | 135,173 |
+| prove inner + outer (wall) | – | 26.5 s + 230.4 s | 26.4 s + 393.9 s* | 24.0 s + 261.4 s* |
+| peak RAM | – | 17.30 GB | 17.31 GB | 16.90 GB |
+
+\* Shared GPU, as in section 55.
+
+**Result.** Sampling adds about 60k to 80k gas per proof at staging: the paths, the sampling and the bigger calldata. Prover cost is unchanged, because the signature count is the same. The gain is structural, not in gas: the committee can stay fixed for an epoch instead of changing at every height, so there are no per-height handovers.
+
+**forge SampledW2 (7/7 on each of N = 32, N = 128 and N = 128 + agg).**
+- Verify plus bridge E2E.
+- Wrong root, wrong path, non-zero filler slot, non-sampled set member (with its own valid path), wrong N and altered header are all rejected.
+
+**What the real chain would need (not changed).**
+- One registry root per epoch over all registered seat keys, as keccak(h bytes) leaves. The chain uses Poseidon committee roots today.
+- t = 4 signers drawn from an unbiasable seed. keccak(height | parent) can be ground by the parent's proposer, so the chain needs a VRF or beacon.
+- Nodes must sign only when sampled.
+- A safety argument for 4 random signers out of N in place of 4-of-6.
+
+## 57. Round 5 summary
+
+| experiment | gas/header | + submit | verifyTx | proof bytes | bits outer; inner | peak RAM | prove (inner + outer) | status |
+|---|---|---|---|---|---|---|---|---|
+| baseline, round 4, 2 real headers | 4,168,422 | 4,240,112 | 4,615,946 | 92,964 | 104/68; 110/65 | 16.96 GB | 22.6 s + 198.4 s | – |
+| 1: HashToPoint in proof (1,024-column stand-in, 1 header) | – | – | – | – | – | inner 18.75 GB; outer >12 GB-headroom abort | inner 140.2 s; outer aborted at 16 s | **wall** |
+| 1: (2,633 columns) | – | – | – | – | – | aborted at 8 to 9 s | – | **wall** |
+| 2: agg, 2 real headers | **4,113,586** | **4,185,299** | 4,608,503 | 92,836 | 104/68; 110/65 | 16.69 GB | 22.9 s + 309.8 s | **works** |
+| 3: sampled N = 128, t = 4 (test set) | 4,187,938 | 4,255,525 | 4,574,795 | 92,676 | 104/68; 110/65 | 17.31 GB | 26.4 s + 393.9 s | **works** (+gas) |
+| 2 + 3 combined, N = 128 (test set) | 4,153,245 | 4,220,832 | 4,608,059 | 92,708 | 104/68; 110/65 | 16.90 GB | 24.0 s + 261.4 s | **works** |
+
+**Best measured result.** Experiment 2 alone on the real pair: 4,113,586 gas per header, or 4,185,299 with the bridge submit. That is 1.3% below round 4.
+
+**forge.**
+- 120/120 on the default box fixtures (70 W2, 21 + 2 bridge, 7 sampled, 19 W, 1 gas harness).
+- On the full-size agg pair: 70/70 W2 (with the AIR cheat and cheat 13) and 23/23 bridge.
+- Agg single header: 64/64 W2 and 18/18 bridge (2-header tests excluded).
+- SampledW2: 7/7 on each of three fixtures.
+- 69/69 W2 on the combined proof.
+
+The watchdog aborted only the experiment-1 runs. Both models stayed loaded.

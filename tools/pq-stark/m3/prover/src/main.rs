@@ -112,6 +112,63 @@ impl Air for LookupAir {
         g[3].push(sm); let _ = two;
     }
 }
+// ---------------- round 5 EXPERIMENTAL: AggAir (FPL_AGG=1) ----------------
+// Same main trace as LookupAir. The per-signature ring identities s1 + s2*h - c - q*k - (r^512+1)*m = 0 (at the challenge r) are
+// checked as ONE random linear combination with rho = beta: per signature only the A_s2 accumulator stays (it is multiplied by
+// h_s(r)); s1, k and m of all signatures share one accumulator A_lin = sum_rows pw * sum_s beta^s (s1 - q k - rn1 m).
+// aux: 0 pw, per sig [A_s2, 5 paired inverses], then A_lin, invT, running sum S  =>  aw = 1 + 6 ns + 3.
+// Soundness: the E_s(r) are fixed by the main commitment before (r, beta) are drawn, so sum beta^s E_s = 0 with some E_s != 0
+// has probability <= (ns - 1)/p (< 2^-247), on top of the unchanged FRI/query error.
+const AAW: usize = 6;
+struct AggAir { s: Vec<Sig> }
+impl AggAir { fn ns(&self) -> usize { self.s.len() }
+    fn lin(v: &[F], ns: usize, be: F, rn1: F) -> F { let mut acc = F::default(); let mut p = one(); let q = fe(QI as u64);
+        for s in 0..ns { let x = LookupAir::vals(&v[s * LMW..]); acc = acc.add(p.mul(x[0].sub(q.mul(x[2])).sub(rn1.mul(x[3])))); p = p.mul(be); } acc } }
+impl Air for AggAir {
+    fn name(&self) -> &'static str { "logup" } fn mw(&self) -> usize { LMW * self.ns() + 2 } fn aw(&self) -> usize { 1 + AAW * self.ns() + 3 } fn sigs(&self) -> &[Sig] { &self.s }
+    fn main(&self) -> Vec<Vec<F>> { LookupAir { s: self.s.clone() }.main() }
+    fn aux(&self, m: &[Vec<F>], ch: &[F; 2]) -> Vec<Vec<F>> { let ns = self.ns(); let (r, be) = (ch[0], ch[1]); let aw = self.aw(); let rn1 = r.pow_u(NN as u64).add(one());
+        let mut a = vec![vec![F::default(); NN]; aw]; let mut pw = one(); let mut acc = vec![F::default(); ns]; let mut al = F::default(); let mut sum = F::default();
+        let mut den = Vec::with_capacity(NN * (10 * ns + 1)); for i in 0..NN { for s in 0..ns { for l in 2..12 { den.push(be.sub(m[s * LMW + l][i])); } } den.push(be.sub(m[LMW * ns][i])); }
+        batch_inv_inplace(&mut den); let per = 10 * ns + 1;
+        for i in 0..NN { if i > 0 { pw = pw.mul(r); } a[0][i] = pw; let row: Vec<F> = (0..LMW * ns).map(|c| m[c][i]).collect();
+            let mut rs = F::default();
+            for s in 0..ns { let v = LookupAir::vals(&row[s * LMW..]); acc[s] = acc[s].add(pw.mul(v[1])); a[1 + AAW * s][i] = acc[s];
+                for (p, (x, y)) in PAIRS.iter().enumerate() { let gv = den[i * per + s * 10 + x - 2].add(den[i * per + s * 10 + y - 2]); a[1 + AAW * s + 1 + p][i] = gv; rs = rs.add(gv); } }
+            al = al.add(pw.mul(Self::lin(&row, ns, be, rn1))); a[aw - 3][i] = al;
+            let it = den[i * per + per - 1]; a[aw - 2][i] = it; sum = sum.add(rs).sub(m[LMW * ns + 1][i].mul(it)); a[aw - 1][i] = sum; }
+        a }
+    fn eval(&self, m: &[F], mn: &[F], a: &[F], an: &[F], ch: &[F; 2], d: &[F], g: &mut G) {
+        for x in g.iter_mut() { x.clear(); } let (r, be) = (ch[0], ch[1]); let rn1 = d[d.len() - 1]; let ns = self.ns(); let aw = self.aw();
+        let mut rs = F::default(); let mut rsn = F::default(); let mut ring = F::default(); let mut bp = one();
+        for s in 0..ns { let (ms, msn) = (&m[s * LMW..(s + 1) * LMW], &mn[s * LMW..(s + 1) * LMW]); let (as_, asn) = (&a[1 + AAW * s..], &an[1 + AAW * s..]);
+            let (v, vn) = (LookupAir::vals(ms), LookupAir::vals(msn)); let (hr, cr, bd) = (d[3 * s], d[3 * s + 1], d[3 * s + 2]);
+            for (p, (x, y)) in PAIRS.iter().enumerate() { let gv = as_[1 + p]; let (u, w) = (be.sub(ms[*x]), be.sub(ms[*y]));
+                g[0].push(gv.mul(u).mul(w).sub(u.add(w))); rs = rs.add(gv); rsn = rsn.add(asn[1 + p]); }
+            g[1].push(msn[1].sub(ms[1]).sub(vn[0].mul(vn[0])).sub(vn[1].mul(vn[1]))); for l in 9..12 { g[1].push(msn[l].sub(ms[l])); }
+            g[1].push(asn[0].sub(as_[0]).sub(an[0].mul(vn[1])));
+            g[2].push(ms[1].sub(v[0].mul(v[0])).sub(v[1].mul(v[1]))); g[2].push(as_[0].sub(v[1]));
+            g[3].push(ms[1].add(bits(ms, 9, 3, LBASE)).sub(bd));
+            ring = ring.add(bp.mul(as_[0].mul(hr).sub(cr))); bp = bp.mul(be); }
+        let (tc, mc) = (LMW * ns, LMW * ns + 1); let (it, itn, sm, smn) = (a[aw - 2], an[aw - 2], a[aw - 1], an[aw - 1]); let (al, aln) = (a[aw - 3], an[aw - 3]);
+        g[0].push(it.mul(be.sub(m[tc])).sub(one()));
+        g[1].push(an[0].sub(a[0].mul(r))); g[1].push(mn[tc].sub(m[tc]).sub(one())); g[1].push(smn.sub(sm).sub(rsn).add(mn[mc].mul(itn)));
+        g[1].push(aln.sub(al).sub(an[0].mul(Self::lin(mn, ns, be, rn1))));
+        g[2].push(a[0].sub(one())); g[2].push(m[tc]); g[2].push(sm.sub(rs).add(m[mc].mul(it))); g[2].push(al.sub(Self::lin(m, ns, be, rn1)));
+        g[3].push(sm); g[3].push(al.add(ring));
+    }
+}
+// ---------------- round 5 EXPERIMENTAL: PadAir (FPL_PAD_COLS=n) ----------------
+// Sizing stand-in for HashToPoint inside the inner proof: n extra constant main columns (constraint next = cur). It does NOT implement
+// Keccak; it only reproduces the trace width a one-round-per-row Keccak-f[1600] AIR needs (~2,633 columns), to find the memory wall.
+struct PadAir { inner: LookupAir, pad: usize }
+impl Air for PadAir {
+    fn name(&self) -> &'static str { "logup" } fn mw(&self) -> usize { self.inner.mw() + self.pad } fn aw(&self) -> usize { self.inner.aw() } fn sigs(&self) -> &[Sig] { &self.inner.s }
+    fn main(&self) -> Vec<Vec<F>> { let mut m = self.inner.main(); for c in 0..self.pad { m.push(vec![fe(c as u64 + 1); NN]); } m }
+    fn aux(&self, m: &[Vec<F>], ch: &[F; 2]) -> Vec<Vec<F>> { self.inner.aux(m, ch) }
+    fn eval(&self, m: &[F], mn: &[F], a: &[F], an: &[F], ch: &[F; 2], d: &[F], g: &mut G) {
+        self.inner.eval(m, mn, a, an, ch, d, g); let o = self.inner.mw(); for c in 0..self.pad { g[1].push(mn[o + c].sub(m[o + c])); } }
+}
 // ---------------- generic STARK ----------------
 struct QOpen { j: usize, mv: Vec<F>, mp: Vec<H32>, av: Vec<F>, ap: Vec<H32>, cv: Vec<F>, cp: Vec<H32>, fri: Vec<(Vec<F>, Vec<H32>)> }
 struct Proof { lb: u32, nq: usize, pow: u32, roots: [H32; 3], oz: Vec<F>, ogz: Vec<F>, hz: [F; 2], fri_roots: Vec<H32>, fin: Vec<F>, nonce: u64, q: Vec<QOpen> }
@@ -268,9 +325,14 @@ fn load_committee(r: &str) -> Vec<Vec<u8>> { (1..=6).map(|i| hexd(&jstr(&std::fs
 fn h_bytes(pk: &[u8]) -> Vec<u8> { falcon::decode_pk(pk).unwrap().iter().flat_map(|&x| (x as u16).to_be_bytes()).collect() }
 fn to_sig(pk: &[u8], sig: &[u8], msg: &[u8]) -> Sig { let h = falcon::decode_pk(pk).unwrap(); let (nonce, s2) = falcon::decode_sig(sig).unwrap(); let (c, _) = falcon::hash_to_point_ct(&nonce, msg); let s1 = falcon::recover_s1(&c, &s2, &h);
     Sig { h: h.iter().map(|&x| x as i64).collect(), c: c.iter().map(|&x| x as i64).collect(), s1: s1.iter().map(|&x| x as i64).collect(), s2: s2.iter().map(|&x| x as i64).collect(), bound: L2 } }
-fn mk(kind: &str, s: Vec<Sig>) -> Box<dyn Air> { if kind == "bits" { Box::new(BitAir { s }) } else { Box::new(LookupAir { s }) } }
+fn mk(kind: &str, s: Vec<Sig>) -> Box<dyn Air> { if kind == "bits" { return Box::new(BitAir { s }); }
+    // round 5 experiments (opt-in by env; default unchanged)
+    if std::env::var("FPL_AGG").map(|v| v == "1").unwrap_or(false) { return Box::new(AggAir { s }); }
+    let pad: usize = std::env::var("FPL_PAD_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if pad > 0 { return Box::new(PadAir { inner: LookupAir { s }, pad }); }
+    Box::new(LookupAir { s }) }
 fn main() {
-    init_r2(); unsafe { POSEIDON = std::env::var("FPL_HASH").map(|v| v == "poseidon").unwrap_or(false); } let args: Vec<String> = std::env::args().collect(); let (msg, v) = load(); let sigs0: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
+    init_r2(); unsafe { POSEIDON = std::env::var("FPL_HASH").map(|v| v == "poseidon").unwrap_or(false); } let args: Vec<String> = std::env::args().collect(); let (msg, v) = match std::env::var("FPL_HEADERS") { Ok(x) => load_dir(x.split(',').next().unwrap()), _ => load() }; let sigs0: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
     // batching experiment (round 2): FPL_DUP=k proves k copies of the 4-of-6 signature set (a stand-in for k headers; only one real header exists)
     // round 3: FPL_HEADERS=dir1,dir2,... proves the 4-of-6 signatures of several DISTINCT headers (each over its own message).
     // Dump lines for the contract: M = per header the 76 statement bytes after the 16-byte prefix (height|parent|hash|network),
@@ -292,6 +354,10 @@ fn main() {
         if let Some(i) = args.iter().position(|a| a == "--dump") { let mut o = format!("R {} {} {}\n", roots[0].hex(), roots[1].hex(), roots[2].hex());
             for b in &bl { o.push_str(&format!("{} {} {} {}\n", b.op, b.end.unwrap_or(9), b.a[0].hex(), b.a[1].hex())); } std::fs::write(&args[i + 1], o).unwrap(); }
         if let Some(i) = args.iter().position(|a| a == "--dump2") { std::fs::write(&args[i + 1], dump2(air.as_ref(), &p) + &hdr_lines).unwrap(); }
+        // round 5 EXPERIMENTAL (threshold sampling): FPL_SET=<dir with k0..k(N-1).pub.json> writes <dump2>.set.json = keccak(h bytes) leaves
+        if let (Ok(sd), Some(i)) = (std::env::var("FPL_SET"), args.iter().position(|a| a == "--dump2")) { let mut lv = vec![]; let mut k = 0;
+            while let Ok(t) = std::fs::read_to_string(format!("{sd}/k{k}.pub.json")) { let pk = hexd(&jstr(&t, "pk_hex")); lv.push(format!("\"0x{}\"", kc_k(&[&h_bytes(&pk)]).iter().map(|b| format!("{:02x}", b)).collect::<String>())); k += 1; }
+            std::fs::write(format!("{}.set.json", args[i + 1]), format!("{{\"leaves\":[{}]}}\n", lv.join(","))).unwrap(); }
         let t2 = Instant::now(); let bad = wire::check(&tr, &roots, &lay); let tc = t2.elapsed().as_secs_f64();
         let mut fails = 0; let mut t = |name: &str, okk: bool| { if !okk { fails += 1; } println!("{} {name}", if okk { "PASS" } else { "FAIL" }); };
         t(&format!("inner proof (Poseidon, logUp, 4 real sigs) verifies: {ok} deg_ok={dok}"), ok && dok);
