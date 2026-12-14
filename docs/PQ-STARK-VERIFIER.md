@@ -1972,3 +1972,37 @@ Test sets were made with testsign --set N. Only public keys were written. Real c
 - 69/69 W2 on the combined proof.
 
 The watchdog aborted only the experiment-1 runs. Both models stayed loaded.
+
+
+## 58. Round 6 (14 Dec 2026): experiment 1 rerun with the Ollama models unloaded — stopped after a global OOM
+
+Scott approved unloading the brain's models for this experiment only.
+
+**Ollama state recorded before the run.** Both models were pinned, with keep_alive -1 (expires 2319), context 65,536, size_vram 64.5 GB (gpt-oss:120b) and 22.9 GB (qwen4:office). The pin is set three ways:
+- the gate's PINNED and PIN_CTXS settings;
+- the ollama-preload warm-up (keep_alive -1, num_ctx 65,536);
+- the server setting OLLAMA_KEEP_ALIVE=-1.
+
+**Unload.** Both models were unloaded on 11435 with keep_alive 0, which raised MemAvailable from 23 GB to 114 GB. The gate and its file were not changed. After a reload, both models were also paused through the gate's own hold lease (/_gate/hold), so gate traffic could not wake them.
+
+**What went wrong.**
+- A client calling Ollama directly on 11435 still reloaded qwen4 at 14:03 and gpt-oss at 14:04, 14:08 and onwards (UTC+0, Europe/London). I logged 54 reload sightings, about 80 GB of models.
+- The 1-second watchdog (MemAvailable < 8 GB) could not react fast enough. At 14:20:26 the kernel's global OOM killer killed our outer prover (fpl-stark-wire2, anon RSS 61.2 GB). No other process was killed: falcon-pl-node, bitcoind, ckpool and the user services stayed up.
+- The run was then stopped by exact PID, and both models were restored and pinned again as before.
+
+**Measured, stand-in widths only (1 real header 353131; constant columns, not Keccak):**
+
+| pad columns | headers | inner peak RAM / time | outer | status |
+|---|---|---|---|---|
+| 768 | 1 | 14.50 GB / 122.1 s wall (prove 108.6 s) | 31,419 blocks, padded 32,768 (logT 22). OOM-killed after 949 s at 61.2 GB anon RSS, while about 80 GB of models had been reloaded beside it. | wall (not a clean measurement) |
+| 1,024 | 1 | 18.38 GB by 134 s, then stopped by the operator (round 5 full run: 18.75 GB / 165.5 s) | not run (logT 23) | stopped |
+| 2,633 and 5,266 | 1 and 2 | not run | – | not run |
+
+**Estimate, not measured.** The outer prover's RAM roughly doubles with each step in logT: 8.5 GB at logT 19 and 17 GB at logT 20 in round 4. That projects to about 67 GB at logT 22 (768 columns, which would fit beside an empty box) and about 134 GB at logT 23 (1,024 columns and up, which won't fit in 123 GB).
+- A full header's HashToPoint (about 5,266 columns) would need about 190,000 outer blocks, logT 25, and over 500 GB.
+- On chain it would also need about 10.5k extra inner OOD values per proof (about 337 KB of calldata, which is over one transaction).
+- So the estimated net gas against the ~1.15M saved per header is negative under the current design.
+
+**GPU note.** All the outer runs already use the experimental HIP library (libfplgpu.so, FPL_GPU=1). It speeds up proving but does not change RAM, so it does not move this wall.
+
+**Next step if this is retried.** Stop or redirect the direct 11435 client first, or run on a box without the models. Use a faster watchdog, or a cgroup memory limit (for example systemd-run -p MemoryMax) so the kernel kills only the prover.
