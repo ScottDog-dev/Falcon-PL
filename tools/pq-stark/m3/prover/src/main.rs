@@ -126,7 +126,10 @@ fn comp_at(air: &dyn Air, x: F, gl: F, m: &[F], mn: &[F], a: &[F], an: &[F], ch:
     for q in 0..4 { let mut s = F::default(); for v in &g[q] { s = s.add(v.mul(ap)); ap = ap.mul(alpha); } acc = acc.add(s.mul(den[q])); } acc }
 struct Dom { wt: F, wn: F, s: F, n: usize, c0: usize, gl: F }
 fn dom(lb: u32) -> Dom { let n = NN << lb; Dom { wt: root_of_unity(9), wn: root_of_unity(9 + lb), s: fe(3), n, c0: n / FOLD, gl: root_of_unity(9).inv() } }
-fn h0(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> H32 { kc(&[b"fpl-m3-ring", air.name().as_bytes(), &u256(lb as u64), &u256(nq as u64), &u256(pow as u64), &pub_bytes(air.sigs())]) }
+/// M4 slice 13 (D1b): Poseidon mode seeds the transcript with KECCAK256(preimage) masked to 251 bits (canonical, < P), so the
+/// on-chain verifier can recompute it from the staged signature bytes; Keccak mode unchanged.
+fn h0(air: &dyn Air, lb: u32, nq: usize, pow: u32) -> H32 { let parts: [&[u8]; 6] = [b"fpl-m3-ring", air.name().as_bytes(), &u256(lb as u64), &u256(nq as u64), &u256(pow as u64), &pub_bytes(air.sigs())];
+    if unsafe { POSEIDON } { let mut k = kc_k(&parts); k[0] &= 0x07; k } else { kc(&parts) } }
 fn nfolds() -> usize { let mut nf = 0usize; while (NN >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; } nf }
 fn z8() -> ([F; 8], [F; 8], F) { let zeta = root_of_unity(3); let zi = zeta.inv(); let mut a = [one(); 8]; let mut b = [one(); 8]; for k in 1..8 { a[k] = a[k - 1].mul(zi); b[k] = b[k - 1].mul(zeta); } (a, b, fe(8).inv()) }
 fn qidx(h: &H32, k: usize, c0: usize) -> usize { (u64::from_be_bytes(kc(&[h, &u256(k as u64)])[24..].try_into().unwrap()) as usize) & (c0 - 1) }
@@ -153,6 +156,9 @@ fn dump2(air: &dyn Air, p: &Proof) -> String {
     // bindings "B block row col pubidx" / constants "C block row col value"; challenge forks are appended after the queries
     let nblk = 3 + ov.len() + p.fri_roots.len() + p.fin.len() + 2 + p.q.iter().map(|q| { let f = |v: usize| (v + 2) / 2; f(q.mv.len()) + f(q.av.len()) + f(q.cv.len()) + q.mp.len() + q.ap.len() + q.cp.len() + 3 }).sum::<usize>();
     // slice 7: inner final-polynomial coefficients (Horner order of horner(): fin[k] * x^k), one Horner block per query
+    // slice 13 (D1b): staged signature bytes (the h0 preimage tail) and the expected public-signature terms pubs(sigs, ch0) + z^NN
+    { let sb = pub_bytes(air.sigs()); o.push_str(&format!("S 0x{}\n", sb.iter().map(|b| format!("{:02x}", b)).collect::<String>()));
+      let mut d = pubs(air.sigs(), c0v); d.push(zc.pow_u(NN as u64)); o.push_str(&format!("D {}\n", d.iter().map(|v| v.hex()).collect::<Vec<_>>().join(" "))); }
     o.push_str(&format!("I {}\n", p.fin.iter().map(|v| v.hex()).collect::<Vec<_>>().join(" ")));
     o.push_str(&format!("B 0 127 0 10\nB 1 127 0 11\nB 2 127 0 5\nB {} 127 0 6\n", 2 + ov.len()));
     for (i, (src, k, dst)) in [(5usize, 4u64, 7usize), (6, 1000, 8), (6, 5, 9), (10, 1, 12), (10, 2, 13), (11, 3, 14)].iter().enumerate() { let b = nblk + i;

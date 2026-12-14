@@ -11,6 +11,9 @@ contract LoaderW2 is Test {
     uint256 internal logC;
     uint256[] internal bindW;
     uint256[] internal bindC;
+    bytes internal sigData;
+    uint256[] internal sigTerms;
+    uint256[15] internal lastPub;
     function _deployPer(uint256[] memory co) internal returns (address a) {
         bytes memory code = abi.encodePacked(hex"61300180600c6000396000f300", co);
         assembly { a := create(0, add(code, 32), mload(code)) }
@@ -20,7 +23,8 @@ contract LoaderW2 is Test {
         string memory j = vm.readFile(f);
         uint256[] memory pub = vm.parseJsonUintArray(j, ".pub");
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
-        for (uint256 i = 0; i < 15; i++) p.pub[i] = pub[i];
+        for (uint256 i = 0; i < 15; i++) { p.pub[i] = pub[i]; lastPub[i] = pub[i]; }
+        sigData = vm.parseJsonBytes(j, ".sigData"); sigTerms = vm.parseJsonUintArray(j, ".sigTerms");
         for (uint256 i = 0; i < 69; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
@@ -45,8 +49,12 @@ contract LoaderW2 is Test {
         p.innerFin = vm.parseJsonUintArray(j, ".innerFin");
         prm = [vm.parseJsonUint(j, ".logT"), vm.parseJsonUint(j, ".logBlowup"), vm.parseJsonUint(j, ".nQueries"), vm.parseJsonUint(j, ".powBits")];
     }
-    function _deploy(uint256[4] memory prm) internal returns (StarkVerifierW2) {
+    function _deployRaw(uint256[4] memory prm) internal returns (StarkVerifierW2) {
         return new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bindW, bindC);
+    }
+    /// deploy + the staged signature transaction (slice 13)
+    function _deploy(uint256[4] memory prm) internal returns (StarkVerifierW2 v) {
+        v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
     }
 }
 
@@ -188,6 +196,31 @@ contract StarkVerifierW2Test is LoaderW2 {
         bw[0] = bw[0] + (1 << 72);
         StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bw, bindC);
         vm.expectRevert(); v.verify(p);
+    }
+    /// slice 13 (D1b): the verifier's signature terms equal the prover's pubs(sigs, ch0) and Z^512
+    function testSigTermsMatchProver() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s();
+        bytes32 key = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
+        assertTrue(v.sigStaged(key)); assertEq(sigTerms.length, 3 * (sigData.length / 2056) + 2);
+        for (uint256 i = 0; i < sigTerms.length; i++) assertEq(v.sigTerm(key, i), sigTerms[i]);
+    }
+    function testUnstagedSigsRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        vm.expectRevert(bytes("sigs")); v.verify(p);
+    }
+    function testWrongSigDataRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory s = sigData; s[100] = bytes1(uint8(s[100]) ^ 1); v.stageSigs(s, lastPub[12], lastPub[7]);
+        vm.expectRevert(bytes("sigs")); v.verify(p);
+    }
+    function testWrongSigChallengeRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        v.stageSigs(sigData, addmod(lastPub[12], 1, PP), lastPub[7]);
+        vm.expectRevert(bytes("sigs")); v.verify(p);
+    }
+    function testShortSigDataRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory s = new bytes(2055); vm.expectRevert(); v.stageSigs(s, lastPub[12], lastPub[7]);
     }
     function testBindingsPresent() public { _s(); assertGe(bindW.length, 28); }
     /// slice 12 (D1): inner challenge states HR0 / HR1 and the derived ch0, ch1, alpha are each bound to a fixed cell

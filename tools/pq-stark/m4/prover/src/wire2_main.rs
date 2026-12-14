@@ -132,7 +132,7 @@ fn main() {
     let mut binds: Vec<(usize, usize, usize, Option<usize>, F)> = rest.iter().filter(|l| l.starts_with("B ") || l.starts_with("C ")).map(|l| { let p: Vec<&str> = l.split_whitespace().collect();
         let (b, r, c) = (p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap());
         if p[0] == "B" { let i: usize = p[4].parse().unwrap(); (b, r, c, Some(i), pall[i]) } else { (b, r, c, None, pf(p[4])) } }).collect();
-    let mut bk: Vec<(usize, usize, Option<F>, F, F)> = rest.iter().filter(|l| !l.trim().is_empty() && !l.starts_with("B ") && !l.starts_with("C ") && !l.starts_with("I ")).map(|l| { let p: Vec<&str> = l.split_whitespace().collect();
+    let mut bk: Vec<(usize, usize, Option<F>, F, F)> = rest.iter().filter(|l| !l.trim().is_empty() && !l.starts_with("B ") && !l.starts_with("C ") && !l.starts_with("I ") && !l.starts_with("S ") && !l.starts_with("D ")).map(|l| { let p: Vec<&str> = l.split_whitespace().collect();
         (p[0].parse().unwrap(), p[1].parse().unwrap(), if p[2] == "-" { None } else { Some(pf(p[2])) }, pf(p[3]), pf(p[4])) }).collect();
     let nblk = bk.len();
     // cheats: 1 = opened leaf value, 2 = flip a Merkle direction (index no longer matches the transcript), 3 = transcript OOD value
@@ -330,10 +330,14 @@ fn main() {
     let prove_s = t0.elapsed().as_secs_f64();
     let pa: Vec<F> = pco[..3].iter().flatten().cloned().collect(); let pbv: Vec<F> = pco[3..6].iter().flatten().cloned().collect();
     let header = format!("\"logC\":{},\"logT\":{},\"logBlowup\":{},\"nQueries\":{},\"powBits\":{},\"pub\":[{}],\"rootPre\":{},\"rootTrace\":{},\"rootComp\":{},\"ood\":[{}],\"friRoots\":[{}],\"finalCoeffs\":[{}],\"nonce\":{},\"periodicA\":[{}],\"periodicB\":[{}],\"bind\":[{}]",
-        dd | (awi << 8), log_t, lb, nq, pow_bits, hx(&pall), hh(&[ptree.root()]), hh(&[ttree.root()]), hh(&[ctree.root()]), hx(&ood), hh(&fri_roots), hx(fin), nonce, hx(&pa), hx(&pbv), binds.iter().map(|b| { let kind = match b.3 { Some(i) => i as u128, None => 255 };
+        dd | (awi << 8) | (ipow << 24) | (hd[2] << 32), log_t, lb, nq, pow_bits, hx(&pall), hh(&[ptree.root()]), hh(&[ttree.root()]), hh(&[ctree.root()]), hx(&ood), hh(&fri_roots), hx(fin), nonce, hx(&pa), hx(&pbv), binds.iter().map(|b| { let kind = match b.3 { Some(i) => i as u128, None => 255 };
             format!("\"0x{:x}\"", (((b.0 * 128 + b.1) as u128) << 72) | ((b.2 as u128) << 64) | (kind << 56)) }).collect::<Vec<_>>().join(","));
     let bconst: Vec<F> = binds.iter().map(|b| if b.3.is_none() { b.4 } else { F::default() }).collect();
     let header = format!("{},\"bindConst\":[{}],\"innerFin\":[{}]", header, hx(&bconst), hx(&ifin));
+    // slice 13 (D1b): staged signature bytes and the expected signature terms (not part of the chunk calldata)
+    let sgd = rest.iter().find(|l| l.starts_with("S ")).map(|l| l[2..].trim().to_string()).unwrap_or("0x".into());
+    let sgt: Vec<F> = rest.iter().find(|l| l.starts_with("D ")).map(|l| l.split_whitespace().skip(1).map(pf).collect()).unwrap_or(vec![]);
+    let header = format!("{},\"sigData\":\"{}\",\"sigTerms\":[{}]", header, sgd, hx(&sgt));
     let header_bytes = 32 * (ifin.len() + 1) + 32 * (pall.len() + 2 + 69 + fri_roots.len() + fin.len()) + 8 + 64;
     let mut sizes = vec![];
     for ci in 0..chunks { let (k0, k1) = (ci * nq / chunks, (ci + 1) * nq / chunks);

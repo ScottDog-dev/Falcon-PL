@@ -42,6 +42,14 @@ __ZFWD__
     uint256 public immutable powBits;
     /// slice 11: inner aux width (fixed by the circuit shape like rootPre); deployed packed in _logC bits 8.. (low 8 bits = logC)
     uint256 public immutable awInner;
+    /// slice 13 (D1b): inner pow, inner query count (logC bits 24.., 32..) and inner log blowup (logC - 6), the h0 preimage parameters
+    uint256 public immutable powInner;
+    uint256 public immutable nqInner;
+    uint256 public immutable lbInner;
+    /// slice 13 (D1b): staged signature data, keyed by keccak(seed H0, ch0, Z); terms = [h(ch0), c(ch0), bound] per signature, ch0^512 + 1, Z^512
+    mapping(bytes32 => bool) public sigStaged;
+    mapping(bytes32 => uint256[]) internal sigT;
+    event SigsStaged(bytes32 indexed key, uint256 seed, uint256 nSigs);
     uint256 public immutable nFolds;
     uint256 public immutable finalLen;
     uint256 public immutable omegaN;
@@ -88,7 +96,8 @@ __ZFWD__
     constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC) {
         require(_logT >= 8 && _perA.code.length == 12289 && _perB.code.length == 12289, "per");
         perA = _perA; perB = _perB; rootPre = _rootPre;
-        awInner = _logC >> 8; _logC = _logC & 0xff;
+        awInner = (_logC >> 8) & 0xffff; powInner = (_logC >> 24) & 0xff; nqInner = (_logC >> 32) & 0xffff; _logC = _logC & 0xff;
+        lbInner = _logC >= 6 ? _logC - 6 : 0;
         require(_logC >= 4 && _logC <= 40 && awInner < 4096, "logC");
         k3 = 1 + (1 << _logC) + (1 << (2 * _logC));
         require(_logT >= 6 && _logT <= 28 && _logBlowup >= 1 && _logBlowup <= 8 && _nQueries <= 255, "params");
@@ -137,10 +146,23 @@ __ZFWD__
 
     function accepted(bytes32 session) external view returns (bool) { return doneMask[session] == (1 << nQueries) - 1; }
 
+    /// slice 13 (D1b): one staged transaction with the signature bytes (the inner h0 preimage tail, 2,056 B per signature).
+    /// Recomputes the inner seed H0 = keccak(preimage) mod 2^251 and the public-signature terms at ch0, plus Z^512.
+    /// Every chunk then requires keccak(pub[4], pub[12], pub[7]) to be staged, so H0 is tied to these exact signatures.
+    function stageSigs(bytes calldata s, uint256 ch0, uint256 z) external returns (bytes32 key) {
+        require(ch0 < P && z < P, "sig ch");
+        (uint256 seed, uint256[] memory d) = StarkW2Sig.terms(s, ch0, z, lbInner, nqInner, powInner);
+        key = keccak256(abi.encodePacked(seed, ch0, z));
+        sigStaged[key] = true; sigT[key] = d;
+        emit SigsStaged(key, seed, s.length / 2056);
+    }
+    function sigTerm(bytes32 key, uint256 i) external view returns (uint256) { return sigT[key][i]; }
+
     function _transcript(Proof calldata p, Ch memory c) internal view returns (bytes32 h) {
         uint256 L = nFolds;
         require(p.friRoots.length == L - 1 && p.finalCoeffs.length == finalLen, "shape");
         for (uint256 i = 0; i < 15; i++) require(p.pub[i] < P, "pub");
+        require(sigStaged[keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]))], "sigs");
         for (uint256 i = 0; i < 69; i++) require(p.ood[i] < P, "ood range");
         c.betas = new uint256[](L);
         require(p.innerFin.length >= 1 && p.innerFin.length <= 127, "fin len");
@@ -264,21 +286,6 @@ __ZFWD__
         v = mulmod(v, mulmod(_sb(y128, 1), _expmod(128, P - 2), P), P);
     }
 
-    /// slice 7 constraints v28..v35 (alpha 33..40): y and y^8 running products, fin Horner, fin binding accumulator.
-    /// Columns: 8 acc 9 yy 10 y8 | 22 ww 23 w8 24 yr 25 hs 26 fn 27 z0; next row = o[28 + col].
-    function _cE(uint256[69] memory o, uint256 last, uint256 fp, uint256 rho, uint256[62] memory al) internal pure returns (uint256 e) {
-        // cols: 8 acc 9 yy 10 y8 11 new | 19 ww 20 w8 21 hs 22 fn; next row = o[23 + col]
-        uint256 nl = _sb(1, last); uint256 yrn = o[34]; uint256 nyr = _sb(1, yrn); uint256 dn = o[28];
-        e = mulmod(al[33], mulmod(nl, _sb(o[32], o[9]), P), P);
-        uint256 f = addmod(1, mulmod(dn, _sb(o[42], 1), P), P);
-        e = addmod(e, mulmod(al[34], mulmod(last, _sb(_sb(o[32], mulmod(nyr, mulmod(o[9], f, P), P)), mulmod(yrn, 3, P)), P), P), P);
-        e = addmod(e, mulmod(al[35], mulmod(nl, _sb(o[33], o[10]), P), P), P);
-        f = addmod(1, mulmod(dn, _sb(o[43], 1), P), P);
-        e = addmod(e, mulmod(al[36], mulmod(last, _sb(_sb(o[33], mulmod(nyr, mulmod(o[10], f, P), P)), mulmod(yrn, 6561, P)), P), P), P);
-        e = addmod(e, mulmod(al[37], mulmod(o[21], _sb(_sb(o[31], mulmod(mulmod(o[8], o[10], P), _sb(2, o[21]), P)), fp), P), P), P);
-        e = addmod(e, mulmod(al[39], mulmod(mulmod(o[22], nl, P), _sb(o[31], o[8]), P), P), P);
-        e = addmod(e, mulmod(al[40], mulmod(mulmod(last, o[45], P), _sb(_sb(o[31], mulmod(mulmod(o[8], rho, P), _sb(2, o[45]), P)), o[26]), P), P), P);
-    }
 
     /// slice 9: sparse periodic hint columns at y = z^(T/128): [PS, PQS, S12, PK, SK, SU] on rows 0..24 (one batched inversion).
     function _hintPer(uint256 y) internal view returns (uint256[6] memory h) {
@@ -302,18 +309,6 @@ __ZFWD__
         h[5] = L[24];
     }
 
-    /// slice 9 constraints (alpha 41..44): iz/igz hints (VV rows 0..15), kappa hints (rows 16..23), A0 = 1/y and A1 = 1/y^8.
-    /// cols: 3 a0 4 a1 7 v 9 yy 10 y8 21 hs. zt = Z (pub[7]), b0 = B0 (pub[9]).
-    function _cH(uint256[69] memory o, uint256[6] memory h, uint256 zt, uint256 b0, uint256[62] memory al) internal pure returns (uint256 e) {
-        uint256 hs = o[21]; uint256 vv = o[7];
-        uint256 x = _sb(mulmod(vv, _sb(mulmod(o[9], h[0], P), mulmod(zt, h[1], P)), P), h[2]);
-        e = mulmod(al[41], mulmod(hs, x, P), P);
-        uint256 b8 = _pow8(b0);
-        x = _sb(mulmod(vv, _sb(mulmod(mulmod(b0, o[3], P), h[3], P), h[4]), P), mulmod(mulmod(INV8, h[4], P), _sb(mulmod(b8, o[4], P), 1), P));
-        e = addmod(e, mulmod(al[42], mulmod(hs, x, P), P), P);
-        e = addmod(e, mulmod(al[43], mulmod(mulmod(hs, h[5], P), _sb(mulmod(o[3], o[9], P), 1), P), P), P);
-        e = addmod(e, mulmod(al[44], mulmod(mulmod(hs, h[5], P), _sb(mulmod(o[4], o[10], P), 1), P), P), P);
-    }
 
     /// Sum over bindings of alpha_(33+i) * (col_i(z) - target_i) / (z - omega^row_i).
     function _bindTerms(Proof calldata p, Ch memory c, bytes32 h0) internal view returns (uint256 e) {
@@ -336,8 +331,8 @@ __ZFWD__
         uint256[6] memory pv = _periodic(y);
         uint256[69] memory o = p.ood;
         uint256 e = addmod(addmod(_cA(o, pv, c.alpha), _cB(o, pv[5], k3, c.alpha), P), addmod(_cC(o, pv[5], p.pub[3], c.alpha), _cD(o, pv[5], p.pub, c.alpha), P), P);
-        e = addmod(e, _cE(o, pv[5], _finPer(p.innerFin, y), c.rho, c.alpha), P);
-        { uint256[6] memory hp = _hintPer(y); e = addmod(e, _cH(o, hp, p.pub[7], p.pub[9], c.alpha), P);
+        e = addmod(e, StarkW2Ood.cE(o, pv[5], _finPer(p.innerFin, y), c.rho, c.alpha), P);
+        { uint256[6] memory hp = _hintPer(y); e = addmod(e, StarkW2Ood.cH(o, hp, p.pub[7], p.pub[9], c.alpha), P);
           uint256 wi = _expmod(G, (P - 1) >> 9);
           uint256 mask = mulmod(_sb(mulmod(wi, hp[2], P), hp[1]), _expmod(_sb(wi, 1), P - 2), P);
           e = addmod(e, StarkW2Ood.cK(o, mask, pv[5], p.pub[8], _expmod(p.pub[8], 5 + 2 * awInner), c.alpha), P);
@@ -666,6 +661,8 @@ __ZFWD__
 /// EIP-170 split (slice 12): the slice 10/11 OOD constraint groups live in a linked library (one DELEGATECALL each per
 /// verification, not per query), so the verifier's runtime stays under 24,576 B.
 library StarkW2Ood {
+    function _pow8(uint256 a) internal pure returns (uint256) { a = mulmod(a, a, P); a = mulmod(a, a, P); return mulmod(a, a, P); }
+    uint256 internal constant INV8 = __INV8__;
     uint256 internal constant P = 0x800000000000011000000000000000000000000000000000000000000000001;
     uint256 internal constant INV2 = 0x400000000000008800000000000000000000000000000000000000000000001;
     function _sb(uint256 a, uint256 b) internal pure returns (uint256) { return addmod(a, P - b, P); }
@@ -715,4 +712,59 @@ library StarkW2Ood {
         e = addmod(e, mulmod(al[61], mulmod(mulmod(es, _sb(es, 1), P), _sb(_sb(o[65], hh), o[31]), P), P), P);
     }
 
+    /// slice 9 constraints (alpha 41..44): iz/igz hints (VV rows 0..15), kappa hints (rows 16..23), A0 = 1/y and A1 = 1/y^8.
+    /// cols: 3 a0 4 a1 7 v 9 yy 10 y8 21 hs. zt = Z (pub[7]), b0 = B0 (pub[9]).
+    function cH(uint256[69] memory o, uint256[6] memory h, uint256 zt, uint256 b0, uint256[62] memory al) public pure returns (uint256 e) {
+        uint256 hs = o[21]; uint256 vv = o[7];
+        uint256 x = _sb(mulmod(vv, _sb(mulmod(o[9], h[0], P), mulmod(zt, h[1], P)), P), h[2]);
+        e = mulmod(al[41], mulmod(hs, x, P), P);
+        uint256 b8 = _pow8(b0);
+        x = _sb(mulmod(vv, _sb(mulmod(mulmod(b0, o[3], P), h[3], P), h[4]), P), mulmod(mulmod(INV8, h[4], P), _sb(mulmod(b8, o[4], P), 1), P));
+        e = addmod(e, mulmod(al[42], mulmod(hs, x, P), P), P);
+        e = addmod(e, mulmod(al[43], mulmod(mulmod(hs, h[5], P), _sb(mulmod(o[3], o[9], P), 1), P), P), P);
+        e = addmod(e, mulmod(al[44], mulmod(mulmod(hs, h[5], P), _sb(mulmod(o[4], o[10], P), 1), P), P), P);
+    }
+    /// slice 7 constraints v28..v35 (alpha 33..40): y and y^8 running products, fin Horner, fin binding accumulator.
+    /// Columns: 8 acc 9 yy 10 y8 | 22 ww 23 w8 24 yr 25 hs 26 fn 27 z0; next row = o[28 + col].
+    function cE(uint256[69] memory o, uint256 last, uint256 fp, uint256 rho, uint256[62] memory al) public pure returns (uint256 e) {
+        // cols: 8 acc 9 yy 10 y8 11 new | 19 ww 20 w8 21 hs 22 fn; next row = o[23 + col]
+        uint256 nl = _sb(1, last); uint256 yrn = o[34]; uint256 nyr = _sb(1, yrn); uint256 dn = o[28];
+        e = mulmod(al[33], mulmod(nl, _sb(o[32], o[9]), P), P);
+        uint256 f = addmod(1, mulmod(dn, _sb(o[42], 1), P), P);
+        e = addmod(e, mulmod(al[34], mulmod(last, _sb(_sb(o[32], mulmod(nyr, mulmod(o[9], f, P), P)), mulmod(yrn, 3, P)), P), P), P);
+        e = addmod(e, mulmod(al[35], mulmod(nl, _sb(o[33], o[10]), P), P), P);
+        f = addmod(1, mulmod(dn, _sb(o[43], 1), P), P);
+        e = addmod(e, mulmod(al[36], mulmod(last, _sb(_sb(o[33], mulmod(nyr, mulmod(o[10], f, P), P)), mulmod(yrn, 6561, P)), P), P), P);
+        e = addmod(e, mulmod(al[37], mulmod(o[21], _sb(_sb(o[31], mulmod(mulmod(o[8], o[10], P), _sb(2, o[21]), P)), fp), P), P), P);
+        e = addmod(e, mulmod(al[39], mulmod(mulmod(o[22], nl, P), _sb(o[31], o[8]), P), P), P);
+        e = addmod(e, mulmod(al[40], mulmod(mulmod(last, o[45], P), _sb(_sb(o[31], mulmod(mulmod(o[8], rho, P), _sb(2, o[45]), P)), o[26]), P), P), P);
+    }
+}
+
+/// slice 13 (D1b): signature-data library (linked; called once per staged signature set, never per chunk).
+library StarkW2Sig {
+    uint256 internal constant P = 0x800000000000011000000000000000000000000000000000000000000000001;
+    uint256 internal constant MASK = (1 << 251) - 1;
+    uint256 internal constant SIGB = 2056; // 512 x u16 h, 512 x u16 c, i64 bound (big-endian)
+    function _horner(bytes calldata s, uint256 off, uint256 r) private pure returns (uint256 acc) {
+        assembly ("memory-safe") {
+            let base := add(s.offset, off)
+            for { let k := 512 } gt(k, 0) { } { k := sub(k, 1)
+                acc := addmod(mulmod(acc, r, P), shr(240, calldataload(add(base, mul(k, 2)))), P) }
+        }
+    }
+    function _p512(uint256 x) private pure returns (uint256) { for (uint256 i = 0; i < 9; i++) x = mulmod(x, x, P); return x; }
+    function terms(bytes calldata s, uint256 r, uint256 z, uint256 lbI, uint256 nqI, uint256 powI) public pure returns (uint256 seed, uint256[] memory d) {
+        uint256 n = s.length / SIGB;
+        require(n > 0 && n <= 8 && s.length == n * SIGB, "sig len");
+        seed = uint256(keccak256(abi.encodePacked("fpl-m3-ring", "logup", lbI, nqI, powI, s))) & MASK;
+        d = new uint256[](3 * n + 2);
+        for (uint256 i = 0; i < n; i++) {
+            uint256 o = i * SIGB;
+            d[3 * i] = _horner(s, o, r); d[3 * i + 1] = _horner(s, o + 1024, r);
+            uint256 b; assembly ("memory-safe") { b := shr(192, calldataload(add(s.offset, add(o, 2048)))) }
+            require(b < (1 << 63), "sig bound"); d[3 * i + 2] = b;
+        }
+        d[3 * n] = addmod(_p512(r), 1, P); d[3 * n + 1] = _p512(z);
+    }
 }

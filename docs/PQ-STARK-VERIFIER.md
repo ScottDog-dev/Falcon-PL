@@ -1334,3 +1334,43 @@ at the inner OOD point, that is, the inner verifier's "ood" step: comp_at(z) == 
 
 All 11 earlier prover cheats were regenerated against the new layout. Each reports h_low=false and is rejected, and the staged 2-chunk honest proof is accepted.
 
+
+## 29. M4 slice 13 (step D1b): Keccak inner seed checked on-chain, staged signature data and the public-signature terms, measured
+
+**Inner seed.** In Poseidon mode the inner transcript seed is now h0 = keccak256("fpl-m3-ring" || "logup" || u256(lb) || u256(nq) || u256(pow) || pub_bytes(sigs)) mod 2^251, which is canonical because it is below P. The outer circuit only starts from pub[4] = H0, so this costs nothing in the circuit. Inner self-tests pass (tests_failed=0) on the honest dumps.
+
+**Staged signature transaction.** The new function `stageSigs(bytes sigs, ch0, Z)` takes the 8,224 B of signature data (4 x 2,056 B: 512 x u16 h, 512 x u16 c, and an i64 bound) in ONE transaction. It:
+- recomputes H0 from the bytes;
+- computes the public-signature terms, per signature h(ch0), c(ch0) and the bound, then ch0^512 + 1, then Z^512 (14 values);
+- stores them under key = keccak(H0, ch0, Z).
+
+Every chunk now requires keccak(pub[4], pub[12], pub[7]) to be staged ("sigs"), which ties the in-circuit seed and ch0 to these exact signatures. The inner parameters are packed into the constructor's logC argument: aw in bits 8.., inner pow in bits 24.., inner nq in bits 32.., and inner lb = logC - 6. The terms are stored for D2. Nothing in the outer constraints reads them yet.
+
+**EIP-170.** The signature code is in a linked library, StarkW2Sig. The slice 7 and slice 9 constraint groups (cE, cH) moved into StarkW2Ood, so the verifier stays under the limit.
+
+| contract | runtime size |
+|---|---|
+| StarkVerifierW2 | 23,692 B (884 B under 24,576) |
+| StarkW2Ood | 4,297 B |
+| StarkW2Sig | 1,096 B |
+
+Deploy gas: verifier 7,515,537; StarkW2Ood 983,470; StarkW2Sig 290,789.
+
+**Measured on anvil.** Every transaction had status 1, and no code-size flags were used.
+
+| run | txs | verify gas total | per tx | calldata total (per tx) | stage tx |
+|---|---|---|---|---|---|
+| small 2^17, 2 chunks (section 28: 12,953,699) | 2 | 13,048,693 | 6,549,498 / 6,499,195 | 201,384 B (101,284 / 100,100) | 1,027,079 gas, 8,356 B |
+| small 2^17, 1 tx | 1 | 11,821,179 | | 191,780 B | 1,027,079 gas |
+| **(b) full size**, b64 Q14, 2 chunks (section 27: 12,065,306) | 2 | **12,665,285** | 6,340,723 / 6,324,562 | 198,408 B (99,204 / 99,204; 31,868 B under 128 KiB) | 1,027,091 gas, 8,356 B |
+
+- (b) prove: 187.4 s (190.3 s wall), peak RSS 10.79 GB, 5,995 blocks (8,192 padded), 2^20 rows, on the brain with FPL_GPU=1. gpt-oss:120b was loaded and serving at the same time.
+- Against section 27, (b) is +599,979 gas (+5.0%). That covers D1, the library calls and the "sigs" check together.
+- **(a) full size was not measured.** The (a) honest run was stopped by exact PID after about 3 to 5 minutes. While it was running, another client reloaded qwen4:office, and Ollama evicted and then reloaded gpt-oss:120b. To protect the brain-trader model, no further large runs were made. The (a) wrong-fin cheat (--cheat 6) is still outstanding.
+
+**Tamper tests.**
+- **forge: 54/54** on the regenerated 2^17 fixture. The 5 new tests are: signature terms equal the prover's pubs(sigs, ch0) and Z^512; unstaged signatures rejected ("sigs"); one flipped signature byte rejected ("sigs"); staged under a wrong ch0 rejected; short signature data rejected. All 12 prover cheats were regenerated and rejected (h_low=false).
+- **Full-size (b):** the wrong-ch0 prover cheat (the dump's pub[12] + 1, 2 chunks) reported h_low=false, and the verifier rejected both chunks. The honest (b) chunks pass the signature-term match, the unstaged and wrong-signature rejections, and the wrong-ch0 public rejection.
+
+**Not done in this pass:** D2 (the in-circuit gate block for the inner AIR at z and g·z, and comp_at(z) == hz0 + z^NN·hz1) and D3 (the second-sponge copy argument bound to HOOD). D1b supplies their per-proof constants: the signature terms, ch0^512 + 1 and Z^512.
+
