@@ -132,7 +132,7 @@ fn main() {
     let mut binds: Vec<(usize, usize, usize, Option<usize>, F)> = rest.iter().filter(|l| l.starts_with("B ") || l.starts_with("C ")).map(|l| { let p: Vec<&str> = l.split_whitespace().collect();
         let (b, r, c) = (p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap());
         if p[0] == "B" { let i: usize = p[4].parse().unwrap(); (b, r, c, Some(i), pall[i]) } else { (b, r, c, None, pf(p[4])) } }).collect();
-    let mut bk: Vec<(usize, usize, Option<F>, F, F)> = rest.iter().filter(|l| !l.trim().is_empty() && !l.starts_with("B ") && !l.starts_with("C ") && !l.starts_with("I ") && !l.starts_with("S ") && !l.starts_with("D ")).map(|l| { let p: Vec<&str> = l.split_whitespace().collect();
+    let mut bk: Vec<(usize, usize, Option<F>, F, F)> = rest.iter().filter(|l| !l.trim().is_empty() && !l.starts_with("B ") && !l.starts_with("C ") && !l.starts_with("I ") && !l.starts_with("S ") && !l.starts_with("D ") && !l.starts_with("M ") && !l.starts_with("N ") && !l.starts_with("K ")).map(|l| { let p: Vec<&str> = l.split_whitespace().collect();
         (p[0].parse().unwrap(), p[1].parse().unwrap(), if p[2] == "-" { None } else { Some(pf(p[2])) }, pf(p[3]), pf(p[4])) }).collect();
     let nblk = bk.len();
     // cheats: 1 = opened leaf value, 2 = flip a Merkle direction (index no longer matches the transcript), 3 = transcript OOD value
@@ -154,7 +154,7 @@ fn main() {
     let nb = bk.len().next_power_of_two().max(2); while bk.len() < nb { bk.push((0, 9, Some(F::default()), F::default(), F::default())); }
     let t = nb * 128; let log_t = t.trailing_zeros();
     let k3 = one().add(fe(2).pow_u(dd as u64)).add(fe(2).pow_u(2 * dd as u64));
-    let bl = 1usize << lb; let log_n = log_t + lb; let n = 1usize << log_n; let c0 = n / FOLD;
+    let bl = 1usize << lb; let log_n = log_t + lb; let n = 1usize << log_n; let c0 = n / 2; // round 3: layer 0 folds by 2 (leaf = y, -y), then FRI folds by 8
     let rk: Vec<[F; 3]> = RK.iter().map(|r| [cf(&r[0]), cf(&r[1]), cf(&r[2])]).collect();
     let mut pvals = vec![vec![F::default(); 128]; 6];
     for r in 0..91 { for k in 0..3 { pvals[k][r] = rk[r][k]; } pvals[3][r] = if is_full(r) { one() } else { F::default() }; pvals[4][r] = one(); }
@@ -248,9 +248,9 @@ fn main() {
     let wt = root_of_unity(log_t); let wn = root_of_unity(log_n); let s = fe(3);
     let tco: Vec<Vec<F>> = cols.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(cols);
     let prco: Vec<Vec<F>> = pre.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(pre);
-    let tq = t / 8;
+    let tq = t / 2; // layer-0 leaf offset: the two points of a leaf are mp and mp + t/2 of one coset
     let coset_vals = |co: &[&Vec<F>], r: usize| -> Vec<Vec<F>> { let sh = s.mul(wn.pow_u(r as u64)); co.iter().map(|c| coset_eval(c, sh, wt, t)).collect() };
-    let leaf_h = |v: &Vec<Vec<F>>, mp: usize| -> H32 { let mut b = Vec::with_capacity(8 * v.len() * 32); for tt in 0..8 { for c in v { b.extend_from_slice(&c[mp + tt * tq].be()); } } kc(&[&b]) };
+    let leaf_h = |v: &Vec<Vec<F>>, mp: usize| -> H32 { let mut b = Vec::with_capacity(2 * v.len() * 32); for tt in 0..2 { for c in v { b.extend_from_slice(&c[mp + tt * tq].be()); } } kc(&[&b]) };
     let mk_tree = |co: &Vec<Vec<F>>| -> Tree { let rf: Vec<&Vec<F>> = co.iter().collect(); let mut lf = vec![[0u8; 32]; c0];
         for r in 0..bl { let v = coset_vals(&rf, r); let hs: Vec<H32> = (0..tq).into_par_iter().map(|mp| leaf_h(&v, mp)).collect(); for (mp, x) in hs.into_iter().enumerate() { lf[r + bl * mp] = x; } }
         merkle(lf) };
@@ -291,20 +291,20 @@ fn main() {
     ood.push(horner(allc[RG], z32p)); for c in [HH, EA, ES] { ood.push(horner(allc[c], z)); } for c in [HH, EA] { ood.push(horner(allc[c], gz)); }
     let mut ob = vec![]; ob.extend_from_slice(&h); for v in &ood { ob.extend_from_slice(&v.be()); } h = kc(&[&ob]);
     let gamma: Vec<F> = (0..69u64).map(|k| from_hash(&kc(&[&h, &u256(k)]))).collect();
-    let mut nf = 0usize; while (t >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; }
+    let t2 = t / 2; let mut nf = 0usize; while (t2 >> (LOG_FOLD as usize * (nf + 1))) >= MIN_FINAL { nf += 1; } // nf FRI layers after the 2-fold
     let zeta = root_of_unity(3); let zi = zeta.inv(); let mut zinv8 = [one(); 8]; let mut zf = [one(); 8];
     for k in 1..8 { zinv8[k] = zinv8[k - 1].mul(zi); zf[k] = zf[k - 1].mul(zeta); } let inv8 = fe(8).inv();
-    let beta0 = from_hash(&kc(&[&h, &u256(200)]));
+    let beta0 = from_hash(&kc(&[&h, &u256(200)])); let inv2 = fe(2).inv();
     let mut cur = vec![F::default(); c0];
     let aref: Vec<&Vec<F>> = tco.iter().chain(prco.iter()).chain(hpc.iter()).collect();
     for r in 0..bl { let v = coset_vals(&aref, r); let y0 = s.mul(wn.pow_u(r as u64));
         let mut res = vec![F::default(); tq];
         res.par_chunks_mut(CH).enumerate().for_each(|(ci, o)| { let m0 = ci * CH; let mut y = y0.mul(wt.pow_u(m0 as u64));
-            let mut den = Vec::with_capacity(17 * o.len());
-            for _ in 0..o.len() { for tt in 0..8 { let x = y.mul(zf[tt]); den.push(x.sub(z)); den.push(x.sub(gz)); den.push(x.sub(z8p)); den.push(x.sub(z16p)); den.push(x.sub(z24p)); den.push(x.sub(z32p)); } den.push(y); y = y.mul(wt); }
+            let mut den = Vec::with_capacity(13 * o.len()); let zf2 = [one(), F::default().sub(one())];
+            for _ in 0..o.len() { for tt in 0..2 { let x = y.mul(zf2[tt]); den.push(x.sub(z)); den.push(x.sub(gz)); den.push(x.sub(z8p)); den.push(x.sub(z16p)); den.push(x.sub(z24p)); den.push(x.sub(z32p)); } den.push(y); y = y.mul(wt); }
             batch_inv_inplace(&mut den);
-            for k in 0..o.len() { let mp = m0 + k; let d = &den[49 * k..49 * k + 49]; let mut vv = [F::default(); 8];
-                for tt in 0..8 { let m = mp + tt * tq; let mut u = F::default(); let mut w = F::default();
+            for k in 0..o.len() { let mp = m0 + k; let d = &den[13 * k..13 * k + 13]; let mut vv = [F::default(); 2];
+                for tt in 0..2 { let m = mp + tt * tq; let mut u = F::default(); let mut w = F::default();
                     for c in 0..23 { let cc = oc(c); u = u.add(gamma[2 * c].mul(v[cc][m].sub(ood[c]))); w = w.add(gamma[2 * c + 1].mul(v[cc][m].sub(ood[23 + c]))); }
                     for c in 0..4 { u = u.add(gamma[46 + c].mul(v[NC + c][m].sub(ood[46 + c]))); }
                     for (i, c) in [RG, KZ, KG, KX, KN].iter().enumerate() { u = u.add(gamma[50 + i].mul(v[*c][m].sub(ood[50 + i]))); }
@@ -316,15 +316,16 @@ fn main() {
                     for (i, c) in [HH, EA].iter().enumerate() { w = w.add(gamma[67 + i].mul(v[*c][m].sub(ood[67 + i]))); }
                     let e32 = gamma[63].mul(v[RG][m].sub(ood[63]));
                     vv[tt] = u.mul(d[6 * tt]).add(w.mul(d[6 * tt + 1])).add(e8.mul(d[6 * tt + 2])).add(e16.mul(d[6 * tt + 3])).add(e24.mul(d[6 * tt + 4])).add(e32.mul(d[6 * tt + 5])); }
-                o[k] = fold8(&vv, beta0.mul(d[48]), &zinv8, inv8); } });
+                // fold by 2: (f(y) + f(-y)) / 2 + beta0 / y * (f(y) - f(-y)) / 2
+                o[k] = vv[0].add(vv[1]).add(beta0.mul(d[12]).mul(vv[0].sub(vv[1]))).mul(inv2); } });
         for (mp, x) in res.into_iter().enumerate() { cur[r + bl * mp] = x; } }
-    let (mut sc, mut wc) = (s.pow_u(8), wn.pow_u(8));
+    let (mut sc, mut wc) = (s.pow_u(2), wn.pow_u(2));
     let mut fri_trees: Vec<Tree> = vec![]; let mut fri_layers: Vec<Vec<F>> = vec![]; let mut fri_roots = vec![];
-    for _i in 1..nf { let c = cur.len() / FOLD; let tr = commit(&[&cur], c);
+    for _i in 0..nf { let c = cur.len() / FOLD; let tr = commit(&[&cur], c);
         h = kc(&[&h, &tr.root()]); let beta = from_hash(&h); fri_roots.push(tr.root());
         let nx = fold_layer(&cur, sc, wc, beta, &zinv8, inv8); sc = sc.pow_u(8); wc = wc.pow_u(8);
         fri_trees.push(tr); fri_layers.push(std::mem::replace(&mut cur, nx)); }
-    let dl = t >> (LOG_FOLD as usize * nf);
+    let dl = t2 >> (LOG_FOLD as usize * nf);
     let fc = coset_interp(&cur, sc, wc); let final_low = fc[dl..].iter().all(|x| *x == F::default()); let fin = &fc[..dl];
     let mut fb = vec![]; fb.extend_from_slice(&h); for v in fin { fb.extend_from_slice(&v.be()); } h = kc(&[&fb]);
     let mut nonce = 0u64; let mut base = 0u64;
@@ -342,14 +343,19 @@ fn main() {
     let sgd = rest.iter().find(|l| l.starts_with("S ")).map(|l| l[2..].trim().to_string()).unwrap_or("0x".into());
     let sgt: Vec<F> = rest.iter().find(|l| l.starts_with("D ")).map(|l| l.split_whitespace().skip(1).map(pf).collect()).unwrap_or(vec![]);
     let header = format!("{},\"sigData\":\"{}\",\"sigTerms\":[{}]", header, sgd, hx(&sgt));
+    // round 3 (header binding): pass the header statements, the staged signature blob and the committee key hashes through
+    let gl = |k: &str| rest.iter().find(|l| l.starts_with(k)).map(|l| l[2..].trim().to_string());
+    let hdd = gl("M ").unwrap_or("0x".into()); let sbl = gl("N ").unwrap_or("0x".into());
+    let com: Vec<String> = gl("K ").map(|x| x.split_whitespace().map(|y| format!("\"{}\"", y)).collect()).unwrap_or(vec![]);
+    let header = format!("{},\"hdrData\":\"{}\",\"sigBlob\":\"{}\",\"committee\":[{}]", header, hdd, sbl, com.join(","));
     let header_bytes = 32 * (iood.len() + 1) + 32 * (ifin.len() + 1) + 32 * (pall.len() + 2 + 69 + fri_roots.len() + fin.len()) + 8 + 64;
     let mut sizes = vec![];
     for ci in 0..chunks { let (k0, k1) = (ci * nq / chunks, (ci + 1) * nq / chunks);
         let idx = sorted_unique(qs[k0..k1].to_vec());
         let mut tv = vec![]; let mut pv = vec![]; let mut cv = vec![];
-        for &u in &idx { let y = s.mul(wn.pow_u(u as u64)); let pts: Vec<F> = (0..8).map(|tt| y.mul(zf[tt])).collect();
-            const NO: usize = NC + 4; let ev: Vec<F> = (0..8 * NO).into_par_iter().map(|k| horner(aref[k % NO], pts[k / NO])).collect();
-            for tt in 0..8 { for c in 0..NW { tv.push(ev[tt * NO + c]); } for c in 0..NP { pv.push(ev[tt * NO + NW + c]); } for c in 0..4 { cv.push(ev[tt * NO + NC + c]); } } }
+        for &u in &idx { let y = s.mul(wn.pow_u(u as u64)); let pts: Vec<F> = vec![y, F::default().sub(y)];
+            const NO: usize = NC + 4; let ev: Vec<F> = (0..2 * NO).into_par_iter().map(|k| horner(aref[k % NO], pts[k / NO])).collect();
+            for tt in 0..2 { for c in 0..NW { tv.push(ev[tt * NO + c]); } for c in 0..NP { pv.push(ev[tt * NO + NW + c]); } for c in 0..4 { cv.push(ev[tt * NO + NC + c]); } } }
         let tn = ttree.multiproof(&idx); let pn = ptree.multiproof(&idx); let cn = ctree.multiproof(&idx);
         let mut fv = vec![]; let mut fnodes = vec![]; let mut cur_idx = idx.clone();
         for i in 0..fri_trees.len() { let c = fri_layers[i].len() / FOLD; let lv = sorted_unique(cur_idx.iter().map(|j| j & (c - 1)).collect()); let lgc = c.trailing_zeros();

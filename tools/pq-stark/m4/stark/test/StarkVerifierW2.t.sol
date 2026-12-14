@@ -12,6 +12,9 @@ contract LoaderW2 is Test {
     uint256[] internal bindW;
     uint256[] internal bindC;
     bytes internal sigData;
+    bytes internal hdrData;
+    bytes internal sigBlob;
+    bytes32[6] internal com;
     uint256[] internal sigTerms;
     uint256[15] internal lastPub;
     uint256[] internal innerOod;
@@ -29,6 +32,8 @@ contract LoaderW2 is Test {
         uint256[] memory ood = vm.parseJsonUintArray(j, ".ood");
         for (uint256 i = 0; i < 15; i++) { p.pub[i] = pub[i]; lastPub[i] = pub[i]; }
         sigData = vm.parseJsonBytes(j, ".sigData"); sigTerms = vm.parseJsonUintArray(j, ".sigTerms");
+        hdrData = vm.parseJsonBytes(j, ".hdrData"); sigBlob = vm.parseJsonBytes(j, ".sigBlob");
+        { bytes32[] memory cm = vm.parseJsonBytes32Array(j, ".committee"); for (uint256 i = 0; i < 6; i++) com[i] = cm[i]; }
         for (uint256 i = 0; i < 69; i++) p.ood[i] = ood[i];
         perCoA = vm.parseJsonUintArray(j, ".periodicA");
         perCoB = vm.parseJsonUintArray(j, ".periodicB");
@@ -55,12 +60,12 @@ contract LoaderW2 is Test {
         prm = [vm.parseJsonUint(j, ".logT"), vm.parseJsonUint(j, ".logBlowup"), vm.parseJsonUint(j, ".nQueries"), vm.parseJsonUint(j, ".powBits")];
     }
     function _deployRaw(uint256[4] memory prm) internal returns (StarkVerifierW2) {
-        return new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bindW, bindC);
+        return new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bindW, bindC, com);
     }
     /// deploy + the staged signature transaction (slice 13)
     function _deploy(uint256[4] memory prm) internal returns (StarkVerifierW2 v) {
-        v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
-        try v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod) {} catch {} // a cheat proof may fail the inner check here; verify then reverts "inner"
+        v = _deployRaw(prm); v.stageHeaders(hdrData, sigBlob, lastPub[12], lastPub[7]);
+        try v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms) {} catch {} // a cheat proof may fail the inner check here; verify then reverts "inner"
     }
 }
 
@@ -82,7 +87,7 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     function testWrongSetupRootRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f());
-        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), bytes32(uint256(rootPre) ^ 1), logC, bindW, bindC);
+        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), bytes32(uint256(rootPre) ^ 1), logC, bindW, bindC, com);
         vm.expectRevert(); v.verify(p);
     }
     function testTamperedOodRejected() public {
@@ -169,7 +174,7 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     function testWrongIndexWidthRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f());
-        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC + 1, bindW, bindC);
+        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC + 1, bindW, bindC, com);
         vm.expectRevert(); v.verify(p);
     }
     /// prover flipped one Merkle direction bit: the path no longer matches the index derived from the inner transcript
@@ -200,7 +205,7 @@ contract StarkVerifierW2Test is LoaderW2 {
         uint256[] memory bw = new uint256[](bindW.length);
         for (uint256 i = 0; i < bw.length; i++) bw[i] = bindW[i];
         bw[0] = bw[0] + (1 << 72);
-        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bw, bindC);
+        StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], _deployPer(perCoA), _deployPer(perCoB), rootPre, logC, bw, bindC, com);
         vm.expectRevert(); v.verify(p);
     }
     /// slice 13 (D1b): the verifier's signature terms equal the prover's pubs(sigs, ch0) and Z^512
@@ -208,7 +213,7 @@ contract StarkVerifierW2Test is LoaderW2 {
         (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _s();
         bytes32 key = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
         assertTrue(v.sigStaged(key)); assertEq(sigTerms.length, 3 * (sigData.length / 2056) + 2);
-        for (uint256 i = 0; i < sigTerms.length; i++) assertEq(v.sigTerm(key, i), sigTerms[i]);
+        assertEq(v.sigTH(key), keccak256(abi.encodePacked(sigTerms)));
     }
     function testUnstagedSigsRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
@@ -216,36 +221,36 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     function testWrongSigDataRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
-        bytes memory s = sigData; s[100] = bytes1(uint8(s[100]) ^ 1); v.stageSigs(s, lastPub[12], lastPub[7]);
+        bytes memory s = sigBlob; s[5] = bytes1(uint8(s[5]) ^ 1); v.stageHeaders(hdrData, s, lastPub[12], lastPub[7]); // another nonce: another c
         vm.expectRevert(bytes("inner")); v.verify(p);
     }
     function testWrongSigChallengeRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
-        v.stageSigs(sigData, addmod(lastPub[12], 1, PP), lastPub[7]);
+        v.stageHeaders(hdrData, sigBlob, addmod(lastPub[12], 1, PP), lastPub[7]);
         vm.expectRevert(bytes("inner")); v.verify(p);
     }
     function testShortSigDataRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
-        bytes memory s = new bytes(2055); vm.expectRevert(); v.stageSigs(s, lastPub[12], lastPub[7]);
+        bytes memory s = new bytes(1064); vm.expectRevert(bytes("hdr len")); v.stageHeaders(hdrData, s, lastPub[12], lastPub[7]);
     }
     /// slice 14 (D2/D3): the public inner OOD values are bound to the absorbed transcript cells and checked against the inner AIR
     function _stageTampered(uint256 k, bool shorten) internal returns (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) {
-        uint256[4] memory prm; (p, prm) = _load(_f()); v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        uint256[4] memory prm; (p, prm) = _load(_f()); v = _deployRaw(prm); v.stageHeaders(hdrData, sigBlob, lastPub[12], lastPub[7]);
         uint256[] memory o = new uint256[](shorten ? innerOod.length - 2 : innerOod.length);
         for (uint256 i = 0; i < o.length; i++) o[i] = innerOod[i];
         if (!shorten) { uint256 kk = k == 0 ? 0 : (k == 1 ? o.length - 1 : o.length / 2 - 1); o[kk] = addmod(o[kk], 1, PP); }
-        try v.stageInner(lastPub, lastFin, lastRT, lastRC, o) {} catch {}
+        try v.stageInner(lastPub, lastFin, lastRT, lastRC, o, sigTerms) {} catch {}
     }
     function testTamperedInnerOodFirstRejected() public { (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _stageTampered(0, false); vm.expectRevert(); v.verify(p); }
     function testTamperedInnerOodLastRejected() public { (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _stageTampered(1, false); vm.expectRevert(); v.verify(p); }
     function testTamperedInnerHzRejected() public { (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _stageTampered(2, false); vm.expectRevert(); v.verify(p); }
     function testShortInnerOodRejected() public {
-        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm); v.stageHeaders(hdrData, sigBlob, lastPub[12], lastPub[7]);
         uint256[] memory o = new uint256[](innerOod.length - 2); for (uint256 i = 0; i < o.length; i++) o[i] = innerOod[i];
-        vm.expectRevert(bytes("inner ood len")); v.stageInner(lastPub, lastFin, lastRT, lastRC, o);
+        vm.expectRevert(bytes("inner ood len")); v.stageInner(lastPub, lastFin, lastRT, lastRC, o, sigTerms);
     }
     function testUnstagedInnerRejected() public {
-        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm); v.stageSigs(sigData, lastPub[12], lastPub[7]);
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm); v.stageHeaders(hdrData, sigBlob, lastPub[12], lastPub[7]);
         vm.expectRevert(bytes("inner")); v.verify(p);
     }
     /// a valid inner staging does not carry over to a different outer transcript
@@ -263,8 +268,8 @@ contract StarkVerifierW2Test is LoaderW2 {
     function testInnerAirCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
         (p, prm) = _load(vm.envOr("STARK_CHEAT14", string("proofs/w2c14.json"))); StarkVerifierW2 v = _deployRaw(prm);
-        v.stageSigs(sigData, lastPub[12], lastPub[7]);
-        vm.expectRevert(bytes("inner ood")); v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod);
+        v.stageHeaders(hdrData, sigBlob, lastPub[12], lastPub[7]);
+        vm.expectRevert(bytes("inner ood")); v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms);
         vm.expectRevert(bytes("inner")); v.verify(p);
     }
     function testBindingsPresent() public { _s(); assertGe(bindW.length, 28); }
@@ -347,5 +352,63 @@ contract StarkVerifierW2Test is LoaderW2 {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
         (p, prm) = _load(vm.envOr("STARK_CHEAT8", string("proofs/w2c8.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
+    }
+
+    // ---------------- round 3: header binding (2 distinct test headers, test committee) ----------------
+    function _h2() internal returns (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) {
+        uint256[4] memory prm; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); v = _deploy(prm);
+    }
+    function _h2raw(bytes memory h) internal returns (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) {
+        uint256[4] memory prm; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); v = _deployRaw(prm);
+        v.stageHeaders(h, sigBlob, lastPub[12], lastPub[7]);
+        try v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms) {} catch {}
+    }
+    function _hd() internal returns (bytes memory) { _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); return hdrData; }
+    function testTwoHeadersVerify() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2(); assertEq(hdrData.length, 152); assertEq(sigBlob.length, 8 * 1065);
+        v.verify(p);
+        bytes32 key = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
+        assertEq(v.headersOf(key), keccak256(hdrData));
+        bytes memory h = hdrData; bytes32 a; bytes32 b; assembly { a := keccak256(add(h, 32), 76) b := keccak256(add(h, 108), 76) } assertTrue(a != b);
+        assertEq(v.sigTH(key), keccak256(abi.encodePacked(sigTerms))); // on-chain HashToPoint == prover's c
+    }
+    /// header cheat (a): header 2's message altered (one byte of its block hash): c changes, H0 changes, the proof is rejected
+    function testHeader2AlteredRejected() public {
+        bytes memory h = _hd(); h[76 + 8 + 32 + 5] = bytes1(uint8(h[76 + 8 + 32 + 5]) ^ 1);
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// header cheat (b): the two header statements swapped
+    function testHeadersSwappedRejected() public {
+        bytes memory h0 = _hd(); bytes memory h = new bytes(152);
+        for (uint256 i = 0; i < 76; i++) { h[i] = h0[76 + i]; h[76 + i] = h0[i]; }
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// header cheat (c): header 2 at a different height
+    function testHeader2HeightChangedRejected() public {
+        bytes memory h = _hd(); h[76 + 7] = bytes1(uint8(h[76 + 7]) ^ 1);
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// header cheat (d): header 2 replaced by a copy of header 1 (both slots claim the same header)
+    function testHeader2ReplacedByHeader1Rejected() public {
+        bytes memory h = _hd(); for (uint256 i = 0; i < 76; i++) h[76 + i] = h[i];
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// a key outside the committee is rejected at staging
+    function testNonCommitteeKeyRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory sbl = sigBlob; sbl[1065 + 41 + 3] = bytes1(uint8(sbl[1065 + 41 + 3]) ^ 1);
+        vm.expectRevert(); v.stageHeaders(hdrData, sbl, lastPub[12], lastPub[7]);
+    }
+    /// the same member twice in one header (fewer than 4 distinct signers) is rejected
+    function testDuplicateMemberRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory sbl = sigBlob; sbl[1065] = sbl[0];
+        vm.expectRevert(); v.stageHeaders(hdrData, sbl, lastPub[12], lastPub[7]);
+    }
+    /// the real header's signatures are rejected by a verifier configured with the test committee
+    function testWrongCommitteeRejected() public {
+        _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); bytes32[6] memory c2 = com;
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); com = c2; StarkVerifierW2 v = _deployRaw(prm);
+        vm.expectRevert(); v.stageHeaders(hdrData, sigBlob, lastPub[12], lastPub[7]);
     }
 }

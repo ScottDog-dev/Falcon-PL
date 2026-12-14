@@ -50,12 +50,17 @@ __ZFWD__
     uint256 public immutable mwInner;
     /// slice 13 (D1b): staged signature data, keyed by keccak(seed H0, ch0, Z); terms = [h(ch0), c(ch0), bound] per signature, ch0^512 + 1, Z^512
     mapping(bytes32 => bool) public sigStaged;
-    mapping(bytes32 => uint256[]) internal sigT;
+    mapping(bytes32 => bytes32) public sigTH; // staged key => keccak(signature terms); the terms ride in stageInner calldata
     /// slice 15 (exp 1): staged inner OOD values. Keyed by the outer transcript hash after rootComp; holds the copy-binding sums
     /// A = sum alpha_i / (z - x_i) and B = sum alpha_i innerOod_i / (z - x_i), so each chunk's binding term is A0(z) A - B.
     mapping(bytes32 => bool) public innerStaged;
     mapping(bytes32 => uint256[2]) internal innerAB;
     event SigsStaged(bytes32 indexed key, uint256 seed, uint256 nSigs);
+    /// round 3: committee key hashes keccak(h as 512 x u16 BE), members v1..v6; and the headers bound to each staged key
+    bytes32 internal immutable com0; bytes32 internal immutable com1; bytes32 internal immutable com2;
+    bytes32 internal immutable com3; bytes32 internal immutable com4; bytes32 internal immutable com5;
+    mapping(bytes32 => bytes32) public headersOf; // staged key => keccak(header statements)
+    event HeadersStaged(bytes32 indexed key, bytes32 headersHash, bytes headers);
     uint256 public immutable nFolds;
     uint256 public immutable finalLen;
     uint256 public immutable omegaN;
@@ -99,7 +104,8 @@ __ZFWD__
     event Accepted(bytes32 session);
     event ChunkVerified(bytes32 session, uint256 k0, uint256 k1);
 
-    constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC) {
+    constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC, bytes32[6] memory _com) {
+        com0 = _com[0]; com1 = _com[1]; com2 = _com[2]; com3 = _com[3]; com4 = _com[4]; com5 = _com[5];
         require(_logT >= 8 && _perA.code.length == 12289 && _perB.code.length == 12289, "per");
         perA = _perA; perB = _perB; rootPre = _rootPre;
         awInner = (_logC >> 8) & 0xffff; powInner = (_logC >> 24) & 0xff; nqInner = (_logC >> 32) & 0xffff; mwInner = (_logC >> 48) & 0xffff; _logC = _logC & 0xff;
@@ -109,9 +115,10 @@ __ZFWD__
         require(_logT >= 6 && _logT <= 28 && _logBlowup >= 1 && _logBlowup <= 8 && _nQueries <= 255, "params");
         logT = _logT; logBlowup = _logBlowup; logN = _logT + _logBlowup; nQueries = _nQueries; powBits = _powBits;
         uint256 t = 1 << _logT; uint256 l = 0;
-        while ((t >> (LOG_FOLD * (l + 1))) >= MIN_FINAL) l++;
+        // round 3 (fold 2 then 8): layer 0 folds by 2 (leaf = y, -y), then nFolds FRI layers fold by 8 over t/2
+        while (((t >> 1) >> (LOG_FOLD * (l + 1))) >= MIN_FINAL) l++;
         require(l >= 1, "folds");
-        nFolds = l; finalLen = t >> (LOG_FOLD * l);
+        nFolds = l; finalLen = (t >> 1) >> (LOG_FOLD * l);
         omegaN = _expmod(G, (P - 1) >> (_logT + _logBlowup));
         uint256 wt = _expmod(G, (P - 1) >> _logT);
         omegaT = wt; gLast = _expmod(wt, P - 2);
@@ -133,7 +140,7 @@ __ZFWD__
         h = _transcript(p, c);
         require(p.k0 < p.k1 && p.k1 <= nQueries, "range");
         uint256[] memory idx = new uint256[](p.k1 - p.k0);
-        uint256 cmask = (1 << (logN - LOG_FOLD)) - 1;
+        uint256 cmask = (1 << (logN - 1)) - 1;
         for (uint256 k = p.k0; k < p.k1; k++) idx[k - p.k0] = uint256(keccak256(abi.encodePacked(h, k))) & cmask;
         idx = _sortUnique(idx);
         _queries(p, c, idx);
@@ -156,26 +163,28 @@ __ZFWD__
 
     function accepted(bytes32 session) external view returns (bool) { return doneMask[session] == (1 << nQueries) - 1; }
 
-    /// slice 13 (D1b): one staged transaction with the signature bytes (the inner h0 preimage tail, 2,056 B per signature).
-    /// Recomputes the inner seed H0 = keccak(preimage) mod 2^251 and the public-signature terms at ch0, plus Z^512.
-    /// Every chunk then requires keccak(pub[4], pub[12], pub[7]) to be staged, so H0 is tied to these exact signatures.
-    function stageSigs(bytes calldata s, uint256 ch0, uint256 z) external returns (bytes32 key) {
+    /// round 3 (header binding, replaces stageSigs): one staged transaction per proof with the N header statements (76 B each)
+    /// and, per signature, member index | nonce | h. The contract recomputes c = HashToPoint(nonce || "fpl-falcon-qc-v2" || header)
+    /// with SHAKE256 on chain (StarkW2Hdr), checks every h against the committee, rebuilds the inner public bytes (h | c | bound),
+    /// and derives the inner seed H0 from them. A proof therefore only verifies for signatures over exactly these headers.
+    function stageHeaders(bytes calldata hdrs, bytes calldata sb, uint256 ch0, uint256 z) external returns (bytes32 key) {
         require(ch0 < P && z < P, "sig ch");
+        bytes memory s = StarkW2Hdr.build(hdrs, sb, [com0, com1, com2, com3, com4, com5]);
         (uint256 seed, uint256[] memory d) = StarkW2Sig.terms(s, ch0, z, lbInner, nqInner, powInner);
         key = keccak256(abi.encodePacked(seed, ch0, z));
-        sigStaged[key] = true; sigT[key] = d;
-        emit SigsStaged(key, seed, s.length / 2056);
+        sigStaged[key] = true; sigTH[key] = keccak256(abi.encodePacked(d)); bytes32 hh = keccak256(hdrs); headersOf[key] = hh;
+        emit HeadersStaged(key, hh, hdrs);
     }
-    function sigTerm(bytes32 key, uint256 i) external view returns (uint256) { return sigT[key][i]; }
 
     /// slice 15 (exp 1): one staged transaction per proof with the inner OOD values (oz | hz | ogz). Runs the inner AIR check (D2)
     /// once and stores the D3 copy-binding sums for this proof's outer transcript (pub, innerFin, rootTrace, rootComp).
-    function stageInner(uint256[15] calldata pub, uint256[] calldata innerFin, bytes32 rootTrace, bytes32 rootComp, uint256[] calldata v) external returns (bytes32 hk) {
+    function stageInner(uint256[15] calldata pub, uint256[] calldata innerFin, bytes32 rootTrace, bytes32 rootComp, uint256[] calldata v, uint256[] calldata d) external returns (bytes32 hk) {
         bytes32 sk = keccak256(abi.encodePacked(pub[4], pub[12], pub[7]));
         require(sigStaged[sk], "sigs");
+        require(keccak256(abi.encodePacked(d)) == sigTH[sk], "sig terms");
         require(v.length == 2 * (mwInner + awInner) + 2, "inner ood len");
         for (uint256 i = 0; i < v.length; i++) require(v[i] < P, "inner ood range");
-        require(StarkW2Inner.check(v, pub[7], pub[12], pub[13], pub[14], sigT[sk], mwInner, awInner), "inner ood");
+        require(StarkW2Inner.check(v, pub[7], pub[12], pub[13], pub[14], d, mwInner, awInner), "inner ood");
         bytes32 h0 = keccak256(abi.encodePacked(logT, pub, innerFin, rootPre, rootTrace));
         hk = keccak256(abi.encodePacked(h0, rootComp));
         uint256 z = uint256(keccak256(abi.encodePacked(hk, uint256(100)))) & MASK;
@@ -185,10 +194,10 @@ __ZFWD__
 
     function _transcript(Proof calldata p, Ch memory c) internal view returns (bytes32 h) {
         uint256 L = nFolds;
-        require(p.friRoots.length == L - 1 && p.finalCoeffs.length == finalLen, "shape");
+        require(p.friRoots.length == L && p.finalCoeffs.length == finalLen, "shape");
         for (uint256 i = 0; i < 15; i++) require(p.pub[i] < P, "pub");
         for (uint256 i = 0; i < 69; i++) require(p.ood[i] < P, "ood range");
-        c.betas = new uint256[](L);
+        c.betas = new uint256[](L + 1);
         require(p.innerFin.length >= 1 && p.innerFin.length <= 127, "fin len");
         for (uint256 i = 0; i < p.innerFin.length; i++) require(p.innerFin[i] < P, "fin");
         c.rho = uint256(keccak256(abi.encodePacked(p.pub, p.innerFin))) & MASK;
@@ -206,7 +215,7 @@ __ZFWD__
         h = keccak256(abi.encodePacked(h, p.ood));
         for (uint256 k = 0; k < 69; k++) c.gamma[k] = uint256(keccak256(abi.encodePacked(h, k))) & MASK;
         c.betas[0] = uint256(keccak256(abi.encodePacked(h, uint256(200)))) & MASK;
-        for (uint256 i = 1; i < L; i++) { h = keccak256(abi.encodePacked(h, p.friRoots[i - 1])); c.betas[i] = uint256(h) & MASK; }
+        for (uint256 i = 1; i <= L; i++) { h = keccak256(abi.encodePacked(h, p.friRoots[i - 1])); c.betas[i] = uint256(h) & MASK; }
         h = keccak256(abi.encodePacked(h, p.finalCoeffs));
         h = keccak256(abi.encodePacked(h, p.nonce));
         require(powBits == 0 || uint256(h) >> (256 - powBits) == 0, "pow");
@@ -344,30 +353,29 @@ __ZFWD__
 
     function _queries(Proof calldata p, Ch memory c, uint256[] memory idx) internal view {
         uint256 n = idx.length;
-        uint256 d0 = logN - LOG_FOLD;
-        require(p.traceVals.length == n * 128 && p.preVals.length == n * 120 && p.compVals.length == n * 32, "len0");
+        uint256 d0 = logN - 1;
+        require(p.traceVals.length == n * 32 && p.preVals.length == n * 30 && p.compVals.length == n * 8, "len0");
         bytes32[] memory hs = new bytes32[](n);
-        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.traceVals, i * 128, 128);
+        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.traceVals, i * 32, 32);
         (bytes32 r, uint256 used) = _multi(_copy(idx), hs, p.traceNodes, 0, d0);
         require(r == p.rootTrace && used == p.traceNodes.length, "merkle trace");
-        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.preVals, i * 120, 120);
+        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.preVals, i * 30, 30);
         (r, used) = _multi(_copy(idx), hs, p.preNodes, 0, d0);
         require(r == rootPre && used == p.preNodes.length, "merkle pre");
-        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.compVals, i * 32, 32);
+        for (uint256 i = 0; i < n; i++) hs[i] = _leafHash(p.compVals, i * 8, 8);
         (r, used) = _multi(_copy(idx), hs, p.compNodes, 0, d0);
         require(r == p.rootComp && used == p.compNodes.length, "merkle comp");
         _fri(p, c, idx, _layer0(p, c, idx));
     }
 
-    /// DEEP + first fold for every unique query, with ONE batched inversion for the whole transaction.
+    /// round 3: DEEP + layer-0 fold by 2 for every unique query (leaf = y, -y), with ONE batched inversion for the whole
+    /// transaction: 12 DEEP denominators per query plus y itself (for beta0 / y).
     function _layer0(Proof calldata p, Ch memory c, uint256[] memory idx) internal view returns (uint256[] memory g) {
         uint256 n = idx.length;
         g = new uint256[](n);
-        uint256[] memory den = new uint256[](48 * n);
-        uint256[] memory ys = new uint256[](n);
-        uint256 nn = 1 << logN;
+        uint256 m = 13 * n;
+        uint256[] memory den = new uint256[](m);
         uint256 wN = omegaN;
-        uint256[8] memory zf = [Z0, Z1, Z2, Z3, Z4, Z5, Z6, Z7];
         uint256 z = c.z; uint256 gz = c.gz; uint256 z8 = c.z8; uint256 z16 = c.z16; uint256 z24 = c.z24; uint256 z32 = c.z32;
         assembly ("memory-safe") {
             let dp := add(den, 32)
@@ -376,21 +384,20 @@ __ZFWD__
                 // y = SHIFT * wN^j
                 let y := SHIFT
                 { let b := wN let e := j for {} gt(e, 0) { e := shr(1, e) } { if and(e, 1) { y := mulmod(y, b, P) } b := mulmod(b, b, P) } }
-                mstore(add(ys, shl(5, add(i, 1))), y)
-                for { let t := 0 } lt(t, 8) { t := add(t, 1) } {
-                    let x := mulmod(y, mload(add(zf, shl(5, t))), P)
-                    let o := add(dp, shl(5, add(mul(i, 48), mul(t, 6))))
+                let o := add(dp, mul(i, 416))
+                let x := y
+                for { let t := 0 } lt(t, 2) { t := add(t, 1) } {
                     mstore(o, addmod(x, sub(P, z), P))
                     mstore(add(o, 32), addmod(x, sub(P, gz), P))
                     mstore(add(o, 64), addmod(x, sub(P, z8), P))
                     mstore(add(o, 96), addmod(x, sub(P, z16), P))
                     mstore(add(o, 128), addmod(x, sub(P, z24), P))
                     mstore(add(o, 160), addmod(x, sub(P, z32), P))
+                    o := add(o, 192) x := sub(P, y)
                 }
+                mstore(o, y)
             }
         }
-        // batched inversion (Montgomery trick) over all 16n denominators: one modexp per transaction
-        uint256 m = 48 * n;
         uint256[] memory pre = new uint256[](m);
         uint256 acc = 1;
         assembly ("memory-safe") {
@@ -407,26 +414,26 @@ __ZFWD__
                 inv := mulmod(inv, di, P)
             }
         }
+        uint256 b0 = c.betas[0];
         for (uint256 i = 0; i < n; i++) {
-            uint256[8] memory dv = _deepVals(p, c, i, den);
-            uint256 j = idx[i];
-            uint256 yinv = mulmod(SHIFT_INV, _powSmall(wN, (nn - j) & (nn - 1)), P);
-            g[i] = _foldMem(dv, mulmod(c.betas[0], yinv, P));
+            uint256[2] memory dv = _deepVals(p, c, i, den);
+            // fold by 2: (f(y) + f(-y)) / 2 + beta0 / y * (f(y) - f(-y)) / 2
+            g[i] = mulmod(addmod(addmod(dv[0], dv[1], P), mulmod(mulmod(b0, den[13 * i + 12], P), _sb(dv[0], dv[1]), P), P), INV2, P);
         }
     }
 
-    /// slice 15 (exp 4): one assembly block per query (all 8 coset points): sum gamma*(col - ood) over the 23 base columns at z
+    /// slice 15 (exp 4), round 3: one assembly block per query (both points y, -y): sum gamma*(col - ood) over the 23 base columns at z
     /// and g*z, the 4 composition columns, and the slice 10 extension columns, divided by the batched-inverse denominators.
-    function _deepVals(Proof calldata p, Ch memory c, uint256 i, uint256[] memory den) internal pure returns (uint256[8] memory dv) {
-        uint256 tb = i * 128; uint256 pb = i * 120; uint256 cb = i * 32; uint256 db = i * 48;
-        require(tb + 128 <= p.traceVals.length && pb + 120 <= p.preVals.length && cb + 32 <= p.compVals.length && db + 48 <= den.length, "dv");
+    function _deepVals(Proof calldata p, Ch memory c, uint256 i, uint256[] memory den) internal pure returns (uint256[2] memory dv) {
+        uint256 tb = i * 32; uint256 pb = i * 30; uint256 cb = i * 8; uint256 db = i * 13;
+        require(tb + 32 <= p.traceVals.length && pb + 30 <= p.preVals.length && cb + 8 <= p.compVals.length && db + 13 <= den.length, "dv");
         uint256[69] memory gm = c.gamma; uint256[69] calldata od = p.ood;
         uint256[] calldata tv = p.traceVals; uint256[] calldata pv = p.preVals; uint256[] calldata cv = p.compVals;
         assembly ("memory-safe") {
             function term(m, o, k, x) -> y { y := mulmod(mload(add(m, shl(5, k))), addmod(x, sub(P, calldataload(add(o, shl(5, k)))), P), P) }
             let tp := add(tv.offset, shl(5, tb)) let pp := add(pv.offset, shl(5, pb)) let cp := add(cv.offset, shl(5, cb))
             let dp := add(add(den, 32), shl(5, db))
-            for { let t := 0 } lt(t, 8) { t := add(t, 1) } {
+            for { let t := 0 } lt(t, 2) { t := add(t, 1) } {
                 let u := 0 let v := 0
                 for { let k := 0 } lt(k, 11) { k := add(k, 1) } {
                     let x := calldataload(add(tp, shl(5, k)))
@@ -460,10 +467,11 @@ __ZFWD__
     /// FRI layers 1..L-1. Calldata packing: for each opened leaf, values the verifier already knows (the folded
     /// value from the previous layer at each queried position) are NOT sent; they are inserted before hashing.
     function _fri(Proof calldata p, Ch memory c, uint256[] memory idx, uint256[] memory g) internal view {
-        uint256 s = _pow8(SHIFT); uint256 sinv = _pow8(SHIFT_INV); uint256 w = _pow8(omegaN);
-        uint256 lg = logN - LOG_FOLD;
+        // round 3: the FRI layers start on the squared domain left by the layer-0 2-fold
+        uint256 s = mulmod(SHIFT, SHIFT, P); uint256 sinv = mulmod(SHIFT_INV, SHIFT_INV, P); uint256 w = mulmod(omegaN, omegaN, P);
+        uint256 lg = logN - 1;
         uint256 fv = 0; uint256 fn = 0;
-        for (uint256 i = 1; i < nFolds; i++) {
+        for (uint256 i = 1; i <= nFolds; i++) {
             uint256 depth = lg - LOG_FOLD;
             (uint256[] memory u, uint256[] memory vals, uint256 fv2) = _friFill(p.friVals, idx, g, depth, fv);
             fv = fv2; uint256 m = u.length;
@@ -790,23 +798,42 @@ library StarkW2Sig {
     uint256 internal constant P = 0x800000000000011000000000000000000000000000000000000000000000001;
     uint256 internal constant MASK = (1 << 251) - 1;
     uint256 internal constant SIGB = 2056; // 512 x u16 h, 512 x u16 c, i64 bound (big-endian)
-    function _horner(bytes calldata s, uint256 off, uint256 r) private pure returns (uint256 acc) {
+    function _horner(bytes memory s, uint256 off, uint256 r) private pure returns (uint256 acc) {
         assembly ("memory-safe") {
-            let base := add(s.offset, off)
-            for { let k := 512 } gt(k, 0) { } { k := sub(k, 1)
-                acc := addmod(mulmod(acc, r, P), shr(240, calldataload(add(base, mul(k, 2)))), P) }
+            let base := add(add(s, 32), off)
+            for { let j := 32 } gt(j, 0) { } { j := sub(j, 1)
+                let w := mload(add(base, shl(5, j)))
+                acc := add(mulmod(acc, r, P), and(shr(0, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(16, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(32, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(48, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(64, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(80, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(96, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(112, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(128, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(144, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(160, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(176, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(192, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(208, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(224, w), 0xffff))
+                acc := add(mulmod(acc, r, P), and(shr(240, w), 0xffff))
+            }
+            acc := mod(acc, P)
         }
     }
+
     function _p512(uint256 x) private pure returns (uint256) { for (uint256 i = 0; i < 9; i++) x = mulmod(x, x, P); return x; }
-    function terms(bytes calldata s, uint256 r, uint256 z, uint256 lbI, uint256 nqI, uint256 powI) public pure returns (uint256 seed, uint256[] memory d) {
+    function terms(bytes memory s, uint256 r, uint256 z, uint256 lbI, uint256 nqI, uint256 powI) public pure returns (uint256 seed, uint256[] memory d) {
         uint256 n = s.length / SIGB;
-        require(n > 0 && n <= 8 && s.length == n * SIGB, "sig len");
+        require(n > 0 && n <= 8 && s.length == n * SIGB, "sig len"); // 4 signatures per header, up to 2 headers
         seed = uint256(keccak256(abi.encodePacked("fpl-m3-ring", "logup", lbI, nqI, powI, s))) & MASK;
         d = new uint256[](3 * n + 2);
         for (uint256 i = 0; i < n; i++) {
             uint256 o = i * SIGB;
             d[3 * i] = _horner(s, o, r); d[3 * i + 1] = _horner(s, o + 1024, r);
-            uint256 b; assembly ("memory-safe") { b := shr(192, calldataload(add(s.offset, add(o, 2048)))) }
+            uint256 b; assembly ("memory-safe") { b := shr(192, mload(add(add(s, 32), add(o, 2048)))) }
             require(b < (1 << 63), "sig bound"); d[3 * i + 2] = b;
         }
         d[3 * n] = addmod(_p512(r), 1, P); d[3 * n + 1] = _p512(z);
@@ -847,15 +874,29 @@ library StarkW2Inner {
     /// D3 sums for the staged inner OOD values: A = sum alpha_(k0+i) / (z - x_i), B = sum alpha_(k0+i) v_i / (z - x_i), where
     /// x_i = omega^(128 (3 + i)) is the row-0 cell of transcript block 3 + i that absorbs v_i (A0). One batch inversion.
     function oodAB(uint256[] calldata v, uint256 z, uint256 wt, bytes32 h0, uint256 k0) public view returns (uint256 sa, uint256 sbv) {
+        // round 3: same sums, both loops in assembly (alpha_i = keccak(h0, k0 + i) & MASK through scratch memory, no per-step allocation)
         uint256 n = v.length; uint256[] memory den = new uint256[](n); uint256[] memory pre = new uint256[](n);
         uint256 st = wt; for (uint256 i = 0; i < 7; i++) st = mulmod(st, st, P);
         uint256 x = mulmod(mulmod(st, st, P), st, P); uint256 pr = 1;
-        for (uint256 i = 0; i < n; i++) { den[i] = _sb(z, x); pr = mulmod(pr, den[i], P); pre[i] = pr; x = mulmod(x, st, P); }
+        assembly ("memory-safe") {
+            let dp := add(den, 32) let pp := add(pre, 32)
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } {
+                let d := addmod(z, sub(P, x), P)
+                mstore(add(dp, shl(5, i)), d) mstore(add(pp, shl(5, i)), pr)
+                pr := mulmod(pr, d, P) x := mulmod(x, st, P)
+            }
+        }
         uint256 inv = _expmod(pr, P - 2);
-        for (uint256 j = n; j > 0; j--) { uint256 i = j - 1;
-            uint256 di = i == 0 ? inv : mulmod(inv, pre[i - 1], P); inv = mulmod(inv, den[i], P);
-            uint256 ad = mulmod(uint256(keccak256(abi.encodePacked(h0, k0 + i))) & MASK, di, P);
-            sa = addmod(sa, ad, P); sbv = addmod(sbv, mulmod(ad, v[i], P), P); }
+        assembly ("memory-safe") {
+            let dp := add(den, 32) let pp := add(pre, 32) let vo := v.offset
+            for { let i := n } gt(i, 0) { } { i := sub(i, 1)
+                let di := mulmod(inv, mload(add(pp, shl(5, i))), P)
+                inv := mulmod(inv, mload(add(dp, shl(5, i))), P)
+                mstore(0x00, h0) mstore(0x20, add(k0, i))
+                let ad := mulmod(and(keccak256(0x00, 0x40), MASK), di, P)
+                sa := addmod(sa, ad, P) sbv := addmod(sbv, mulmod(ad, calldataload(add(vo, shl(5, i))), P), P)
+            }
+        }
     }
     /// group accumulator: A[2g] = sum, A[2g+1] = alpha power (each group starts at alpha^0; combined with offsets at the end)
     function _ad(uint256[8] memory A, uint256 g, uint256 v, uint256 al) private pure {
@@ -909,5 +950,200 @@ library StarkW2Inner {
         cz = addmod(cz, mulmod(off, mulmod(A[4], _expmod(_sb(z, 1), P - 2), P), P), P); off = mulmod(off, A[5], P);
         cz = addmod(cz, mulmod(off, mulmod(A[6], _expmod(_sb(z, gl), P - 2), P), P), P);
         return cz == addmod(o[nc], mulmod(z512, o[nc + 1], P), P);
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/// round 3 (header binding): Falcon-512 HashToPoint on chain. For each header (4 signatures), SHAKE256(nonce || msg) runs as
+/// four Keccak-f[1600] instances in parallel (one 64-bit lane of each instance per 256-bit word), and c is sampled exactly
+/// as Falcon's hash_to_point (16-bit big-endian samples, accept w < 61445, c_i = w mod 12289) until 512 coefficients.
+/// build() returns the inner public bytes per signature: h (512 x u16 BE) | c (512 x u16 BE) | bound (i64 BE), after checking
+/// that every h belongs to the committee (keccak(h) = committee[idx], 4 strictly increasing members per header).
+library StarkW2Hdr {
+    uint256 internal constant SB = 1065; // staged signature: member index (1) | nonce (40) | h (1024)
+    uint256 internal constant HB = 76;   // header statement after the 16-byte prefix: height u64 | parent | hash | network u32
+    uint256 internal constant L2 = 34034726;
+    function build(bytes calldata hdrs, bytes calldata sb, bytes32[6] memory com) public pure returns (bytes memory s) {
+        uint256 nh = hdrs.length / HB;
+        require(nh > 0 && nh <= 2 && hdrs.length == nh * HB && sb.length == 4 * nh * SB, "hdr len");
+        s = new bytes(4 * nh * 2056);
+        uint256[] memory st = new uint256[](25); uint256[] memory tt = new uint256[](25); uint256[] memory rct = new uint256[](24);
+        bytes memory blk = new bytes(192); uint256[] memory dtmp = new uint256[](5);
+        assembly ("memory-safe") {
+            let rc := add(rct, 32)
+            mstore(add(rc, 0), 0x1000000000000000100000000000000010000000000000001)
+            mstore(add(rc, 32), 0x8082000000000000808200000000000080820000000000008082)
+            mstore(add(rc, 64), 0x800000000000808a800000000000808a800000000000808a800000000000808a)
+            mstore(add(rc, 96), 0x8000000080008000800000008000800080000000800080008000000080008000)
+            mstore(add(rc, 128), 0x808b000000000000808b000000000000808b000000000000808b)
+            mstore(add(rc, 160), 0x80000001000000008000000100000000800000010000000080000001)
+            mstore(add(rc, 192), 0x8000000080008081800000008000808180000000800080818000000080008081)
+            mstore(add(rc, 224), 0x8000000000008009800000000000800980000000000080098000000000008009)
+            mstore(add(rc, 256), 0x8a000000000000008a000000000000008a000000000000008a)
+            mstore(add(rc, 288), 0x88000000000000008800000000000000880000000000000088)
+            mstore(add(rc, 320), 0x80008009000000008000800900000000800080090000000080008009)
+            mstore(add(rc, 352), 0x8000000a000000008000000a000000008000000a000000008000000a)
+            mstore(add(rc, 384), 0x8000808b000000008000808b000000008000808b000000008000808b)
+            mstore(add(rc, 416), 0x800000000000008b800000000000008b800000000000008b800000000000008b)
+            mstore(add(rc, 448), 0x8000000000008089800000000000808980000000000080898000000000008089)
+            mstore(add(rc, 480), 0x8000000000008003800000000000800380000000000080038000000000008003)
+            mstore(add(rc, 512), 0x8000000000008002800000000000800280000000000080028000000000008002)
+            mstore(add(rc, 544), 0x8000000000000080800000000000008080000000000000808000000000000080)
+            mstore(add(rc, 576), 0x800a000000000000800a000000000000800a000000000000800a)
+            mstore(add(rc, 608), 0x800000008000000a800000008000000a800000008000000a800000008000000a)
+            mstore(add(rc, 640), 0x8000000080008081800000008000808180000000800080818000000080008081)
+            mstore(add(rc, 672), 0x8000000000008080800000000000808080000000000080808000000000008080)
+            mstore(add(rc, 704), 0x80000001000000008000000100000000800000010000000080000001)
+            mstore(add(rc, 736), 0x8000000080008008800000008000800880000000800080088000000080008008)
+            function kf(a, t, rcp, dp) {
+                for { let r := 0 } lt(r, 24) { r := add(r, 1) } {
+                    {
+                    let c0 := xor(xor(xor(xor(mload(add(a, 0)), mload(add(a, 160))), mload(add(a, 320))), mload(add(a, 480))), mload(add(a, 640)))
+                    let c1 := xor(xor(xor(xor(mload(add(a, 32)), mload(add(a, 192))), mload(add(a, 352))), mload(add(a, 512))), mload(add(a, 672)))
+                    let c2 := xor(xor(xor(xor(mload(add(a, 64)), mload(add(a, 224))), mload(add(a, 384))), mload(add(a, 544))), mload(add(a, 704)))
+                    let c3 := xor(xor(xor(xor(mload(add(a, 96)), mload(add(a, 256))), mload(add(a, 416))), mload(add(a, 576))), mload(add(a, 736)))
+                    let c4 := xor(xor(xor(xor(mload(add(a, 128)), mload(add(a, 288))), mload(add(a, 448))), mload(add(a, 608))), mload(add(a, 768)))
+                    mstore(add(dp, 0), xor(c4, or(and(shl(1, c1), 0xfffffffffffffffefffffffffffffffefffffffffffffffefffffffffffffffe), and(shr(63, c1), 0x1000000000000000100000000000000010000000000000001))))
+                    mstore(add(dp, 32), xor(c0, or(and(shl(1, c2), 0xfffffffffffffffefffffffffffffffefffffffffffffffefffffffffffffffe), and(shr(63, c2), 0x1000000000000000100000000000000010000000000000001))))
+                    mstore(add(dp, 64), xor(c1, or(and(shl(1, c3), 0xfffffffffffffffefffffffffffffffefffffffffffffffefffffffffffffffe), and(shr(63, c3), 0x1000000000000000100000000000000010000000000000001))))
+                    mstore(add(dp, 96), xor(c2, or(and(shl(1, c4), 0xfffffffffffffffefffffffffffffffefffffffffffffffefffffffffffffffe), and(shr(63, c4), 0x1000000000000000100000000000000010000000000000001))))
+                    mstore(add(dp, 128), xor(c3, or(and(shl(1, c0), 0xfffffffffffffffefffffffffffffffefffffffffffffffefffffffffffffffe), and(shr(63, c0), 0x1000000000000000100000000000000010000000000000001))))
+                    }
+                    {
+                        let b0 := xor(mload(add(a, 0)), mload(add(dp, 0)))
+                        let b1 := or(and(shl(44, xor(mload(add(a, 192)), mload(add(dp, 32)))), 0xfffff00000000000fffff00000000000fffff00000000000fffff00000000000), and(shr(20, xor(mload(add(a, 192)), mload(add(dp, 32)))), 0xfffffffffff00000fffffffffff00000fffffffffff00000fffffffffff))
+                        let b2 := or(and(shl(43, xor(mload(add(a, 384)), mload(add(dp, 64)))), 0xfffff80000000000fffff80000000000fffff80000000000fffff80000000000), and(shr(21, xor(mload(add(a, 384)), mload(add(dp, 64)))), 0x7ffffffffff000007ffffffffff000007ffffffffff000007ffffffffff))
+                        let b3 := or(and(shl(21, xor(mload(add(a, 576)), mload(add(dp, 96)))), 0xffffffffffe00000ffffffffffe00000ffffffffffe00000ffffffffffe00000), and(shr(43, xor(mload(add(a, 576)), mload(add(dp, 96)))), 0x1fffff00000000001fffff00000000001fffff00000000001fffff))
+                        let b4 := or(and(shl(14, xor(mload(add(a, 768)), mload(add(dp, 128)))), 0xffffffffffffc000ffffffffffffc000ffffffffffffc000ffffffffffffc000), and(shr(50, xor(mload(add(a, 768)), mload(add(dp, 128)))), 0x3fff0000000000003fff0000000000003fff0000000000003fff))
+                        mstore(add(t, 0), xor(b0, and(not(b1), b2)))
+                        mstore(add(t, 32), xor(b1, and(not(b2), b3)))
+                        mstore(add(t, 64), xor(b2, and(not(b3), b4)))
+                        mstore(add(t, 96), xor(b3, and(not(b4), b0)))
+                        mstore(add(t, 128), xor(b4, and(not(b0), b1)))
+                    }
+                    {
+                        let b0 := or(and(shl(28, xor(mload(add(a, 96)), mload(add(dp, 96)))), 0xfffffffff0000000fffffffff0000000fffffffff0000000fffffffff0000000), and(shr(36, xor(mload(add(a, 96)), mload(add(dp, 96)))), 0xfffffff000000000fffffff000000000fffffff000000000fffffff))
+                        let b1 := or(and(shl(20, xor(mload(add(a, 288)), mload(add(dp, 128)))), 0xfffffffffff00000fffffffffff00000fffffffffff00000fffffffffff00000), and(shr(44, xor(mload(add(a, 288)), mload(add(dp, 128)))), 0xfffff00000000000fffff00000000000fffff00000000000fffff))
+                        let b2 := or(and(shl(3, xor(mload(add(a, 320)), mload(add(dp, 0)))), 0xfffffffffffffff8fffffffffffffff8fffffffffffffff8fffffffffffffff8), and(shr(61, xor(mload(add(a, 320)), mload(add(dp, 0)))), 0x7000000000000000700000000000000070000000000000007))
+                        let b3 := or(and(shl(45, xor(mload(add(a, 512)), mload(add(dp, 32)))), 0xffffe00000000000ffffe00000000000ffffe00000000000ffffe00000000000), and(shr(19, xor(mload(add(a, 512)), mload(add(dp, 32)))), 0x1fffffffffff00001fffffffffff00001fffffffffff00001fffffffffff))
+                        let b4 := or(and(shl(61, xor(mload(add(a, 704)), mload(add(dp, 64)))), 0xe000000000000000e000000000000000e000000000000000e000000000000000), and(shr(3, xor(mload(add(a, 704)), mload(add(dp, 64)))), 0x1fffffffffffffff1fffffffffffffff1fffffffffffffff1fffffffffffffff))
+                        mstore(add(t, 160), xor(b0, and(not(b1), b2)))
+                        mstore(add(t, 192), xor(b1, and(not(b2), b3)))
+                        mstore(add(t, 224), xor(b2, and(not(b3), b4)))
+                        mstore(add(t, 256), xor(b3, and(not(b4), b0)))
+                        mstore(add(t, 288), xor(b4, and(not(b0), b1)))
+                    }
+                    {
+                        let b0 := or(and(shl(1, xor(mload(add(a, 32)), mload(add(dp, 32)))), 0xfffffffffffffffefffffffffffffffefffffffffffffffefffffffffffffffe), and(shr(63, xor(mload(add(a, 32)), mload(add(dp, 32)))), 0x1000000000000000100000000000000010000000000000001))
+                        let b1 := or(and(shl(6, xor(mload(add(a, 224)), mload(add(dp, 64)))), 0xffffffffffffffc0ffffffffffffffc0ffffffffffffffc0ffffffffffffffc0), and(shr(58, xor(mload(add(a, 224)), mload(add(dp, 64)))), 0x3f000000000000003f000000000000003f000000000000003f))
+                        let b2 := or(and(shl(25, xor(mload(add(a, 416)), mload(add(dp, 96)))), 0xfffffffffe000000fffffffffe000000fffffffffe000000fffffffffe000000), and(shr(39, xor(mload(add(a, 416)), mload(add(dp, 96)))), 0x1ffffff0000000001ffffff0000000001ffffff0000000001ffffff))
+                        let b3 := or(and(shl(8, xor(mload(add(a, 608)), mload(add(dp, 128)))), 0xffffffffffffff00ffffffffffffff00ffffffffffffff00ffffffffffffff00), and(shr(56, xor(mload(add(a, 608)), mload(add(dp, 128)))), 0xff00000000000000ff00000000000000ff00000000000000ff))
+                        let b4 := or(and(shl(18, xor(mload(add(a, 640)), mload(add(dp, 0)))), 0xfffffffffffc0000fffffffffffc0000fffffffffffc0000fffffffffffc0000), and(shr(46, xor(mload(add(a, 640)), mload(add(dp, 0)))), 0x3ffff000000000003ffff000000000003ffff000000000003ffff))
+                        mstore(add(t, 320), xor(b0, and(not(b1), b2)))
+                        mstore(add(t, 352), xor(b1, and(not(b2), b3)))
+                        mstore(add(t, 384), xor(b2, and(not(b3), b4)))
+                        mstore(add(t, 416), xor(b3, and(not(b4), b0)))
+                        mstore(add(t, 448), xor(b4, and(not(b0), b1)))
+                    }
+                    {
+                        let b0 := or(and(shl(27, xor(mload(add(a, 128)), mload(add(dp, 128)))), 0xfffffffff8000000fffffffff8000000fffffffff8000000fffffffff8000000), and(shr(37, xor(mload(add(a, 128)), mload(add(dp, 128)))), 0x7ffffff0000000007ffffff0000000007ffffff0000000007ffffff))
+                        let b1 := or(and(shl(36, xor(mload(add(a, 160)), mload(add(dp, 0)))), 0xfffffff000000000fffffff000000000fffffff000000000fffffff000000000), and(shr(28, xor(mload(add(a, 160)), mload(add(dp, 0)))), 0xfffffffff0000000fffffffff0000000fffffffff0000000fffffffff))
+                        let b2 := or(and(shl(10, xor(mload(add(a, 352)), mload(add(dp, 32)))), 0xfffffffffffffc00fffffffffffffc00fffffffffffffc00fffffffffffffc00), and(shr(54, xor(mload(add(a, 352)), mload(add(dp, 32)))), 0x3ff00000000000003ff00000000000003ff00000000000003ff))
+                        let b3 := or(and(shl(15, xor(mload(add(a, 544)), mload(add(dp, 64)))), 0xffffffffffff8000ffffffffffff8000ffffffffffff8000ffffffffffff8000), and(shr(49, xor(mload(add(a, 544)), mload(add(dp, 64)))), 0x7fff0000000000007fff0000000000007fff0000000000007fff))
+                        let b4 := or(and(shl(56, xor(mload(add(a, 736)), mload(add(dp, 96)))), 0xff00000000000000ff00000000000000ff00000000000000ff00000000000000), and(shr(8, xor(mload(add(a, 736)), mload(add(dp, 96)))), 0xffffffffffffff00ffffffffffffff00ffffffffffffff00ffffffffffffff))
+                        mstore(add(t, 480), xor(b0, and(not(b1), b2)))
+                        mstore(add(t, 512), xor(b1, and(not(b2), b3)))
+                        mstore(add(t, 544), xor(b2, and(not(b3), b4)))
+                        mstore(add(t, 576), xor(b3, and(not(b4), b0)))
+                        mstore(add(t, 608), xor(b4, and(not(b0), b1)))
+                    }
+                    {
+                        let b0 := or(and(shl(62, xor(mload(add(a, 64)), mload(add(dp, 64)))), 0xc000000000000000c000000000000000c000000000000000c000000000000000), and(shr(2, xor(mload(add(a, 64)), mload(add(dp, 64)))), 0x3fffffffffffffff3fffffffffffffff3fffffffffffffff3fffffffffffffff))
+                        let b1 := or(and(shl(55, xor(mload(add(a, 256)), mload(add(dp, 96)))), 0xff80000000000000ff80000000000000ff80000000000000ff80000000000000), and(shr(9, xor(mload(add(a, 256)), mload(add(dp, 96)))), 0x7fffffffffffff007fffffffffffff007fffffffffffff007fffffffffffff))
+                        let b2 := or(and(shl(39, xor(mload(add(a, 448)), mload(add(dp, 128)))), 0xffffff8000000000ffffff8000000000ffffff8000000000ffffff8000000000), and(shr(25, xor(mload(add(a, 448)), mload(add(dp, 128)))), 0x7fffffffff0000007fffffffff0000007fffffffff0000007fffffffff))
+                        let b3 := or(and(shl(41, xor(mload(add(a, 480)), mload(add(dp, 0)))), 0xfffffe0000000000fffffe0000000000fffffe0000000000fffffe0000000000), and(shr(23, xor(mload(add(a, 480)), mload(add(dp, 0)))), 0x1ffffffffff000001ffffffffff000001ffffffffff000001ffffffffff))
+                        let b4 := or(and(shl(2, xor(mload(add(a, 672)), mload(add(dp, 32)))), 0xfffffffffffffffcfffffffffffffffcfffffffffffffffcfffffffffffffffc), and(shr(62, xor(mload(add(a, 672)), mload(add(dp, 32)))), 0x3000000000000000300000000000000030000000000000003))
+                        mstore(add(t, 640), xor(b0, and(not(b1), b2)))
+                        mstore(add(t, 672), xor(b1, and(not(b2), b3)))
+                        mstore(add(t, 704), xor(b2, and(not(b3), b4)))
+                        mstore(add(t, 736), xor(b3, and(not(b4), b0)))
+                        mstore(add(t, 768), xor(b4, and(not(b0), b1)))
+                    }
+                    mstore(t, xor(mload(t), mload(add(rcp, shl(5, r)))))
+                    let sw := a a := t t := sw
+                }
+            }
+            function rev64(v) -> u {
+                u := or(shl(8, and(v, 0x00FF00FF00FF00FF)), and(shr(8, v), 0x00FF00FF00FF00FF))
+                u := or(shl(16, and(u, 0x0000FFFF0000FFFF)), and(shr(16, u), 0x0000FFFF0000FFFF))
+                u := or(shl(32, and(u, 0x00000000FFFFFFFF)), and(shr(32, u), 0x00000000FFFFFFFF))
+            }
+            let a := add(st, 32) let t := add(tt, 32) let dpp := add(dtmp, 32) let bp := add(blk, 32) let sp := add(s, 32)
+            for { let j := 0 } lt(j, nh) { j := add(j, 1) } {
+                for { let i := 0 } lt(i, 25) { i := add(i, 1) } { mstore(add(a, shl(5, i)), 0) }
+                let prev := 0
+                for { let k := 0 } lt(k, 4) { k := add(k, 1) } {
+                    let so := add(sb.offset, mul(add(shl(2, j), k), 1065))
+                    let idx := shr(248, calldataload(so))
+                    if or(iszero(lt(idx, 6)), and(gt(k, 0), iszero(gt(idx, prev)))) { revert(0, 0) }
+                    prev := idx
+                    let o := add(sp, mul(add(shl(2, j), k), 2056))
+                    calldatacopy(o, add(so, 41), 1024)
+                    if iszero(eq(keccak256(o, 1024), mload(add(com, shl(5, idx))))) { revert(0, 0) }
+                    // absorb block: nonce (40) | "fpl-falcon-qc-v2" | 76 header bytes | 0x1F pad .. 0x80
+                    calldatacopy(bp, add(so, 1), 40)
+                    mstore(add(bp, 40), 0x66706c2d66616c636f6e2d71632d763200000000000000000000000000000000)
+                    calldatacopy(add(bp, 56), add(hdrs.offset, mul(j, 76)), 76)
+                    mstore(add(bp, 132), 0)
+                    mstore8(add(bp, 132), 0x1f) mstore8(add(bp, 135), 0x80)
+                    for { let i := 0 } lt(i, 17) { i := add(i, 1) } {
+                        let w := add(a, shl(5, i))
+                        mstore(w, or(mload(w), shl(shl(6, k), rev64(shr(192, mload(add(bp, shl(3, i))))))))
+                    }
+                }
+                // squeeze until all 4 have 512 coefficients
+                let cnt := 0 let done := 0
+                for {} lt(done, 4) {} {
+                    kf(a, t, rc, dpp)
+                    done := 0
+                    for { let k := 0 } lt(k, 4) { k := add(k, 1) } {
+                        let ck := and(shr(shl(4, k), cnt), 0xffff)
+                        let o := add(add(sp, mul(add(shl(2, j), k), 2056)), 1024)
+                        for { let i := 0 } and(lt(i, 17), lt(ck, 512)) { i := add(i, 1) } {
+                            let u := rev64(and(shr(shl(6, k), mload(add(a, shl(5, i)))), 0xFFFFFFFFFFFFFFFF))
+                            // 4 samples per lane, branch-free: write at ck, advance ck only on accept (w < 61445). Up to 3 samples may
+                            // land past coefficient 511, i.e. in the 8 bound bytes, which are written after the squeeze.
+                            { let w := shr(48, u) let cv := mod(w, 12289) let q := add(o, shl(1, ck))
+                              mstore8(q, shr(8, cv)) mstore8(add(q, 1), and(cv, 0xff)) ck := add(ck, lt(w, 61445)) }
+                            { let w := and(shr(32, u), 0xffff) let cv := mod(w, 12289) let q := add(o, shl(1, ck))
+                              mstore8(q, shr(8, cv)) mstore8(add(q, 1), and(cv, 0xff)) ck := add(ck, lt(w, 61445)) }
+                            { let w := and(shr(16, u), 0xffff) let cv := mod(w, 12289) let q := add(o, shl(1, ck))
+                              mstore8(q, shr(8, cv)) mstore8(add(q, 1), and(cv, 0xff)) ck := add(ck, lt(w, 61445)) }
+                            { let w := and(shr(0, u), 0xffff) let cv := mod(w, 12289) let q := add(o, shl(1, ck))
+                              mstore8(q, shr(8, cv)) mstore8(add(q, 1), and(cv, 0xff)) ck := add(ck, lt(w, 61445)) }
+                            if gt(ck, 512) { ck := 512 }
+                        }
+                        cnt := or(and(cnt, not(shl(shl(4, k), 0xffff))), shl(shl(4, k), ck))
+                        if eq(ck, 512) { done := add(done, 1) }
+                    }
+                }
+                for { let k := 0 } lt(k, 4) { k := add(k, 1) } {
+                    let o := add(sp, mul(add(shl(2, j), k), 2056))
+                    mstore(add(o, 2048), or(shl(192, L2), and(mload(add(o, 2048)), 0xffffffffffffffffffffffffffffffffffffffffffffffff)))
+                }
+            }
+        }
     }
 }

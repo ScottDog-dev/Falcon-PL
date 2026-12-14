@@ -258,17 +258,30 @@ fn check(air: &dyn Air) -> usize { let m = air.main(); let ch = [fh(&kc(&[b"t"])
         if i == 0 { bad += g[2].iter().filter(|v| **v != z).count(); } if i == NN - 1 { bad += g[3].iter().filter(|v| **v != z).count(); } } bad }
 fn jstr(s: &str, k: &str) -> String { let i = s.find(&format!("\"{k}\"")).unwrap() + k.len() + 2; let r = &s[i..]; let r = r.trim_start_matches(|c: char| c == ':' || c == ' ' || c == '"'); r.chars().take_while(|c| c.is_ascii_alphanumeric()).collect() }
 fn hexd(s: &str) -> Vec<u8> { let s = s.trim_start_matches("0x"); (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect() }
-fn load() -> (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>) { let r = "/root/bridge-test/eth/real"; let rd = |p: String| std::fs::read_to_string(p).unwrap(); let h = rd(format!("{r}/header.json"));
+fn load() -> (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>) { load_dir("/root/bridge-test/eth/real") }
+fn load_dir(r: &str) -> (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>) { let rd = |p: String| std::fs::read_to_string(p).unwrap(); let h = rd(format!("{r}/header.json"));
     let mut msg = b"fpl-falcon-qc-v2".to_vec(); msg.extend_from_slice(&jstr(&h, "height").parse::<u64>().unwrap().to_be_bytes()); msg.extend(hexd(&jstr(&h, "parent"))); msg.extend(hexd(&jstr(&h, "hash")));
     msg.extend_from_slice(&(jstr(&h, "network").parse::<u32>().unwrap()).to_be_bytes()); assert_eq!(msg.len(), 92);
     let v = [(1, "v2"), (2, "v3"), (4, "v5"), (5, "v6")].iter().map(|(k, s)| (hexd(&jstr(&rd(format!("{r}/committee/{s}.pub.json")), "pk_hex")), hexd(&jstr(&rd(format!("{r}/sigs-{k}/{s}.json")), "sig_hex")))).collect(); (msg, v) }
+/// round 3 (header binding): the 6 committee public keys of a header directory (public halves only)
+fn load_committee(r: &str) -> Vec<Vec<u8>> { (1..=6).map(|i| hexd(&jstr(&std::fs::read_to_string(format!("{r}/committee/v{i}.pub.json")).unwrap(), "pk_hex"))).collect() }
+fn h_bytes(pk: &[u8]) -> Vec<u8> { falcon::decode_pk(pk).unwrap().iter().flat_map(|&x| (x as u16).to_be_bytes()).collect() }
 fn to_sig(pk: &[u8], sig: &[u8], msg: &[u8]) -> Sig { let h = falcon::decode_pk(pk).unwrap(); let (nonce, s2) = falcon::decode_sig(sig).unwrap(); let (c, _) = falcon::hash_to_point_ct(&nonce, msg); let s1 = falcon::recover_s1(&c, &s2, &h);
     Sig { h: h.iter().map(|&x| x as i64).collect(), c: c.iter().map(|&x| x as i64).collect(), s1: s1.iter().map(|&x| x as i64).collect(), s2: s2.iter().map(|&x| x as i64).collect(), bound: L2 } }
 fn mk(kind: &str, s: Vec<Sig>) -> Box<dyn Air> { if kind == "bits" { Box::new(BitAir { s }) } else { Box::new(LookupAir { s }) } }
 fn main() {
     init_r2(); unsafe { POSEIDON = std::env::var("FPL_HASH").map(|v| v == "poseidon").unwrap_or(false); } let args: Vec<String> = std::env::args().collect(); let (msg, v) = load(); let sigs0: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
     // batching experiment (round 2): FPL_DUP=k proves k copies of the 4-of-6 signature set (a stand-in for k headers; only one real header exists)
-    let dup: usize = std::env::var("FPL_DUP").ok().and_then(|x| x.parse().ok()).unwrap_or(1); let sigs: Vec<Sig> = (0..dup).flat_map(|_| sigs0.clone()).collect();
+    // round 3: FPL_HEADERS=dir1,dir2,... proves the 4-of-6 signatures of several DISTINCT headers (each over its own message).
+    // Dump lines for the contract: M = per header the 76 statement bytes after the 16-byte prefix (height|parent|hash|network),
+    // N = per signature member index (1 B) | nonce (40 B) | h as 512 x u16 BE, K = keccak(h bytes) of committee members v1..v6.
+    let hdirs: Vec<String> = std::env::var("FPL_HEADERS").map(|x| x.split(',').map(|y| y.to_string()).collect()).unwrap_or(vec!["/root/bridge-test/eth/real".to_string()]);
+    let mut sigs: Vec<Sig> = vec![]; let (mut mline, mut nline) = (String::from("M 0x"), String::from("N 0x"));
+    let _ = (&sigs0, &msg);
+    for d in &hdirs { let (m2, v2) = load_dir(d); for b in &m2[16..] { mline.push_str(&format!("{:02x}", b)); }
+        for (i, (pk, sg)) in v2.iter().enumerate() { let k = [1u8, 2, 4, 5][i]; nline.push_str(&format!("{:02x}", k)); for b in &sg[1..41] { nline.push_str(&format!("{:02x}", b)); } for b in h_bytes(pk) { nline.push_str(&format!("{:02x}", b)); } sigs.push(to_sig(pk, sg, &m2)); } }
+    let kline = format!("K {}", load_committee(&hdirs[0]).iter().map(|pk| format!("0x{}", kc_k(&[&h_bytes(pk)]).iter().map(|b| format!("{:02x}", b)).collect::<String>())).collect::<Vec<_>>().join(" "));
+    let hdr_lines = format!("{mline}\n{nline}\n{kline}\n");
     if args[1] == "wire" { // FPL_HASH=poseidon fpl-stark-m3 wire <logBlowup> <Q> <pow>
         assert!(unsafe { POSEIDON }, "set FPL_HASH=poseidon");
         let lb: u32 = args[2].parse().unwrap(); let nq: usize = args[3].parse().unwrap(); let pw: u32 = args[4].parse().unwrap();
@@ -277,7 +290,7 @@ fn main() {
         let lay = wire::layout(&p); let t1 = Instant::now(); let bl = wire::blocks(&p); let (tr, nb) = wire::trace(&bl, &roots); let tt = t1.elapsed().as_secs_f64();
         if let Some(i) = args.iter().position(|a| a == "--dump") { let mut o = format!("R {} {} {}\n", roots[0].hex(), roots[1].hex(), roots[2].hex());
             for b in &bl { o.push_str(&format!("{} {} {} {}\n", b.op, b.end.unwrap_or(9), b.a[0].hex(), b.a[1].hex())); } std::fs::write(&args[i + 1], o).unwrap(); }
-        if let Some(i) = args.iter().position(|a| a == "--dump2") { std::fs::write(&args[i + 1], dump2(air.as_ref(), &p)).unwrap(); }
+        if let Some(i) = args.iter().position(|a| a == "--dump2") { std::fs::write(&args[i + 1], dump2(air.as_ref(), &p) + &hdr_lines).unwrap(); }
         let t2 = Instant::now(); let bad = wire::check(&tr, &roots, &lay); let tc = t2.elapsed().as_secs_f64();
         let mut fails = 0; let mut t = |name: &str, okk: bool| { if !okk { fails += 1; } println!("{} {name}", if okk { "PASS" } else { "FAIL" }); };
         t(&format!("inner proof (Poseidon, logUp, 4 real sigs) verifies: {ok} deg_ok={dok}"), ok && dok);
