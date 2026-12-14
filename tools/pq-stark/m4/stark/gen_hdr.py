@@ -41,9 +41,9 @@ library StarkW2Hdr {
     uint256 internal constant SB = 1065; // staged signature: member index (1) | nonce (40) | h (1024)
     uint256 internal constant HB = 76;   // header statement after the 16-byte prefix: height u64 | parent | hash | network u32
     uint256 internal constant L2 = 34034726;
-    function build(bytes calldata hdrs, bytes calldata sb, bytes32[6] memory com) public pure returns (bytes memory s) {
+    function build(bytes calldata hdrs, bytes calldata sb, bytes32[] calldata com) public pure returns (bytes memory s) {
         uint256 nh = hdrs.length / HB;
-        require(nh > 0 && nh <= 2 && hdrs.length == nh * HB && sb.length == 4 * nh * SB, "hdr len");
+        require(nh > 0 && nh <= 2 && hdrs.length == nh * HB && sb.length == 4 * nh * SB && com.length == 6 * nh, "hdr len");
         s = new bytes(4 * nh * 2056);
         uint256[] memory st = new uint256[](25); uint256[] memory tt = new uint256[](25); uint256[] memory rct = new uint256[](24);
         bytes memory blk = new bytes(192); uint256[] memory dtmp = new uint256[](5);
@@ -67,7 +67,7 @@ library StarkW2Hdr {
                     prev := idx
                     let o := add(sp, mul(add(shl(2, j), k), 2056))
                     calldatacopy(o, add(so, 41), 1024)
-                    if iszero(eq(keccak256(o, 1024), mload(add(com, shl(5, idx))))) { revert(0, 0) }
+                    if iszero(eq(keccak256(o, 1024), calldataload(add(com.offset, shl(5, add(mul(j, 6), idx)))))) { revert(0, 0) }
                     // absorb block: nonce (40) | "fpl-falcon-qc-v2" | 76 header bytes | 0x1F pad .. 0x80
                     calldatacopy(bp, add(so, 1), 40)
                     mstore(add(bp, 40), 0x66706c2d66616c636f6e2d71632d763200000000000000000000000000000000)

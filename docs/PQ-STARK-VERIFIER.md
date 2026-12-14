@@ -1734,3 +1734,115 @@ STARK_CHEAT13/14 = the full cheats. The memory watchdog (gpt-oss on 11434, MemAv
 6. An external review, plus the single Copilot review only once the PR is ready for Scott.
 
 Contracts at optimizer_runs 1000: StarkVerifierW2 23,884 B, StarkW2Hdr 6,491, StarkW2Inner 6,091, StarkW2Ood 6,848, StarkW2Sig 1,446 (all under EIP-170).
+
+
+## 48. Round 4 (14 Dec 2026): verifier records for the bridge, one committee per header
+
+The real chain seals a new committee C(h) at every height (lottery order; C(h+1) is attested as next_committee_root). So:
+- stageHeaders now takes the committee as an argument: 'stageHeaders(hdrs, sb, bytes32[] com, ch0, z)', with 6 key hashes per header
+  (keccak(h as 512 x u16 BE), members v1..v6 of that header's committee). The verifier checks every signing key against its own header's 6 hashes
+  and records 'comOf[key] = keccak(all key hashes)'. The constructor no longer takes a committee; which committee is valid is the bridge's call.
+- 'keyOf[session]' maps an accepted session to its staged key, and verifyTx now also sets 'doneMask', so 'accepted(session)' is true for
+  single-tx proofs too (before, only submitChunk sessions were marked).
+- m3 emits one committee per header (K line, 6 hashes per header).
+
+## 49. Round 4: FalconStarkBridge (code and tests only, not deployed)
+
+'m4/stark/FalconStarkBridge.sol' reads the verifier's records and checks the chain itself:
+- 'submitHeaders(session, hdrs, com)': session unused (replay), verifier.accepted(session), headersOf(keyOf(session)) = keccak(hdrs),
+  comOf = keccak(com); then per header in order: network = 2300, height = previous + 1, parent = previous hash (the first header against the
+  bridge tip), and keccak(that header's 6 key hashes) = the committee in force at that height. Stores headerAt[height] and the new tip.
+- Genesis (constructor): trusted tip (height, hash) and a committee schedule [(from, committee)], set once by the deployer.
+- Rotation: 'submitHandover(session, rec, com, newKeys)'. The record is a 76-byte statement in the header layout, signed 4-of-6 and proven like a
+  header: height = first height of the new committee, parent = keccak(current committee), hash = keccak("fpl-committee-handover", network, from,
+  keccak(newKeys)), network = 0x484f4e44 ("HOND", never a chain id). It must be signed by the newest committee in the schedule, start above the tip
+  and above that committee's own start. From then on 'committeeAt(h)' returns the new committee for h >= from, so old-committee headers there fail.
+- Limits, stated plainly: the live Falcon node does not sign handover records today; it rotates through next_committee_root, which this bridge
+  does not open. Using this rotation live needs either the committee to sign handover records, or a proof that opens next_committee_root. The
+  genesis schedule is trusted. Any live use needs Scott's OK.
+
+Tests ('test/FalconStarkBridge.t.sol', 21 unit tests against a mock of the verifier's records, plus 2 end-to-end tests with the real
+StarkVerifierW2 and a real proof):
+
+| case | result |
+|---|---|
+| 2-header chain, then a third header | accepted |
+| broken parent inside the batch / from the tip | rejected "parent" |
+| skipped height inside the batch / from the tip | rejected "height" |
+| replay: same session / same headers re-proven under a new session | rejected "replay" / "height" |
+| unverified session, headers not the proven ones, wrong network | rejected "not accepted" / "headers" / "network" |
+| committee not in force, committee set differs from the proven one | rejected "committee" / "committee set" |
+| valid handover; old committee before 'from', new committee from 'from'; handover in the middle of one 2-header proof | accepted |
+| old committee's headers after the handover | rejected "committee" |
+| forged handover signed by another committee | rejected "signer" |
+| forged handover: submitter claims different new keys | rejected "handover hash" |
+| ordinary header passed as a handover, handover into the past, handover replay, unproven handover | rejected |
+| E2E: real verifier + proof, bridge accepts, then replay | accepted, then "replay" |
+| E2E: altered header bytes | rejected "headers" |
+
+## 50. Round 4: two real consecutive Falcon testnet headers
+
+Read-only from falcon1 ('keys/falcon-qc/sigs-v2' attestations and 'keys/falcon-qc/*.pub.json' public keys only; no secret key, seed or .env
+file was opened): heights 353131 and 353132, each with all six members of its sealed committee signing.
+- 353131: parent a782b02e…, hash ce9bcfe3…, C(h) = [v1, v11, v9, v6, v12, v3]
+- 353132: parent ce9bcfe3… (= 353131's hash), hash b508d9bc…, C(h) = [v3, v1, v6, v11, v10, v12]
+- 353131's next_committee_root = 353132's current_committee_root (1aacee70…), as the chain expects.
+Signers used per header: committee positions 1, 2, 4, 5. The pair has two different committees, which is why section 48 moved to one committee
+per header. The m3 inner prover checked all 8 signatures (inner proof verifies, tests_failed = 0), and the contract recomputed c on chain from the
+real headers.
+
+## 51. Round 4: HashToPoint inside the inner proof (estimate, not built)
+
+What it would remove from the chain: StarkW2Hdr.build (about 1.15M gas per header at optimizer_runs 1000) and the Horner pass over c in
+StarkW2Sig.terms (about half of terms). Then c becomes a witness, and the public inputs become (nonce, header, h).
+
+What it would cost:
+- SHAKE256 for 4 signatures needs about 9 Keccak-f[1600] permutations each, so roughly 36 per header and 72 for two headers.
+- The inner prover works in the 252-bit STARK field. Keccak there needs bit-decomposed lanes. Even at a lean ~1,600 bit cells × 24 rounds per
+  permutation, that is about 2.8M extra trace cells for 2 headers, against today's 2^20 rows × 15 columns (15.7M cells).
+- The inner AIR, its logUp layout and the outer recursion wiring (D1–D3 bindings) all change. A larger inner proof means more outer blocks. The
+  2-header outer is already at 2^20 with 17.0–17.3 GB peak. A step to 2^21 is the configuration that broke the RAM margin in round 2.
+- So the 20 GB RAM ceiling is likely to be exceeded, and the build is several days of AIR work plus a fresh soundness review.
+
+**Not built in this round.** The cheaper next step is keeping HashToPoint on chain and trimming Keccak further (it is now about 30% of total gas).
+
+## 52. Round 4 results (full size, anvil receipts, 14 Dec 2026)
+
+Same configuration as section 47: inner lb10 Q9 pow20, outer lb6 Q12 pow32, fold 2+8, one verify tx. "Real" means headers 353131/353132 from
+falcon1 with their own committees.
+
+| | round 3, 2 test headers | **round 4, 2 real headers** | round 4, 2 test headers | round 3, 1 header | **round 4, 1 real header** |
+|---|---|---|---|---|---|
+| gas per header incl. staging (stage + verify) | 4,109,042 | **4,168,422** | 4,147,699 | 6,432,315 | **6,441,920** |
+| ... plus bridge submitHeaders | – | 4,240,112 | 4,217,171 | – | 6,550,448 |
+| stageHeaders / stageInner | 2,826,331 / 863,606 | 2,857,771 / 863,126 | 2,858,913 / 863,606 | 1,468,358 / 530,588 | 1,490,449 / 530,672 |
+| verifyTx | 4,528,147 | 4,615,946 | 4,572,878 | 4,433,369 | 4,420,799 |
+| bridge submitHeaders | – | 143,381 | 138,945 | – | 108,528 |
+| txs | 2 + 1 | 2 + 1 (+1 bridge) | 2 + 1 (+1 bridge) | 2 + 1 | 2 + 1 (+1 bridge) |
+| largest tx | 4,528,147 gas, 91,716 B | 4,615,946 gas, 92,964 B | 4,572,878 gas, 91,716 B | 4,433,369 gas, 87,012 B | 4,420,799 gas, 85,124 B |
+| prove (inner + outer) | 22.5 s + 233.3 s | 22.6 s + 198.4 s | (round 3 proof) | 12.4 s + 312.5 s | 12.2 s + 80.1 s |
+| peak RAM (maxrss) | 17.33 GB | 16.96 GB | (round 3 proof) | 9.25 GB | 9.20 GB |
+| bits (claimed/provable) outer; inner | 104/68; 110/65 | 104/68; 110/65 | 104/68; 110/65 | 104/68; 110/65 | 104/68; 110/65 |
+
+The +30k to +45k per proof comes from the committee now being calldata, plus three new storage writes: comOf, keyOf and the verifyTx doneMask.
+
+**Cheats.** The four header cheats (header 2 altered, swapped, height changed, replaced by header 1) were run on the full-size real pair and all
+were rejected. Also rejected:
+- non-committee key, duplicate member, wrong committee;
+- cheat 13 on the real pair (stageInner "inner ood"; verify "inner");
+- the AIR cheat (round 3 full-size proof).
+
+**forge:**
+- 113/113 on the small fixtures (70 verifier W2, 23 bridge, 19 verifier W, 1 gas harness).
+- 70/70 (W2) and 23/23 (bridge) with STARK_H2 = STARK_BRIDGE_PROOF = the real full-size pair and STARK_CHEAT13 = the real-pair cheat 13.
+- 69/69 W2 with the real single header as STARK_PROOF. testWrongCommitteeRejected is excluded there, because both files carry the same real
+  committee.
+- 2/2 bridge E2E on the real single header.
+
+The memory watchdog never fired.
+
+**Still needs Scott's OK before any live use:**
+- deploying StarkVerifierW2 or FalconStarkBridge;
+- choosing the genesis tip and committee schedule;
+- getting the committee to sign handover records, or opening next_committee_root on chain instead;
+- external review, then the single Copilot review.

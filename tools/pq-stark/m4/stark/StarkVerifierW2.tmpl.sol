@@ -56,9 +56,10 @@ __ZFWD__
     mapping(bytes32 => bool) public innerStaged;
     mapping(bytes32 => uint256[2]) internal innerAB;
     event SigsStaged(bytes32 indexed key, uint256 seed, uint256 nSigs);
-    /// round 3: committee key hashes keccak(h as 512 x u16 BE), members v1..v6; and the headers bound to each staged key
-    bytes32 internal immutable com0; bytes32 internal immutable com1; bytes32 internal immutable com2;
-    bytes32 internal immutable com3; bytes32 internal immutable com4; bytes32 internal immutable com5;
+    /// round 4: the committee is no longer fixed in the verifier. stageHeaders takes 6 key hashes per header (keccak(h as 512 x u16 BE),
+    /// members v1..v6 of that header's committee) and records keccak(all of them) in comOf; the bridge decides which committee is valid.
+    mapping(bytes32 => bytes32) public comOf;  // staged key => keccak(committee key hashes, 6 per header)
+    mapping(bytes32 => bytes32) public keyOf;  // accepted session => staged key (keccak(H0, ch0, Z))
     mapping(bytes32 => bytes32) public headersOf; // staged key => keccak(header statements)
     event HeadersStaged(bytes32 indexed key, bytes32 headersHash, bytes headers);
     uint256 public immutable nFolds;
@@ -104,8 +105,7 @@ __ZFWD__
     event Accepted(bytes32 session);
     event ChunkVerified(bytes32 session, uint256 k0, uint256 k1);
 
-    constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC, bytes32[6] memory _com) {
-        com0 = _com[0]; com1 = _com[1]; com2 = _com[2]; com3 = _com[3]; com4 = _com[4]; com5 = _com[5];
+    constructor(uint256 _logT, uint256 _logBlowup, uint256 _nQueries, uint256 _powBits, address _perA, address _perB, bytes32 _rootPre, uint256 _logC, uint256[] memory _bind, uint256[] memory _bindC) {
         require(_logT >= 8 && _perA.code.length == 12289 && _perB.code.length == 12289, "per");
         perA = _perA; perB = _perB; rootPre = _rootPre;
         awInner = (_logC >> 8) & 0xffff; powInner = (_logC >> 24) & 0xff; nqInner = (_logC >> 32) & 0xffff; mwInner = (_logC >> 48) & 0xffff; _logC = _logC & 0xff;
@@ -149,12 +149,15 @@ __ZFWD__
     /// One-transaction submit: all queries at once.
     function verifyTx(Proof calldata p) external {
         require(p.k0 == 0 && p.k1 == nQueries, "full range");
-        emit Accepted(verify(p));
+        bytes32 h = verify(p);
+        doneMask[h] = (1 << nQueries) - 1; keyOf[h] = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
+        emit Accepted(h);
     }
 
     /// Staged submit: any number of transactions, each covering a range of queries of the same proof.
     function submitChunk(Proof calldata p) external {
         bytes32 h = verify(p);
+        keyOf[h] = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
         uint256 m = doneMask[h] | (((1 << (p.k1 - p.k0)) - 1) << p.k0);
         doneMask[h] = m;
         emit ChunkVerified(h, p.k0, p.k1);
@@ -167,12 +170,12 @@ __ZFWD__
     /// and, per signature, member index | nonce | h. The contract recomputes c = HashToPoint(nonce || "fpl-falcon-qc-v2" || header)
     /// with SHAKE256 on chain (StarkW2Hdr), checks every h against the committee, rebuilds the inner public bytes (h | c | bound),
     /// and derives the inner seed H0 from them. A proof therefore only verifies for signatures over exactly these headers.
-    function stageHeaders(bytes calldata hdrs, bytes calldata sb, uint256 ch0, uint256 z) external returns (bytes32 key) {
+    function stageHeaders(bytes calldata hdrs, bytes calldata sb, bytes32[] calldata com, uint256 ch0, uint256 z) external returns (bytes32 key) {
         require(ch0 < P && z < P, "sig ch");
-        bytes memory s = StarkW2Hdr.build(hdrs, sb, [com0, com1, com2, com3, com4, com5]);
+        bytes memory s = StarkW2Hdr.build(hdrs, sb, com);
         (uint256 seed, uint256[] memory d) = StarkW2Sig.terms(s, ch0, z, lbInner, nqInner, powInner);
         key = keccak256(abi.encodePacked(seed, ch0, z));
-        sigStaged[key] = true; sigTH[key] = keccak256(abi.encodePacked(d)); bytes32 hh = keccak256(hdrs); headersOf[key] = hh;
+        sigStaged[key] = true; sigTH[key] = keccak256(abi.encodePacked(d)); bytes32 hh = keccak256(hdrs); headersOf[key] = hh; comOf[key] = keccak256(abi.encodePacked(com));
         emit HeadersStaged(key, hh, hdrs);
     }
 
@@ -966,6 +969,7 @@ library StarkW2Inner {
 
 
 
+
 /// round 3 (header binding): Falcon-512 HashToPoint on chain. For each header (4 signatures), SHAKE256(nonce || msg) runs as
 /// four Keccak-f[1600] instances in parallel (one 64-bit lane of each instance per 256-bit word), and c is sampled exactly
 /// as Falcon's hash_to_point (16-bit big-endian samples, accept w < 61445, c_i = w mod 12289) until 512 coefficients.
@@ -975,9 +979,9 @@ library StarkW2Hdr {
     uint256 internal constant SB = 1065; // staged signature: member index (1) | nonce (40) | h (1024)
     uint256 internal constant HB = 76;   // header statement after the 16-byte prefix: height u64 | parent | hash | network u32
     uint256 internal constant L2 = 34034726;
-    function build(bytes calldata hdrs, bytes calldata sb, bytes32[6] memory com) public pure returns (bytes memory s) {
+    function build(bytes calldata hdrs, bytes calldata sb, bytes32[] calldata com) public pure returns (bytes memory s) {
         uint256 nh = hdrs.length / HB;
-        require(nh > 0 && nh <= 2 && hdrs.length == nh * HB && sb.length == 4 * nh * SB, "hdr len");
+        require(nh > 0 && nh <= 2 && hdrs.length == nh * HB && sb.length == 4 * nh * SB && com.length == 6 * nh, "hdr len");
         s = new bytes(4 * nh * 2056);
         uint256[] memory st = new uint256[](25); uint256[] memory tt = new uint256[](25); uint256[] memory rct = new uint256[](24);
         bytes memory blk = new bytes(192); uint256[] memory dtmp = new uint256[](5);
@@ -1101,7 +1105,7 @@ library StarkW2Hdr {
                     prev := idx
                     let o := add(sp, mul(add(shl(2, j), k), 2056))
                     calldatacopy(o, add(so, 41), 1024)
-                    if iszero(eq(keccak256(o, 1024), mload(add(com, shl(5, idx))))) { revert(0, 0) }
+                    if iszero(eq(keccak256(o, 1024), calldataload(add(com.offset, shl(5, add(mul(j, 6), idx)))))) { revert(0, 0) }
                     // absorb block: nonce (40) | "fpl-falcon-qc-v2" | 76 header bytes | 0x1F pad .. 0x80
                     calldatacopy(bp, add(so, 1), 40)
                     mstore(add(bp, 40), 0x66706c2d66616c636f6e2d71632d763200000000000000000000000000000000)

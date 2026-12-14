@@ -280,7 +280,8 @@ fn main() {
     let _ = (&sigs0, &msg);
     for d in &hdirs { let (m2, v2) = load_dir(d); for b in &m2[16..] { mline.push_str(&format!("{:02x}", b)); }
         for (i, (pk, sg)) in v2.iter().enumerate() { let k = [1u8, 2, 4, 5][i]; nline.push_str(&format!("{:02x}", k)); for b in &sg[1..41] { nline.push_str(&format!("{:02x}", b)); } for b in h_bytes(pk) { nline.push_str(&format!("{:02x}", b)); } sigs.push(to_sig(pk, sg, &m2)); } }
-    let kline = format!("K {}", load_committee(&hdirs[0]).iter().map(|pk| format!("0x{}", kc_k(&[&h_bytes(pk)]).iter().map(|b| format!("{:02x}", b)).collect::<String>())).collect::<Vec<_>>().join(" "));
+    // round 4: one committee per header (the chain seals a new committee every height): K lists 6 key hashes per header
+    let kline = format!("K {}", hdirs.iter().flat_map(|d| load_committee(d)).collect::<Vec<_>>().iter().map(|pk| format!("0x{}", kc_k(&[&h_bytes(pk)]).iter().map(|b| format!("{:02x}", b)).collect::<String>())).collect::<Vec<_>>().join(" "));
     let hdr_lines = format!("{mline}\n{nline}\n{kline}\n");
     if args[1] == "wire" { // FPL_HASH=poseidon fpl-stark-m3 wire <logBlowup> <Q> <pow>
         assert!(unsafe { POSEIDON }, "set FPL_HASH=poseidon");
