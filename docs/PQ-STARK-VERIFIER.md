@@ -1507,3 +1507,113 @@ at Q12 pow32 rejected with "inner ood" at stageInner.
 **Recommended configuration:** contract with slices 15 (staged inner OOD, bind table in code, assembly DEEP); outer (b) Q12 lb6 pow32 (104 conjectured bits),
 2 chunks; small test fixtures Q14 lb4 pow16.
 
+
+
+## 37. Gas round 2 (14 Dec 2026): security accounting used
+
+Two bit counts are stated for every configuration (section 4 formulas):
+- conjectured = Q * logBlowup + pow;
+- provable (Johnson-bound regime) = Q * logBlowup / 2 + pow.
+
+The floor for this round is the strict baseline (outer Q14 lb6 pow20 and inner lb6 Q14 pow20): **conjectured 104, provable 62** for both layers.
+
+| layer | config | conjectured | provable | meets floor |
+|---|---|---|---|---|
+| outer | Q14 lb6 pow20 (strict baseline) | 104 | 62 | yes |
+| outer | Q12 lb6 pow32 | 104 | 68 | yes |
+| outer | Q14 lb5 pow34 (tried for 4 headers) | 104 | 69 | yes |
+| inner | lb6 Q14 pow20 (baseline) | 104 | 62 | yes |
+| inner | lb10 Q9 pow20 | 110 | 65 | yes |
+
+Grinding counts in full under both formulas, so Q12 pow32 keeps the conjectured bits and raises the provable bits from 62 to 68. This corrects the
+caveat in section 34, which had it the wrong way round.
+
+## 38. Round 2, experiment 5: FRI fill loop in assembly (kept)
+
+The FRI layer fill (unique leaves, insert the known folded values, read the rest from friVals) is now `_friFill`, an assembly function split out of
+_fri, which is at the via-IR stack limit. It keeps the same checks: a revert if a slot is missing, a position above 7, or friVals runs out, plus the "trailing" check.
+
+| (b) full, 1 header | before | after |
+|---|---|---|
+| strict Q14 pow20 | 9,093,204 | 8,875,345 (-217,859) |
+| Q12 pow32 | 8,051,729 | 7,866,592 (-185,137) |
+
+Small 2^17 2-chunk: 9,064,424 -> 8,876,102. forge 62/62. StarkVerifierW2 is 23,576 B.
+
+Tight 252-bit packing was not built. It saves 4 bits per word, about 1.3 KB per (b) chunk, worth roughly 21k gas at 16 gas/B. Unpacking adds shifts and
+masks on every read of about 2,700 words per chunk (about 20k gas), so the net is about zero.
+
+## 39. Round 2, experiment 1: headers per proof (amortisation)
+
+The inner LookupAir is 512 rows with the signatures side by side (12 main and 9 aux columns per signature). N headers therefore means 4N signatures, and the width
+grows linearly: mw = 12*4N + 2 and aw = 9*4N + 3. The outer circuit absorbs every opened inner leaf, so outer blocks grow linearly in N. Fewer inner queries
+at a higher inner blowup shrink the outer circuit at the same or higher inner security.
+
+Only one real header exists, so N headers are measured with `FPL_DUP=N` (m3): N copies of the real 4-of-6 signature set. The costs are representative, but
+binding N distinct header messages in the public inputs is not implemented yet.
+
+Outer blocks (m3 dump; the outer must fit 8,192 blocks = 2^20 rows at lb6 within the RAM margin):
+
+| inner config (provable) | N=1 | N=2 | N=3 |
+|---|---|---|---|
+| lb6 Q14 pow20 (62) | 5,995 | 10,867 | 15,739 |
+| lb8 Q11 pow20 (64) | 4,831 | 8,695 | 12,559 |
+| lb9 Q10 pow20 (65) | 4,445 | 7,973 | 11,501 |
+| lb10 Q9 pow20 (65) | **4,053** (fits 2^19) | **7,245** | 10,437 |
+
+Inner prove at lb10 Q9: 12.3 s (N=1), 22.8 s (N=2), 33.4 s (N=3); peak RSS 1.8 / 3.3 / 4.7 GB.
+
+Measured on anvil (outer Q12 lb6 pow32, 2 chunks, every tx status 1):
+
+| N | outer rows | verify gas | per-tx bytes | stageSigs | stageInner | total | **per header** | outer prove | peak RAM |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 (lb6 Q14 inner, section 38) | 2^20 | 7,866,592 | 86,564 / 86,532 | 1,027,089 | 717,088 | 9,610,769 | 9,610,769 | 209.7 s | 12.32 GB |
+| 1 (lb10 Q9 inner) | 2^19 | 7,711,670 | 85,380 / 85,124 | 1,027,086 | 717,028 | 9,455,784 | 9,455,784 | 248.2 s | 7.59 GB |
+| **2 (lb10 Q9 inner)** | 2^20 | 7,859,466 | 86,340 / 86,404 | 1,933,489 (16,580 B) | 1,225,409 (13,860 B) | 11,018,364 | **5,509,182** | 215.9 s | 13.78 GB |
+| 4 (lb10 Q9 inner, outer Q14 lb5 pow34) | 2^21 | aborted: MemAvailable fell to 9 GB and the watchdog killed the prover by PID | | | | | | | |
+
+- The N=1 2^19 prove time is dominated by the 2^32 grind, which varies from run to run.
+- Per header including the stage transactions, against the 1-header baselines: strict 10,837,381 -> 5,509,182 (-49.2%), and Q12 9,795,906 -> 5,509,182 (-43.8%).
+- Verify gas alone per header: 3,929,733, against 9,093,204 strict and 8,051,729 Q12.
+- **Sweet spot within the margin: N = 2.** N >= 3 needs a 2^21 outer: at lb6 that is about 24 GB, and at lb5 the run broke the 12 GiB margin. An lb4 2^21 outer would
+  need Q18 pow32 (3 chunks). That estimates to about the same per-header gas as N = 2 and carries RAM risk, so it was not run.
+- The per-header floor is the staged data: about 0.9M gas of signatures and about 0.5M of inner OOD per header.
+
+Cheats at the N=2 configuration (full size):
+- inner AIR cheat (FPL_CHEAT_AIR=1; inner tests_failed=1, outer h_low=true): rejected with "inner ood";
+- cheat 13 (wrong copy binding; h_low=false): rejected with "inner ood" at stageInner.
+
+## 40. Round 2, experiments 2 to 4: FRI arity, leaf packing and caps, one more recursion layer (estimates, not built)
+
+Byte breakdown of one N=2 (b) chunk (6 queries, 84,832 B of proof words):
+- layer-0 opened values 53,760 B (trace 128 + pre 120 + comp 32 values per query, which is 8 coset points x 35 columns);
+- layer-0 auth paths 11,232 B;
+- FRI values 5,376 B and FRI paths 9,184 B (3 layers);
+- final polynomial 1,024 B, OOD 2,208 B, innerFin 2,048 B.
+
+- **Higher arity (16) makes it worse.** The layer-0 coset is the leaf, so arity 16 doubles the opened values (8 coset points to 16, about +54 KB per chunk) to save one
+  FRI layer (about 2-3 KB). An earlier stop is also a loser: one fewer layer saves about 3 KB, while 8x the final polynomial adds 7 KB.
+- **Lower arity at layer 0 is the win.** Fold 2 at layer 0, then 8: about -1,145 words (-36.6 KB, -43%) per chunk, and the DEEP work per query drops 4x.
+  - Estimate: about -1.0M gas per chunk, so verify about 5.8M for an N=2 batch. That could fit in one transaction (about 97 KB), giving about 4.4M per header including stages.
+  - This needs the outer prover's layer-0 leaf layout and first fold, plus the verifier's layer 0, DEEP and fold. **Recommended next change.**
+- **Leaf packing and caps.** Layer-0 leaves are already multi-value (8 points x all columns). With 6 queries per chunk, the top 2-3 levels of each tree are already shared,
+  so a 16-node cap costs more than it saves. Merging the trace and setup trees would drop the fixed setup root. Not adopted.
+- **One more recursion layer.** The outer commitments are keccak, and a keccak AIR is about 2,600 columns, so wrapping the outer proof is far beyond the RAM margin.
+  With a Poseidon-committed outer instead, the wrapper's on-chain verifier would have the same narrow shape (about 35 columns) and about the same logT, so no gain is expected
+  for several minutes more proving. Not prototyped.
+
+## 41. Round 2 summary and recommended configuration
+
+| | before (strict) | before (Q12) | after, 1 header | after, **2 headers per proof** |
+|---|---|---|---|---|
+| verify gas per proof | 9,093,204 | 8,051,729 | 7,711,670 | 7,859,466 |
+| gas per header incl. stages | 10,837,381 | 9,795,906 | 9,455,784 | **5,509,182** |
+| txs (stage + verify) | 2 + 2 | 2 + 2 | 2 + 2 | 2 + 2 |
+| max bytes per verify tx | 99,588 | 86,564 | 85,380 | 86,404 |
+| prove (inner + outer) | 4 s + 180.1 s | 4 s + 209.7 s | 21.3 s + 248.2 s | 26.6 s + 215.9 s |
+| peak RAM | 12.32 GB | 12.32 GB | 7.59 GB | 13.78 GB |
+| bits (conj / provable), outer; inner | 104/62; 104/62 | 104/68; 104/62 | 104/68; 110/65 | 104/68; 110/65 |
+
+**Recommended:** 2 headers per proof, with inner lb10 Q9 pow20 and outer 2^20 lb6 Q12 pow32 in 2 chunks, plus stageSigs and stageInner. For a single header,
+use the same inner with a 2^19 outer, which halves the RAM. Next step: fold 2 at layer 0 (section 40), then bind N distinct header messages in the public inputs.
+Contracts: StarkVerifierW2 23,576 B, StarkW2Inner 6,006, StarkW2Ood 5,511, StarkW2Sig 1,096 (all under EIP-170). forge 62/62.

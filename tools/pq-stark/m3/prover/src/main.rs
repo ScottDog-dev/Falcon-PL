@@ -266,7 +266,9 @@ fn to_sig(pk: &[u8], sig: &[u8], msg: &[u8]) -> Sig { let h = falcon::decode_pk(
     Sig { h: h.iter().map(|&x| x as i64).collect(), c: c.iter().map(|&x| x as i64).collect(), s1: s1.iter().map(|&x| x as i64).collect(), s2: s2.iter().map(|&x| x as i64).collect(), bound: L2 } }
 fn mk(kind: &str, s: Vec<Sig>) -> Box<dyn Air> { if kind == "bits" { Box::new(BitAir { s }) } else { Box::new(LookupAir { s }) } }
 fn main() {
-    init_r2(); unsafe { POSEIDON = std::env::var("FPL_HASH").map(|v| v == "poseidon").unwrap_or(false); } let args: Vec<String> = std::env::args().collect(); let (msg, v) = load(); let sigs: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
+    init_r2(); unsafe { POSEIDON = std::env::var("FPL_HASH").map(|v| v == "poseidon").unwrap_or(false); } let args: Vec<String> = std::env::args().collect(); let (msg, v) = load(); let sigs0: Vec<Sig> = v.iter().map(|(pk, s)| to_sig(pk, s, &msg)).collect();
+    // batching experiment (round 2): FPL_DUP=k proves k copies of the 4-of-6 signature set (a stand-in for k headers; only one real header exists)
+    let dup: usize = std::env::var("FPL_DUP").ok().and_then(|x| x.parse().ok()).unwrap_or(1); let sigs: Vec<Sig> = (0..dup).flat_map(|_| sigs0.clone()).collect();
     if args[1] == "wire" { // FPL_HASH=poseidon fpl-stark-m3 wire <logBlowup> <Q> <pow>
         assert!(unsafe { POSEIDON }, "set FPL_HASH=poseidon");
         let lb: u32 = args[2].parse().unwrap(); let nq: usize = args[3].parse().unwrap(); let pw: u32 = args[4].parse().unwrap();

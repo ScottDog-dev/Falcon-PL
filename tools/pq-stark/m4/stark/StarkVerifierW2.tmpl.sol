@@ -465,24 +465,8 @@ __ZFWD__
         uint256 fv = 0; uint256 fn = 0;
         for (uint256 i = 1; i < nFolds; i++) {
             uint256 depth = lg - LOG_FOLD;
-            uint256 cm = (1 << depth) - 1;
-            uint256[] memory u = new uint256[](idx.length);
-            for (uint256 t = 0; t < idx.length; t++) u[t] = idx[t] & cm;
-            u = _sortUnique(u);
-            uint256 m = u.length;
-            uint256[] memory vals = new uint256[](m * 8);
-            uint256[] memory known = new uint256[](m); // bitmask of known positions per slot
-            for (uint256 t = 0; t < idx.length; t++) {
-                uint256 leaf = idx[t] & cm; uint256 slot = 0;
-                while (u[slot] != leaf) slot++;
-                uint256 pos = idx[t] >> depth;
-                vals[slot * 8 + pos] = g[t];
-                known[slot] |= (1 << pos);
-            }
-            for (uint256 q = 0; q < m; q++) {
-                uint256 kn = known[q];
-                for (uint256 t = 0; t < 8; t++) if ((kn >> t) & 1 == 0) { vals[q * 8 + t] = p.friVals[fv++]; }
-            }
+            (uint256[] memory u, uint256[] memory vals, uint256 fv2) = _friFill(p.friVals, idx, g, depth, fv);
+            fv = fv2; uint256 m = u.length;
             bytes32[] memory hs = new bytes32[](m);
             for (uint256 q = 0; q < m; q++) hs[q] = _leafHashMem(vals, q * 8);
             (bytes32 r, uint256 used) = _multi(_copy(u), hs, p.friNodes, fn, depth);
@@ -504,6 +488,44 @@ __ZFWD__
             for (uint256 q = p.finalCoeffs.length; q > 0; q--) acc = addmod(mulmod(acc, x, P), p.finalCoeffs[q - 1], P);
             require(acc == g[t], "final");
         }
+    }
+
+    /// slice 16 (round 2, exp 5): one FRI layer's leaf fill in assembly, split out of _fri (which is at the via-IR stack limit).
+    /// Unique sorted leaves u = idx & (2^depth - 1); the known folded values g go to their positions; the rest are read from friVals[fv..].
+    function _friFill(uint256[] calldata fvals, uint256[] memory idx, uint256[] memory g, uint256 depth, uint256 fv)
+        internal pure returns (uint256[] memory u, uint256[] memory vals, uint256 nfv)
+    {
+        uint256 n = idx.length; uint256 cm = (1 << depth) - 1;
+        u = new uint256[](n);
+        assembly ("memory-safe") { for { let t := 0 } lt(t, n) { t := add(t, 1) } { let o := shl(5, add(t, 1)) mstore(add(u, o), and(mload(add(idx, o)), cm)) } }
+        u = _sortUnique(u);
+        uint256 m = u.length;
+        vals = new uint256[](m * 8);
+        uint256[] memory known = new uint256[](m);
+        assembly ("memory-safe") {
+            let up := add(u, 32) let vp := add(vals, 32) let kp := add(known, 32)
+            for { let t := 0 } lt(t, n) { t := add(t, 1) } {
+                let x := mload(add(idx, shl(5, add(t, 1))))
+                let leaf := and(x, cm) let slot := 0
+                for {} iszero(eq(mload(add(up, shl(5, slot))), leaf)) {} { slot := add(slot, 1) if iszero(lt(slot, m)) { revert(0, 0) } }
+                let pos := shr(depth, x)
+                if gt(pos, 7) { revert(0, 0) }
+                mstore(add(vp, shl(5, add(shl(3, slot), pos))), mload(add(g, shl(5, add(t, 1)))))
+                let ka := add(kp, shl(5, slot)) mstore(ka, or(mload(ka), shl(pos, 1)))
+            }
+            let fl := fvals.length let fo := fvals.offset
+            for { let q := 0 } lt(q, m) { q := add(q, 1) } {
+                let kn := mload(add(kp, shl(5, q)))
+                for { let t := 0 } lt(t, 8) { t := add(t, 1) } {
+                    if iszero(and(shr(t, kn), 1)) {
+                        if iszero(lt(fv, fl)) { revert(0, 0) }
+                        mstore(add(vp, shl(5, add(shl(3, q), t))), calldataload(add(fo, shl(5, fv))))
+                        fv := add(fv, 1)
+                    }
+                }
+            }
+        }
+        nfv = fv;
     }
 
     function _leafHashMem(uint256[] memory v, uint256 o) internal pure returns (bytes32 h) {
