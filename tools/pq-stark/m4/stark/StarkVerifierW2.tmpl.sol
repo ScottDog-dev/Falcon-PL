@@ -555,20 +555,23 @@ __ZFWD__
         assembly ("memory-safe") { h := keccak256(add(add(v, 32), shl(5, o)), 256) }
     }
 
+    /// round 7 (exp e): fold by 8 as three radix-2 butterflies (r, r^2, r^4) instead of an 8-point inverse DFT plus Horner.
+    /// Same value: sum_m (beta*yi)^m * y^m F_m = sum_m beta^m F_m; points t and t+4 are negatives (w8^4 = -1). The 1/2 per level is folded into INV8.
     function _foldMemArr(uint256[] memory v, uint256 o, uint256 r) internal pure returns (uint256 res) {
-        uint256[8] memory z = [ZI0, ZI1, ZI2, ZI3, ZI4, ZI5, ZI6, ZI7];
         assembly ("memory-safe") {
-            let base := add(add(v, 32), shl(5, o))
-            let acc := 0
-            for { let m := 8 } gt(m, 0) { m := sub(m, 1) } {
-                let mm := sub(m, 1)
-                let a := mload(base)
-                for { let t := 1 } lt(t, 8) { t := add(t, 1) } {
-                    a := addmod(a, mulmod(mload(add(base, shl(5, t))), mload(add(z, shl(5, and(mul(t, mm), 7)))), P), P)
-                }
-                acc := addmod(mulmod(acc, r, P), a, P)
-            }
-            res := mulmod(acc, INV8, P)
+            let b := add(add(v, 32), shl(5, o))
+            let v0 := mload(b) let v1 := mload(add(b, 32)) let v2 := mload(add(b, 64)) let v3 := mload(add(b, 96))
+            let v4 := mload(add(b, 128)) let v5 := mload(add(b, 160)) let v6 := mload(add(b, 192)) let v7 := mload(add(b, 224))
+            let r1 := mulmod(r, ZI1, P) let r2 := mulmod(r, ZI2, P) let r3 := mulmod(r, ZI3, P)
+            let g0 := addmod(add(v0, v4), mulmod(r, add(v0, sub(P, v4)), P), P)
+            let g1 := addmod(add(v1, v5), mulmod(r1, add(v1, sub(P, v5)), P), P)
+            let g2 := addmod(add(v2, v6), mulmod(r2, add(v2, sub(P, v6)), P), P)
+            let g3 := addmod(add(v3, v7), mulmod(r3, add(v3, sub(P, v7)), P), P)
+            let rr := mulmod(r, r, P) let rr2 := mulmod(rr, ZI2, P)
+            let h0 := addmod(add(g0, g2), mulmod(rr, add(g0, sub(P, g2)), P), P)
+            let h1 := addmod(add(g1, g3), mulmod(rr2, add(g1, sub(P, g3)), P), P)
+            let r4 := mulmod(rr, rr, P)
+            res := mulmod(addmod(add(h0, h1), mulmod(r4, add(h0, sub(P, h1)), P), P), INV8, P)
         }
     }
 

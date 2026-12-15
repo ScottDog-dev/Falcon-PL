@@ -2056,3 +2056,57 @@ The +100k per header is the two MiMC merkle8 trees (14 MiMC-7 calls each) plus t
 - Results: 121/121 on the default fixtures; 70/70 W2 + 20/20 + 4/4 bridge on the agg real pair with AIR cheat and cheat 13 still rejected.
 
 Not deployed. Any live use needs Scott's OK.
+
+## 60. Round 7 (15 Dec 2026): further gas experiments
+
+Same setup as section 55 (inner lb10 Q9 pow20, outer lb6 Q12 pow32, fold 2+8, one verify tx, AggAir) unless stated. Baseline: 4,113,586 gas per header
+(2 real headers 353131/353132, stage + inner + verify), 4,284,898 with the rotation bridge's submitHeaders (section 59). Measured means anvil receipts or m3 output;
+anything else is labelled as an estimate. Models stayed loaded and pinned all round (MemAvailable about 22.9 GB with both resident).
+
+### 60.1 Experiment e: assembly fold in the FRI loop — kept
+
+- `_foldMemArr` (the per-query fold by 8 at every FRI layer) was an 8-point inverse DFT plus Horner: 56 mulmods through a fresh memory twiddle array per call.
+  It is now three radix-2 butterflies with challenges r, r², r⁴ (r = beta·y⁻¹), twiddles as immediates, the 1/2 per level folded into INV8.
+  Same value: Σ_m (beta·y⁻¹)^m · y^m F_m = Σ_m beta^m F_m, and points t, t+4 of the coset are negatives.
+- **verifyTx (agg real pair, r5_a2): 4,608,503 → 3,940,032 (−668,471 gas, −14.5%)**, same 92,836 B calldata, status 1.
+- Per header: **3,779,351** (was 4,113,586, −8.1%); with submitHeaders 342,623: **3,950,662** (was 4,284,898).
+- Tests: 121/121 on the default fixtures; on the agg real pair W2 70/70 (AIR cheat and cheat 13 rejected), bridge 20/20 + 4/4, Sampled 7/7.
+- Security unchanged (verifier arithmetic only): outer 104 claimed / 68 provable, inner 110 / 65.
+- StarkVerifierW2 runtime is 24,567 B (9 B under EIP-170).
+- **Tried, not adopted:** final-polynomial Horner in calldata assembly. It took StarkVerifierW2 to 24,809 B, over EIP-170, so anvil refused the deploy. To use it, code has to move out first.
+
+### 60.2 Experiment a: 3–4 headers per proof — inner side measured, outer blocked by RAM
+
+Outer blocks from m3 (agg, real headers 353131–353134, 4 signers each at committee positions 1, 2, 4, 5). The outer fits 2^20 rows when blocks ≤ 8,192:
+
+| headers | inner (claimed / provable bits) | outer blocks (padded) | inner prove | inner peak RSS |
+|---|---|---|---|---|
+| 2 (control) | lb10 Q9 pow20 (110 / 65) | 5,931 (8,192) | 24.5 s | 2.87 GB |
+| 3 | lb10 Q9 pow20 (110 / 65) | 8,523 (16,384) | 35.7 s | 4.06 GB |
+| **3** | **lb10 Q8 pow26 (106 / 66)** | **7,576 (8,192)** | 37.4 s | 4.05 GB |
+| 3 | lb11 Q7 pow28 (105 / 66.5) | 6,650 (8,192) | 73.4 s | 8.07 GB |
+| 4 | lb10 Q8 pow26 (106 / 66) | 9,880 (16,384) | 45.8 s | 5.20 GB |
+| 4 | lb11 Q7 pow28 (105 / 66.5) | 8,666 (16,384) | 103.2 s | 10.44 GB |
+
+- **3 headers fit the same 2^20 outer as 2 headers** if the inner swaps one query for 6 more grinding bits (Q8 pow26). That keeps ≥104 claimed bits and raises provable bits from 65 to 66. Grinding added about 2 s.
+- 4 headers needs a 2^21 outer (about 34 GB) in every configuration that stays at or above 104/65 within the inner RAM margin. Skipped under the about 30 GB rule.
+- **Outer proof and gas not measured.** The 2^20 outer peaks at about 16.7 GB. With both models pinned MemAvailable is about 22.9 GB, so it would fall to about 6 GB, below the 8 GB abort line. mhr-spec-worker reloads unloaded models within about 60 s, so unloading them doesn't help unless the worker is paused.
+- Estimate (not measured), 3 headers at Q8 pow26: stageHeaders about 4.23M (+1.37M per header, from the 1- and 2-header receipts), stageInner about 1.04M (+0.28M per header),
+  verifyTx about 3.94M (same 2^20 outer, with 60.1). That is **about 3.07M per header**, plus submitHeaders. Prover RAM is the same as now.
+- The contract's `nh <= 2` check would need raising to 3, and the 3-header proof would need its own cheat run before adoption.
+
+### 60.3 Experiments b, c, d: not run this round
+
+- **b, fold by 8/16 in the final stage**, and **c, more values per leaf with an earlier stop**: both change the outer proof layout, so each needs a new 2^20 outer proof (about 16.7 GB). That is blocked by RAM for the same reason as 60.2.
+  Section 40's byte accounting still holds: arity 16 doubles the opened coset to save one layer, and an earlier stop grows the final polynomial more than it saves in paths. Expected effect is ±0, not a win.
+- **d, one more recursion layer**: needs a new wrapper AIR over a Poseidon-committed outer. That can't be built in one pass, and section 40 expects no gain, since the wrapper's on-chain shape matches the current outer. Not built.
+
+### 60.4 Round 7 summary
+
+| | gas per header | + submitHeaders | verifyTx | peak prover RAM | security outer / inner (claimed / provable) |
+|---|---|---|---|---|---|
+| baseline (section 55, 2 headers) | 4,113,586 | 4,284,898 | 4,608,503 | 16.69 GB | 104/68 · 110/65 |
+| **e: assembly fold (kept), 2 headers** | **3,779,351** | **3,950,662** | **3,940,032** | 16.69 GB (prover unchanged) | 104/68 · 110/65 |
+| a: 3 headers, inner Q8 pow26 + e | about 3.07M (estimate) | not measured | about 3.94M (estimate) | about 16.7 GB (estimate; inner 4.05 GB measured) | 104/68 · 106/66 |
+| a: 4 headers | skipped (2^21 outer, about 34 GB) | | | | |
+| b, c, d | not run (see 60.3) | | | | |
