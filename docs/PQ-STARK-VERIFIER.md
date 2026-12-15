@@ -2006,3 +2006,53 @@ Scott approved unloading the brain's models for this experiment only.
 **GPU note.** All the outer runs already use the experimental HIP library (libfplgpu.so, FPL_GPU=1). It speeds up proving but does not change RAM, so it does not move this wall.
 
 **Next step if this is retried.** Stop or redirect the direct 11435 client first, or run on a box without the models. Use a faster watchdog, or a cgroup memory limit (for example systemd-run -p MemoryMax) so the kernel kills only the prover.
+
+
+## 59. Round 7 (15 Dec 2026): committee rotation through the signed next_committee_root (no handover record, no node change)
+
+Scott chose the recommended route. The handover record and the epoch schedule are gone from 'FalconStarkBridge.sol'. Rotation now follows what the chain already signs.
+
+**How the chain commits the next committee.** Each header's ledger hash is sha256("pl-ledger:v4-seal" | inner_hash | next_committee_root | claim_root) (fd-pl 'qc_header::outer_hash_hex'). The committee signs that hash (4-of-6) inside the header statement, so the opening is covered by the signature.
+
+**What submitHeaders now does.**
+- It takes 'opens' as three words per header: inner_hash, next_committee_root and claim_root.
+- It checks the sha256 opening against the header's hash. A mismatch reverts with "opening".
+- It computes the committee root of that header's 6 key hashes and requires it to equal the previous header's opened next_committee_root. For the first header it uses the genesis value. A mismatch reverts with "committee". The previous header can sit inside the same batch.
+- The root is computed exactly as the chain computes current_committee_root:
+  - MiMC-7 over BN254, 91 rounds, constants sha256("falcon-pl-mimc7-bn254-v1|i");
+  - pk_leaf = mimc2 fold over 32 words of 16 coefficients;
+  - merkle8 with pk_leaf(0) padding;
+  - the 6 keys in lottery order (library 'FalconCommitteeRoot', all rounds unrolled).
+- Height, parent, network, replay and the verifier records (accepted, headersOf, comOf) are checked as before. The claim root is emitted in the event.
+
+**Keys and genesis.**
+- Keys enter once through 'registerKey(h)'. Anyone can call it, because the leaf is a pure function of the public key, and coefficients must be below q.
+- Genesis is trusted: the tip (height and hash) and the tip's next_committee_root.
+
+**Checked against real chain data** (falcon1 sigs-v2 records for 353131 and 353132, public fields only):
+- The opened sha256 equals both header hashes.
+- The Solidity root of 353131's committee is 072ed285…, its current_committee_root.
+- The Solidity root of 353132's committee is 1aacee70… That equals 353131's next_committee_root, so the real pair goes through the rotation check.
+
+**Gas (anvil receipts, full-size agg real pair, section 55 proof).**
+
+| | old bridge (section 55) | rotation bridge |
+|---|---|---|
+| submitHeaders, 2 headers | 143,425 | 342,623 |
+| gas per header incl. submit | 4,185,299 | 4,284,898 |
+| registerKey (once per new key) | – | 689,773 to 692,144 (≈44k if already registered) |
+
+The +100k per header is the two MiMC merkle8 trees (14 MiMC-7 calls each) plus the opening calldata. A loop-based first version cost 650,039 for the 2-header submit; unrolling the rounds and dropping the claim-root storage write brought it to 342,623.
+
+**Tests.**
+- 'test/FalconStarkBridge.t.sol': 20 unit tests with synthetic registered committees.
+  - Accepted: rotation across batches, rotation inside one batch.
+  - Rejected: wrong committee, old committee after rotation, committee order swapped, forged next root ("opening"), unregistered key, bad coefficient, broken parent (batch and tip), skipped height (batch and tip), same-session replay, re-proven headers, unverified session, headers not proven, wrong network, committee set mismatch, opens length.
+- 4 end-to-end tests with the real verifier and a real full-size proof of 353131→353132:
+  - accepted with rotation, then replay rejected;
+  - wrong genesis committee rejected;
+  - forged next root rejected;
+  - altered headers rejected.
+- Results: 121/121 on the default fixtures; 70/70 W2 + 20/20 + 4/4 bridge on the agg real pair with AIR cheat and cheat 13 still rejected.
+
+Not deployed. Any live use needs Scott's OK.

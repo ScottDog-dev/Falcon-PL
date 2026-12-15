@@ -6,7 +6,7 @@ import {FalconStarkBridge, IStarkW2Headers} from "../src/FalconStarkBridge.sol";
 import {LoaderW2} from "../test/StarkVerifierW2.t.sol";
 /// Local anvil measurement only. STARK_FILES = comma-separated proof files. One file: verifyTx (single tx). Several: submitChunk each (staged).
 /// SAMPLED_SET=<proof>.set.json (round 5 EXPERIMENTAL): stage with stageHeadersSampled (Merkle root over the set, sampled t = 4).
-/// BRIDGE=true (one file): also deploys FalconStarkBridge with the proof's headers as genesis schedule and submits the headers.
+/// BRIDGE=true (one file, real pair): also deploys FalconStarkBridge (genesis = 353130 tip + 353131 committee root), registers the keys and submits.
 contract SendW2 is Script, LoaderW2 {
     function run() external {
         string[] memory fs = vm.split(vm.envString("STARK_FILES"), ",");
@@ -21,19 +21,13 @@ contract SendW2 is Script, LoaderW2 {
         v.stageInner(ps[0].pub, ps[0].innerFin, ps[0].rootTrace, ps[0].rootComp, innerOod, sigTerms);
         if (fs.length == 1) v.verifyTx(ps[0]);
         else for (uint256 i = 0; i < fs.length; i++) v.submitChunk(ps[i]);
-        if (fs.length == 1 && vm.envOr("BRIDGE", false)) {
+        if (fs.length == 1 && vm.envOr("BRIDGE", false)) {   // real pair only: openings + committee keys from proofs/real_bridge.json
             bytes32 session = v.verify(ps[0]);
-            uint256 n = hdrData.length / 76; bytes memory h = hdrData;
-            uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
-            uint64[] memory fr = new uint64[](n); bytes32[] memory cs = new bytes32[](n); uint256 k = 0;
-            for (uint256 j = 0; j < n; j++) {
-                bytes32[] memory c6 = new bytes32[](6); for (uint256 i = 0; i < 6; i++) c6[i] = com[6 * j + i];
-                bytes32 c = keccak256(abi.encodePacked(c6));
-                if (k == 0 || cs[k - 1] != c) { fr[k] = h0 + uint64(j); cs[k] = c; k++; }
-            }
-            assembly { mstore(fr, k) mstore(cs, k) }
-            FalconStarkBridge br = new FalconStarkBridge(IStarkW2Headers(address(v)), 2300, h0 - 1, p0, fr, cs);
-            br.submitHeaders(session, hdrData, com);
+            string memory jb = vm.readFile("proofs/real_bridge.json"); bytes[] memory hs = vm.parseJsonBytesArray(jb, ".h");
+            bytes memory h = hdrData; uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
+            FalconStarkBridge br = new FalconStarkBridge(IStarkW2Headers(address(v)), 2300, h0 - 1, p0, vm.parseJsonBytes32(jb, ".root0"));
+            for (uint256 i = 0; i < hs.length; i++) br.registerKey(hs[i]);
+            br.submitHeaders(session, hdrData, com, vm.parseJsonBytes32Array(jb, ".open"));
         }
         vm.stopBroadcast();
     }

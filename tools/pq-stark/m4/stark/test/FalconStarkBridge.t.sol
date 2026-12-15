@@ -17,150 +17,156 @@ contract MockW2 is IStarkW2Headers {
     }
 }
 
+/// round 7: rotation through the opened next_committee_root (synthetic committees A, B, C of registered test polynomials)
 contract FalconStarkBridgeTest is Test {
     MockW2 m; FalconStarkBridge b;
-    bytes32[6] A; bytes32[6] B; bytes32 cA; bytes32 cB;
+    bytes32[6] A; bytes32[6] B; bytes32[6] C; bytes32 rA; bytes32 rB; bytes32 rC;
     bytes32 constant G = keccak256("genesis");
+    bytes32 constant CLAIM = keccak256("claim");
     uint32 constant NET = 2300;
 
+    function _poly(uint256 seed) internal pure returns (bytes memory h) {
+        h = new bytes(1024); for (uint256 i = 0; i < 512; i++) { uint16 v = uint16((seed * 7919 + i * 31 + i * i) % 12289); h[2 * i] = bytes1(uint8(v >> 8)); h[2 * i + 1] = bytes1(uint8(v)); }
+    }
+    function _root(bytes32[6] memory k) internal view returns (bytes32) { bytes32[] memory c = new bytes32[](6); for (uint256 i = 0; i < 6; i++) c[i] = k[i]; return b.committeeRoot(c, 0); }
     function setUp() public {
-        for (uint256 i = 0; i < 6; i++) { A[i] = keccak256(abi.encode("A", i)); B[i] = keccak256(abi.encode("B", i)); }
-        cA = keccak256(abi.encodePacked(A)); cB = keccak256(abi.encodePacked(B));
         m = new MockW2();
-        uint64[] memory f = new uint64[](1); f[0] = 0; bytes32[] memory c = new bytes32[](1); c[0] = cA;
-        b = new FalconStarkBridge(m, NET, 100, G, f, c);
+        b = new FalconStarkBridge(m, NET, 100, G, bytes32(0));
+        for (uint256 i = 0; i < 6; i++) { A[i] = b.registerKey(_poly(i)); B[i] = b.registerKey(_poly(10 + i)); C[i] = b.registerKey(_poly(20 + i)); }
+        rA = _root(A); rB = _root(B); rC = _root(C);
+        b = new FalconStarkBridge(m, NET, 100, G, rA);
+        for (uint256 i = 0; i < 6; i++) { b.registerKey(_poly(i)); b.registerKey(_poly(10 + i)); b.registerKey(_poly(20 + i)); }
     }
-    function _h(uint64 h, bytes32 parent, bytes32 hash) internal pure returns (bytes memory) { return abi.encodePacked(h, parent, hash, NET); }
-    function _hash(uint64 h) internal pure returns (bytes32) { return keccak256(abi.encode("blk", h)); }
-    function _com(bytes32[6] memory k, uint256 n) internal pure returns (bytes32[] memory c) { c = new bytes32[](6 * n); for (uint256 i = 0; i < c.length; i++) c[i] = k[i % 6]; }
-    function _com2(bytes32[6] memory k1, bytes32[6] memory k2) internal pure returns (bytes32[] memory c) { c = new bytes32[](12); for (uint256 i = 0; i < 6; i++) { c[i] = k1[i]; c[6 + i] = k2[i]; } }
-    function _submit(bytes32 s, bytes memory hd, bytes32[] memory c) internal { m.prove(s, hd, c); b.submitHeaders(s, hd, c); }
-    function _two(uint64 h0, bytes32 p0) internal view returns (bytes memory) { return abi.encodePacked(_h(h0, p0, _hash(h0)), _h(h0 + 1, _hash(h0), _hash(h0 + 1))); }
+    function _hash(bytes32 inner, bytes32 nxt) internal pure returns (bytes32) { return sha256(abi.encodePacked("pl-ledger:v4-seal", inner, nxt, CLAIM)); }
+    function _in(uint64 h) internal pure returns (bytes32) { return keccak256(abi.encode("inner", h)); }
+    /// a chain segment from h0: header i is signed by sig[i] and commits next_committee_root = nxt[i]
+    function _seg(uint64 h0, bytes32 p0, bytes32[] memory nxt) internal pure returns (bytes memory hd, bytes32[] memory op) {
+        op = new bytes32[](3 * nxt.length); bytes32 p = p0;
+        for (uint256 i = 0; i < nxt.length; i++) { bytes32 hs = _hash(_in(h0 + uint64(i)), nxt[i]); hd = abi.encodePacked(hd, h0 + uint64(i), p, hs, NET);
+            op[3 * i] = _in(h0 + uint64(i)); op[3 * i + 1] = nxt[i]; op[3 * i + 2] = CLAIM; p = hs; }
+    }
+    function _com(bytes32[6] memory k1, bytes32[6] memory k2, uint256 n) internal pure returns (bytes32[] memory c) {
+        c = new bytes32[](6 * n); for (uint256 i = 0; i < 6; i++) { c[i] = k1[i]; if (n > 1) c[6 + i] = k2[i]; }
+    }
+    function _n(bytes32 a) internal pure returns (bytes32[] memory x) { x = new bytes32[](1); x[0] = a; }
+    function _n2(bytes32 a, bytes32 c) internal pure returns (bytes32[] memory x) { x = new bytes32[](2); x[0] = a; x[1] = c; }
+    function _submit(bytes32 s, bytes memory hd, bytes32[] memory c, bytes32[] memory op) internal { m.prove(s, hd, c); b.submitHeaders(s, hd, c, op); }
 
-    function testChainOfTwoAccepted() public {
-        _submit("s1", _two(101, G), _com(A, 2));
-        assertEq(b.tipHeight(), 102); assertEq(b.tipHash(), _hash(102)); assertEq(b.headerAt(101), _hash(101));
-        _submit("s2", _h(103, _hash(102), _hash(103)), _com(A, 1)); assertEq(b.tipHeight(), 103);
+    function testRootsMatchChainFormat() public view { assertTrue(rA != rB && rB != rC && rA != bytes32(0)); assertEq(b.nextRoot(), rA); }
+    function testRotationAcrossBatches() public {
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n2(rA, rB));          // 101 by A (-> A), 102 by A (-> B)
+        _submit("s1", hd, _com(A, A, 2), op); assertEq(b.tipHeight(), 102); assertEq(b.nextRoot(), rB);
+        (hd, op) = _seg(103, b.tipHash(), _n(rC)); _submit("s2", hd, _com(B, B, 1), op);  // 103 by B (-> C)
+        assertEq(b.nextRoot(), rC);
     }
+    function testRotationInsideOneBatch() public {
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n2(rB, rC));          // 101 by A (-> B), 102 by B (-> C)
+        _submit("s", hd, _com(A, B, 2), op); assertEq(b.nextRoot(), rC);
+    }
+    function testWrongCommitteeRejected() public {
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rB)); m.prove("s", hd, _com(B, B, 1));
+        vm.expectRevert(bytes("committee")); b.submitHeaders("s", hd, _com(B, B, 1), op);
+    }
+    function testOldCommitteeAfterRotationRejected() public {
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n2(rB, rC)); m.prove("s", hd, _com(A, A, 2));   // 102 must be signed by B
+        vm.expectRevert(bytes("committee")); b.submitHeaders("s", hd, _com(A, A, 2), op);
+    }
+    function testCommitteeOrderMatters() public {
+        bytes32[6] memory A2 = A; (A2[0], A2[1]) = (A[1], A[0]);
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); m.prove("s", hd, _com(A2, A2, 1));
+        vm.expectRevert(bytes("committee")); b.submitHeaders("s", hd, _com(A2, A2, 1), op);
+    }
+    function testForgedNextRootRejected() public {
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); op[1] = rC;   // submitter claims a different next committee
+        m.prove("s", hd, _com(A, A, 1)); vm.expectRevert(bytes("opening")); b.submitHeaders("s", hd, _com(A, A, 1), op);
+    }
+    function testUnregisteredKeyRejected() public {
+        bytes32[6] memory X = A; X[3] = keccak256("unregistered");
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); m.prove("s", hd, _com(X, X, 1));
+        vm.expectRevert(bytes("key not registered")); b.submitHeaders("s", hd, _com(X, X, 1), op);
+    }
+    function testBadCoefficientKeyRejected() public { bytes memory h = _poly(99); h[0] = 0xff; vm.expectRevert(bytes("coef")); b.registerKey(h); }
     function testBrokenChainInBatchRejected() public {
-        bytes memory hd = abi.encodePacked(_h(101, G, _hash(101)), _h(102, keccak256("other"), _hash(102)));
-        m.prove("s", hd, _com(A, 2)); vm.expectRevert(bytes("parent")); b.submitHeaders("s", hd, _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n2(rA, rA)); hd[76 + 8] = bytes1(uint8(hd[76 + 8]) ^ 1);
+        m.prove("s", hd, _com(A, A, 2)); vm.expectRevert(bytes("parent")); b.submitHeaders("s", hd, _com(A, A, 2), op);
     }
     function testBrokenChainFromTipRejected() public {
-        bytes memory hd = _two(101, keccak256("fork")); m.prove("s", hd, _com(A, 2));
-        vm.expectRevert(bytes("parent")); b.submitHeaders("s", hd, _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, keccak256("fork"), _n(rA)); m.prove("s", hd, _com(A, A, 1));
+        vm.expectRevert(bytes("parent")); b.submitHeaders("s", hd, _com(A, A, 1), op);
     }
     function testSkippedHeightRejected() public {
-        bytes memory hd = abi.encodePacked(_h(101, G, _hash(101)), _h(103, _hash(101), _hash(103)));
-        m.prove("s", hd, _com(A, 2)); vm.expectRevert(bytes("height")); b.submitHeaders("s", hd, _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n2(rA, rA)); hd[76 + 7] = bytes1(uint8(103));
+        m.prove("s", hd, _com(A, A, 2)); vm.expectRevert(bytes("height")); b.submitHeaders("s", hd, _com(A, A, 2), op);
     }
     function testSkippedHeightFromTipRejected() public {
-        bytes memory hd = _h(102, G, _hash(102)); m.prove("s", hd, _com(A, 1));
-        vm.expectRevert(bytes("height")); b.submitHeaders("s", hd, _com(A, 1));
+        (bytes memory hd, bytes32[] memory op) = _seg(102, G, _n(rA)); m.prove("s", hd, _com(A, A, 1));
+        vm.expectRevert(bytes("height")); b.submitHeaders("s", hd, _com(A, A, 1), op);
     }
     function testReplaySameSessionRejected() public {
-        bytes memory hd = _two(101, G); _submit("s", hd, _com(A, 2));
-        vm.expectRevert(bytes("replay")); b.submitHeaders("s", hd, _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); _submit("s", hd, _com(A, A, 1), op);
+        vm.expectRevert(bytes("replay")); b.submitHeaders("s", hd, _com(A, A, 1), op);
     }
     function testReplayReprovedHeadersRejected() public {
-        bytes memory hd = _two(101, G); _submit("s1", hd, _com(A, 2));
-        m.prove("s2", hd, _com(A, 2)); vm.expectRevert(bytes("height")); b.submitHeaders("s2", hd, _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); _submit("s1", hd, _com(A, A, 1), op);
+        m.prove("s2", hd, _com(A, A, 1)); vm.expectRevert(bytes("height")); b.submitHeaders("s2", hd, _com(A, A, 1), op);
     }
     function testUnverifiedSessionRejected() public {
-        vm.expectRevert(bytes("not accepted")); b.submitHeaders("nope", _two(101, G), _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); vm.expectRevert(bytes("not accepted")); b.submitHeaders("nope", hd, _com(A, A, 1), op);
     }
     function testHeadersNotProvenRejected() public {
-        bytes memory hd = _two(101, G); m.prove("s", hd, _com(A, 2));
-        bytes memory other = _two(101, G); other[50] = bytes1(uint8(other[50]) ^ 1);
-        vm.expectRevert(bytes("headers")); b.submitHeaders("s", other, _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); m.prove("s", hd, _com(A, A, 1));
+        bytes memory other = abi.encodePacked(hd); other[50] = bytes1(uint8(other[50]) ^ 1);
+        vm.expectRevert(bytes("headers")); b.submitHeaders("s", other, _com(A, A, 1), op);
     }
     function testWrongNetworkRejected() public {
-        bytes memory hd = abi.encodePacked(uint64(101), G, _hash(101), uint32(2301)); m.prove("s", hd, _com(A, 1));
-        vm.expectRevert(bytes("network")); b.submitHeaders("s", hd, _com(A, 1));
-    }
-    function testUnknownCommitteeRejected() public {
-        bytes memory hd = _two(101, G); m.prove("s", hd, _com(B, 2));
-        vm.expectRevert(bytes("committee")); b.submitHeaders("s", hd, _com(B, 2));
+        bytes32 hs = _hash(_in(101), rA); bytes memory hd = abi.encodePacked(uint64(101), G, hs, uint32(2301));
+        bytes32[] memory op = new bytes32[](3); op[0] = _in(101); op[1] = rA; op[2] = CLAIM;
+        m.prove("s", hd, _com(A, A, 1)); vm.expectRevert(bytes("network")); b.submitHeaders("s", hd, _com(A, A, 1), op);
     }
     function testCommitteeSetMismatchRejected() public {
-        bytes memory hd = _two(101, G); m.prove("s", hd, _com(B, 2));
-        vm.expectRevert(bytes("committee set")); b.submitHeaders("s", hd, _com(A, 2));
+        (bytes memory hd, bytes32[] memory op) = _seg(101, G, _n(rA)); m.prove("s", hd, _com(B, B, 1));
+        vm.expectRevert(bytes("committee set")); b.submitHeaders("s", hd, _com(A, A, 1), op);
     }
-
-    // ---------------- committee rotation ----------------
-    function _handover(bytes32 s, uint64 from, bytes32[6] memory signer, bytes32 oldCom, bytes32[6] memory nk) internal returns (bytes memory rec) {
-        rec = b.handoverRecord(from, oldCom, keccak256(abi.encodePacked(nk)));
-        m.prove(s, rec, _com(signer, 1));
-    }
-    function testValidHandover() public {
-        bytes memory rec = _handover("h", 103, A, cA, B); b.submitHandover("h", rec, _com(A, 1), B);
-        assertEq(b.epochCount(), 2); assertEq(b.committeeAt(102), cA); assertEq(b.committeeAt(103), cB);
-        _submit("s1", _two(101, G), _com(A, 2));                       // 101, 102: old committee still in force
-        _submit("s2", _h(103, _hash(102), _hash(103)), _com(B, 1));   // 103: new committee
-        assertEq(b.tipHeight(), 103);
-    }
-    function testHandoverAcrossABatch() public {
-        bytes memory rec = _handover("h", 102, A, cA, B); b.submitHandover("h", rec, _com(A, 1), B);
-        _submit("s", _two(101, G), _com2(A, B)); assertEq(b.tipHeight(), 102);   // 101 by A, 102 by B in one proof
-    }
-    function testOldCommitteeAfterHandoverRejected() public {
-        bytes memory rec = _handover("h", 102, A, cA, B); b.submitHandover("h", rec, _com(A, 1), B);
-        bytes memory hd = _two(101, G); m.prove("s", hd, _com(A, 2));
-        vm.expectRevert(bytes("committee")); b.submitHeaders("s", hd, _com(A, 2));
-    }
-    function testForgedHandoverByOtherCommitteeRejected() public {
-        bytes memory rec = _handover("h", 103, B, cA, B);   // signed by B, not by the committee in force
-        vm.expectRevert(bytes("signer")); b.submitHandover("h", rec, _com(B, 1), B);
-    }
-    function testForgedHandoverWrongNewKeysRejected() public {
-        bytes32[6] memory C; for (uint256 i = 0; i < 6; i++) C[i] = keccak256(abi.encode("C", i));
-        bytes memory rec = _handover("h", 103, A, cA, B);  // A signed a handover to B
-        vm.expectRevert(bytes("handover hash")); b.submitHandover("h", rec, _com(A, 1), C);   // submitter claims C
-    }
-    function testHandoverFromHeaderStatementRejected() public {
-        bytes memory hd = _h(103, cA, _hash(103)); m.prove("h", hd, _com(A, 1));   // an ordinary header is not a handover
-        vm.expectRevert(bytes("not handover")); b.submitHandover("h", hd, _com(A, 1), B);
-    }
-    function testHandoverIntoThePastRejected() public {
-        _submit("s1", _two(101, G), _com(A, 2));
-        bytes memory rec = _handover("h", 102, A, cA, B);
-        vm.expectRevert(bytes("from")); b.submitHandover("h", rec, _com(A, 1), B);
-    }
-    function testHandoverReplayRejected() public {
-        bytes memory rec = _handover("h", 103, A, cA, B); b.submitHandover("h", rec, _com(A, 1), B);
-        vm.expectRevert(bytes("replay")); b.submitHandover("h", rec, _com(A, 1), B);
-        m.prove("h2", rec, _com(A, 1)); vm.expectRevert(bytes("signer")); b.submitHandover("h2", rec, _com(A, 1), B);   // A is no longer the newest
-    }
-    function testUnprovenHandoverRejected() public {
-        bytes memory rec = b.handoverRecord(103, cA, cB);
-        vm.expectRevert(bytes("not accepted")); b.submitHandover("x", rec, _com(A, 1), B);
+    function testOpensLengthRejected() public {
+        (bytes memory hd,) = _seg(101, G, _n(rA)); m.prove("s", hd, _com(A, A, 1));
+        vm.expectRevert(bytes("opens len")); b.submitHeaders("s", hd, _com(A, A, 1), new bytes32[](2));
     }
 }
 
-/// end to end with the real StarkVerifierW2 and a real proof (default: the 2-header test-committee fixture; STARK_BRIDGE_PROOF to override)
+/// end to end with the real StarkVerifierW2, a real full-size proof of Falcon testnet headers 353131 -> 353132 and their real openings and
+/// committee keys (proofs/real_bridge.json: public h polynomials, inner_hash / next_committee_root / claim_root, genesis root = 353131's
+/// current_committee_root). STARK_REAL_PAIR selects the proof (default proofs/r4_r2r.json).
 contract FalconStarkBridgeE2E is LoaderW2 {
-    function _e2e(string memory f) internal returns (FalconStarkBridge br, bytes32 session) {
-        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(f);
-        StarkVerifierW2 v = _deploy(prm); session = v.verify(p); v.verifyTx(p);
-        assertTrue(v.accepted(session));
-        uint256 n = hdrData.length / 76; bytes memory h = hdrData;
-        uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
-        uint64[] memory fr = new uint64[](n); bytes32[] memory cs = new bytes32[](n);
-        for (uint256 j = 0; j < n; j++) { fr[j] = h0 + uint64(j); bytes32[] memory c6 = new bytes32[](6); for (uint256 i = 0; i < 6; i++) c6[i] = com[6 * j + i]; cs[j] = keccak256(abi.encodePacked(c6)); }
-        uint256 k = 1; for (uint256 j = 1; j < n; j++) if (cs[j] != cs[k - 1]) { fr[k] = fr[j]; cs[k] = cs[j]; k++; }
-        assembly { mstore(fr, k) mstore(cs, k) }
-        br = new FalconStarkBridge(IStarkW2Headers(address(v)), 2300, h0 - 1, p0, fr, cs);
+    bytes32[] op;
+    function _e2e() internal returns (FalconStarkBridge br, bytes32 session) {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_REAL_PAIR", string("proofs/r4_r2r.json")));
+        StarkVerifierW2 v = _deploy(prm); session = v.verify(p); v.verifyTx(p); assertTrue(v.accepted(session));
+        string memory j = vm.readFile("proofs/real_bridge.json");
+        bytes[] memory hs = vm.parseJsonBytesArray(j, ".h"); op = vm.parseJsonBytes32Array(j, ".open");
+        bytes memory h = hdrData; uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
+        assertEq(h0, 353131);
+        br = new FalconStarkBridge(IStarkW2Headers(address(v)), 2300, h0 - 1, p0, vm.parseJsonBytes32(j, ".root0"));
+        for (uint256 i = 0; i < hs.length; i++) assertEq(br.registerKey(hs[i]), com[i]);   // the proof's committee key hashes = these real keys
     }
-    function testE2EBridgeAcceptsVerifiedHeaders() public {
-        (FalconStarkBridge br, bytes32 s) = _e2e(vm.envOr("STARK_BRIDGE_PROOF", string("proofs/w2h2.json")));
-        uint256 g = gasleft(); br.submitHeaders(s, hdrData, com); emit log_named_uint("bridge submitHeaders gas (in-EVM)", g - gasleft());
-        assertEq(br.tipHeight() + 1, uint64(bytes8(_slice8(hdrData, 0))) + hdrData.length / 76);
-        vm.expectRevert(bytes("replay")); br.submitHeaders(s, hdrData, com);
+    function testE2ERealPairAcceptedWithRotation() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e();
+        assertEq(br.committeeRoot(com, 1), op[1]);   // 353132's committee root = 353131's opened next_committee_root (1aacee70..)
+        uint256 g = gasleft(); br.submitHeaders(s, hdrData, com, op); emit log_named_uint("bridge submitHeaders gas (in-EVM)", g - gasleft());
+        assertEq(br.tipHeight(), 353132); assertEq(br.nextRoot(), op[4]);
+        vm.expectRevert(bytes("replay")); br.submitHeaders(s, hdrData, com, op);
     }
-    function testE2EBridgeRejectsAlteredHeaders() public {
-        (FalconStarkBridge br, bytes32 s) = _e2e(vm.envOr("STARK_BRIDGE_PROOF", string("proofs/w2h2.json")));
-        bytes memory h = hdrData; h[50] = bytes1(uint8(h[50]) ^ 1);
-        vm.expectRevert(bytes("headers")); br.submitHeaders(s, h, com);
+    function testE2EWrongGenesisCommitteeRejected() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e();
+        FalconStarkBridge b2 = new FalconStarkBridge(br.verifier(), 2300, 353130, br.tipHash(), op[1]);   // claims 353132's committee signs 353131
+        for (uint256 i = 0; i < 12; i++) { bytes[] memory hs = vm.parseJsonBytesArray(vm.readFile("proofs/real_bridge.json"), ".h"); b2.registerKey(hs[i]); }
+        vm.expectRevert(bytes("committee")); b2.submitHeaders(s, hdrData, com, op); br;
     }
-    function _slice8(bytes memory b, uint256 o) internal pure returns (bytes8 r) { assembly { r := mload(add(add(b, 32), o)) } }
+    function testE2EForgedNextRootRejected() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e(); op[1] = op[4];
+        vm.expectRevert(bytes("opening")); br.submitHeaders(s, hdrData, com, op);
+    }
+    function testE2ERejectsAlteredHeaders() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e(); bytes memory h = hdrData; h[50] = bytes1(uint8(h[50]) ^ 1);
+        vm.expectRevert(bytes("headers")); br.submitHeaders(s, h, com, op);
+    }
 }

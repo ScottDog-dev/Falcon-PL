@@ -3,7 +3,6 @@ pragma solidity ^0.8.25;
 // round 5 EXPERIMENTAL (exp 3, threshold sampling): signer set = one Merkle root over N test keys, t = 4 sampled per header.
 // Fixtures: STARK_SAMPLED (proof, default proofs/r5_s32.json) and STARK_SAMPLED_SET (leaves, default <proof>.set.json).
 import {StarkVerifierW2, StarkW2Sample} from "../src/StarkVerifierW2.sol";
-import {FalconStarkBridge, IStarkW2Headers} from "../src/FalconStarkBridge.sol";
 import {LoaderW2} from "./StarkVerifierW2.t.sol";
 
 contract SampledW2Test is LoaderW2 {
@@ -32,11 +31,7 @@ contract SampledW2Test is LoaderW2 {
         v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms);
         bytes32 session = v.verify(p); v.verifyTx(p); assertTrue(v.accepted(session));
         bytes32[] memory c = _com(); assertEq(v.comOf(keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]))), keccak256(abi.encodePacked(c)));
-        bytes memory h = hdrData; uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
-        uint64[] memory fr = new uint64[](1); fr[0] = h0; bytes32[] memory cs = new bytes32[](1);
-        bytes32[] memory c6 = new bytes32[](6); c6[0] = rt; c6[1] = bytes32(nset); cs[0] = keccak256(abi.encodePacked(c6));
-        FalconStarkBridge br = new FalconStarkBridge(IStarkW2Headers(address(v)), 2300, h0 - 1, p0, fr, cs);
-        br.submitHeaders(session, hdrData, c); assertEq(br.tipHeight(), h0 + uint64(hdrData.length / 76) - 1);
+        // round 7: the bridge now takes MiMC committee roots (chain format), so the sampled set id is checked at the verifier only
     }
     function testSampledWrongRootRejected() public { (StarkVerifierW2 v,) = _prep(); rt = bytes32(uint256(rt) ^ 1); vm.expectRevert(bytes("member")); _stage(v); }
     function testSampledWrongPathRejected() public { (StarkVerifierW2 v,) = _prep(); paths[3] = bytes32(uint256(paths[3]) ^ 1); vm.expectRevert(bytes("member")); _stage(v); }
