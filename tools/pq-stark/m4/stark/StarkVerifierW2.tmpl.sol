@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.25;
 
+/// Canonical batch (Scott, 15 Dec 2026): 6 headers per proof; 1..16 headers stay supported, 11 is the most per batch (stageHeaders nears the tx gas cap).
 /// @title StarkVerifierW2 (Falcon PQ STARK, M4 slice 5: wired outer circuit + in-circuit inner transcript and query indices)
 /// @notice slice 12 (D1): pub[10..14] = HR0, HR1, ch0, ch1, alpha (inner logup / composition challenges, fork-bound in the circuit).
 /// @notice pub = [R0, R1, R2, HF, H0]: inner roots, inner final transcript hash, inner transcript seed. The circuit replays the
@@ -845,7 +846,7 @@ library StarkW2Sig {
     function _p512(uint256 x) private pure returns (uint256) { for (uint256 i = 0; i < 9; i++) x = mulmod(x, x, P); return x; }
     function terms(bytes memory s, uint256 r, uint256 z, uint256 lbI, uint256 nqI, uint256 powI) public pure returns (uint256 seed, uint256[] memory d) {
         uint256 n = s.length / SIGB;
-        require(n > 0 && n <= 64 && s.length == n * SIGB, "sig len"); // 4 signatures per header, up to 16 headers (round 8)
+        require(n > 0 && n <= 4 * 16 && s.length == n * SIGB, "sig len"); // 4 signatures per header, up to 16 headers (round 8); canonical batch 6
         seed = uint256(keccak256(abi.encodePacked("fpl-m3-ring", "logup", lbI, nqI, powI, s))) & MASK;
         d = new uint256[](3 * n + 2);
         for (uint256 i = 0; i < n; i++) {

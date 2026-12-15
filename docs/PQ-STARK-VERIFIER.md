@@ -2177,3 +2177,24 @@ The per-header cost is dominated by staging (61.1), which recursion doesn't touc
 **Assembly fold (60.1) + 11 real headers per proof + inner Q8 pow26: 2,091,205 gas per header, 2,225,046 with the rotation bridge's submitHeaders.**
 That is −49.2% against the 4,113,586 baseline (−48.1% against 4,284,898 with submit). Security: outer 104/68, inner 106/66. One batch is 4 txs, every one under the 2^24 cap and 128 KB.
 For lower latency, N=6 gives 2,536,967 with submit using a 2^21 outer (34.8 GB).
+
+## 62. Decision (15 Dec 2026): N = 6 headers per proof is the canonical batch
+
+Scott chose 6 headers per batch for the STARK bridge ("Go with 6 headers per batch").
+
+**Measured N=6 figures** (section 61.1, anvil receipts, real headers 353131–353136, inner AggAir lb10 Q8 pow26, outer lb6 Q12 pow32):
+- **2,536,967 gas per header including the rotation bridge's submitHeaders** (2,396,185 before submit).
+  stageHeaders 8,366,418, stageInner 1,880,816, verifyTx 4,129,878, submitHeaders 844,688. Re-measured unchanged after this change.
+- **Prove time about 9.7 min** (inner 57.9 s + outer 522.9 s).
+- **Peak RAM 34.79 GB** (outer, maxrss).
+- **Proof about 124 KB** (prover proof_bytes 123,656 B; verifyTx calldata 96,196 B). It fits in one verify tx, but not by much.
+- Security: outer 104 claimed / 68 provable bits, inner 106 / 66.
+
+**What changed**
+- Contracts: comments record the canonical batch. The header cap stays at 16 and the signature cap at 64, so batches of 1..16 still work.
+  Named constants were tried, but they put StarkVerifierW2 67 B over EIP-170, so they were dropped. Sizes now: StarkVerifierW2 24,567 B, FalconStarkBridge 8,975 B.
+- Tests: the header-batch tests (STARK_HN, formerly STARK_H2) and the bridge end-to-end tests default to the N=6 fixtures (proofs/r8_n6.json, proofs/rb_6.json).
+  The end-to-end test checks that the default batch has 6 headers. The header tests now work for any batch of 2 or more.
+  Other sizes stay selectable through env; the 2-header pair still passes 4/4 with STARK_REAL_PAIR=proofs/r5_a2.json STARK_BRIDGE_JSON=proofs/real_bridge.json.
+- Scripts: `tools/pq-stark/m4/stark/batch_n6.sh` proves a batch with N=6 by default. SendW2's default openings file is proofs/rb_6.json.
+- Fixtures are not tracked in git, as before. They live in the local forge project.

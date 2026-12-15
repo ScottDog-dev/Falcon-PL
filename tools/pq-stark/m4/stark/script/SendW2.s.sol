@@ -23,7 +23,7 @@ contract SendW2 is Script, LoaderW2 {
         else for (uint256 i = 0; i < fs.length; i++) v.submitChunk(ps[i]);
         if (fs.length == 1 && vm.envOr("BRIDGE", false)) {   // real pair only: openings + committee keys from proofs/real_bridge.json
             bytes32 session = v.verify(ps[0]);
-            string memory jb = vm.readFile(vm.envOr("BRIDGE_JSON", string("proofs/real_bridge.json"))); bytes[] memory hs = vm.parseJsonBytesArray(jb, ".h");
+            string memory jb = vm.readFile(vm.envOr("BRIDGE_JSON", string("proofs/rb_6.json"))); bytes[] memory hs = vm.parseJsonBytesArray(jb, ".h");
             bytes memory h = hdrData; uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
             FalconStarkBridge br = new FalconStarkBridge(IStarkW2Headers(address(v)), 2300, h0 - 1, p0, vm.parseJsonBytes32(jb, ".root0"));
             for (uint256 i = 0; i < hs.length; i++) br.registerKey(hs[i]);

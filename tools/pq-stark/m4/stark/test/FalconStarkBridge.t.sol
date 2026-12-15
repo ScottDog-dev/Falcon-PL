@@ -135,20 +135,22 @@ contract FalconStarkBridgeTest is Test {
 
 /// end to end with the real StarkVerifierW2, a real full-size proof of Falcon testnet headers 353131 -> 353132 and their real openings and
 /// committee keys (proofs/real_bridge.json: public h polynomials, inner_hash / next_committee_root / claim_root, genesis root = 353131's
-/// current_committee_root). STARK_REAL_PAIR selects the proof (default proofs/r4_r2r.json); STARK_BRIDGE_JSON the openings (round 8: 2 to 16 headers).
+/// current_committee_root). Defaults are the canonical N=6 batch (353131..353136): STARK_REAL_PAIR selects the proof (default proofs/r8_n6.json) and STARK_BRIDGE_JSON the openings (default proofs/rb_6.json). Other sizes: e.g. the 2-header pair is proofs/r4_r2r.json + proofs/real_bridge.json.
 contract FalconStarkBridgeE2E is LoaderW2 {
     bytes32[] op;
     function _e2e() internal returns (FalconStarkBridge br, bytes32 session) {
-        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_REAL_PAIR", string("proofs/r4_r2r.json")));
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_REAL_PAIR", string("proofs/r8_n6.json")));
         StarkVerifierW2 v = _deploy(prm); session = v.verify(p); v.verifyTx(p); assertTrue(v.accepted(session));
-        string memory j = vm.readFile(vm.envOr("STARK_BRIDGE_JSON", string("proofs/real_bridge.json")));
+        string memory j = vm.readFile(vm.envOr("STARK_BRIDGE_JSON", string("proofs/rb_6.json")));
         bytes[] memory hs = vm.parseJsonBytesArray(j, ".h"); op = vm.parseJsonBytes32Array(j, ".open");
         bytes memory h = hdrData; uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
         assertEq(h0, 353131);
+        if (keccak256(bytes(vm.envOr("STARK_REAL_PAIR", string("proofs/r8_n6.json")))) == keccak256("proofs/r8_n6.json"))
+            assertEq(hdrData.length / 76, 6, "canonical batch is 6 headers");
         br = new FalconStarkBridge(IStarkW2Headers(address(v)), 2300, h0 - 1, p0, vm.parseJsonBytes32(j, ".root0"));
         for (uint256 i = 0; i < hs.length; i++) assertEq(br.registerKey(hs[i]), com[i]);   // the proof's committee key hashes = these real keys
     }
-    function testE2ERealPairAcceptedWithRotation() public {
+    function testE2ECanonicalBatchAcceptedWithRotation() public {
         (FalconStarkBridge br, bytes32 s) = _e2e();
         assertEq(br.committeeRoot(com, 1), op[1]);   // 353132's committee root = 353131's opened next_committee_root (1aacee70..)
         uint256 g = gasleft(); br.submitHeaders(s, hdrData, com, op); emit log_named_uint("bridge submitHeaders gas (in-EVM)", g - gasleft());
@@ -158,7 +160,7 @@ contract FalconStarkBridgeE2E is LoaderW2 {
     function testE2EWrongGenesisCommitteeRejected() public {
         (FalconStarkBridge br, bytes32 s) = _e2e();
         FalconStarkBridge b2 = new FalconStarkBridge(br.verifier(), 2300, 353130, br.tipHash(), op[1]);   // claims 353132's committee signs 353131
-        bytes[] memory hs = vm.parseJsonBytesArray(vm.readFile(vm.envOr("STARK_BRIDGE_JSON", string("proofs/real_bridge.json"))), ".h"); for (uint256 i = 0; i < hs.length; i++) b2.registerKey(hs[i]);
+        bytes[] memory hs = vm.parseJsonBytesArray(vm.readFile(vm.envOr("STARK_BRIDGE_JSON", string("proofs/rb_6.json"))), ".h"); for (uint256 i = 0; i < hs.length; i++) b2.registerKey(hs[i]);
         vm.expectRevert(bytes("committee")); b2.submitHeaders(s, hdrData, com, op); br;
     }
     function testE2EForgedNextRootRejected() public {

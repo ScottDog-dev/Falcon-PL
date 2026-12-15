@@ -188,6 +188,8 @@ contract FalconStarkBridge {
 
     /// accept the headers of one verified proof, in order, on top of the current tip.
     /// opens = per header (inner_hash, next_committee_root, claim_root): the preimage of that header's ledger hash.
+    // canonical batch (Scott, 15 Dec 2026): 6 headers per proof; a batch may hold 1..16 headers
+
     function submitHeaders(bytes32 session, bytes calldata hdrs, bytes32[] calldata com, bytes32[] calldata opens) external {
         uint256 n = _proven(session, hdrs, com);
         require(opens.length == 3 * n, "opens len");

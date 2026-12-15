@@ -357,16 +357,17 @@ contract StarkVerifierW2Test is LoaderW2 {
 
     // ---------------- round 3: header binding (2 distinct test headers, test committee) ----------------
     function _h2() internal returns (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) {
-        uint256[4] memory prm; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); v = _deploy(prm);
+        uint256[4] memory prm; (p, prm) = _load(vm.envOr("STARK_HN", string("proofs/r8_n6.json"))); v = _deploy(prm);
     }
     function _h2raw(bytes memory h) internal returns (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) {
-        uint256[4] memory prm; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); v = _deployRaw(prm);
+        uint256[4] memory prm; (p, prm) = _load(vm.envOr("STARK_HN", string("proofs/r8_n6.json"))); v = _deployRaw(prm);
         v.stageHeaders(h, sigBlob, com, lastPub[12], lastPub[7]);
         try v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms) {} catch {}
     }
-    function _hd() internal returns (bytes memory) { _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); return hdrData; }
-    function testTwoHeadersVerify() public {
-        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2(); assertEq(hdrData.length, 152); assertEq(sigBlob.length, 8 * 1065);
+    function _hd() internal returns (bytes memory) { _load(vm.envOr("STARK_HN", string("proofs/r8_n6.json"))); return hdrData; }
+    function testBatchHeadersVerify() public {
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2(); uint256 nh = hdrData.length / 76; assertGe(nh, 2);
+        assertEq(hdrData.length, 76 * nh); assertEq(sigBlob.length, 4 * nh * 1065); // default fixture: the canonical N=6 batch
         v.verify(p);
         bytes32 key = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
         assertEq(v.headersOf(key), keccak256(hdrData));
@@ -380,8 +381,8 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     /// header cheat (b): the two header statements swapped
     function testHeadersSwappedRejected() public {
-        bytes memory h0 = _hd(); bytes memory h = new bytes(152);
-        for (uint256 i = 0; i < 76; i++) { h[i] = h0[76 + i]; h[76 + i] = h0[i]; }
+        bytes memory h = _hd(); bytes memory first = new bytes(76); // swap the first and last headers of the batch
+        for (uint256 i = 0; i < 76; i++) { first[i] = h[i]; h[i] = h[h.length - 76 + i]; h[h.length - 76 + i] = first[i]; }
         (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
     }
     /// header cheat (c): header 2 at a different height
@@ -396,19 +397,19 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     /// a key outside the committee is rejected at staging
     function testNonCommitteeKeyRejected() public {
-        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); StarkVerifierW2 v = _deployRaw(prm);
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_HN", string("proofs/r8_n6.json"))); StarkVerifierW2 v = _deployRaw(prm);
         bytes memory sbl = sigBlob; sbl[1065 + 41 + 3] = bytes1(uint8(sbl[1065 + 41 + 3]) ^ 1);
         vm.expectRevert(); v.stageHeaders(hdrData, sbl, com, lastPub[12], lastPub[7]);
     }
     /// the same member twice in one header (fewer than 4 distinct signers) is rejected
     function testDuplicateMemberRejected() public {
-        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); StarkVerifierW2 v = _deployRaw(prm);
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_HN", string("proofs/r8_n6.json"))); StarkVerifierW2 v = _deployRaw(prm);
         bytes memory sbl = sigBlob; sbl[1065] = sbl[0];
         vm.expectRevert(); v.stageHeaders(hdrData, sbl, com, lastPub[12], lastPub[7]);
     }
     /// the real header's signatures are rejected by a verifier configured with the test committee
     function testWrongCommitteeRejected() public {
-        _load(vm.envOr("STARK_H2", string("proofs/w2h2.json"))); bytes32[] memory c2 = com;
+        _load(vm.envOr("STARK_HN", string("proofs/r8_n6.json"))); bytes32[] memory c2 = com;
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
         bytes32[] memory cw = new bytes32[](com.length); for (uint256 i = 0; i < cw.length; i++) cw[i] = c2[i % 6];
         vm.expectRevert(); v.stageHeaders(hdrData, sigBlob, cw, lastPub[12], lastPub[7]);
