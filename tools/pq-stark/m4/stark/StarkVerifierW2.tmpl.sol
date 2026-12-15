@@ -151,20 +151,21 @@ __ZFWD__
     function verifyTx(Proof calldata p) external {
         require(p.k0 == 0 && p.k1 == nQueries, "full range");
         bytes32 h = verify(p);
-        doneMask[h] = (1 << nQueries) - 1; keyOf[h] = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
+        doneMask[h] = (1 << nQueries) - 1; keyOf[h] = _sk(p.pub);
         emit Accepted(h);
     }
 
     /// Staged submit: any number of transactions, each covering a range of queries of the same proof.
     function submitChunk(Proof calldata p) external {
         bytes32 h = verify(p);
-        keyOf[h] = keccak256(abi.encodePacked(p.pub[4], p.pub[12], p.pub[7]));
+        keyOf[h] = _sk(p.pub);
         uint256 m = doneMask[h] | (((1 << (p.k1 - p.k0)) - 1) << p.k0);
         doneMask[h] = m;
         emit ChunkVerified(h, p.k0, p.k1);
         if (m == (1 << nQueries) - 1) emit Accepted(h);
     }
 
+    function _sk(uint256[15] calldata q) internal pure returns (bytes32) { return keccak256(abi.encodePacked(q[4], q[12], q[7])); }
     function accepted(bytes32 session) external view returns (bool) { return doneMask[session] == (1 << nQueries) - 1; }
 
     /// round 3 (header binding, replaces stageSigs): one staged transaction per proof with the N header statements (76 B each)
@@ -195,9 +196,11 @@ __ZFWD__
     /// slice 15 (exp 1): one staged transaction per proof with the inner OOD values (oz | hz | ogz). Runs the inner AIR check (D2)
     /// once and stores the D3 copy-binding sums for this proof's outer transcript (pub, innerFin, rootTrace, rootComp).
     function stageInner(uint256[15] calldata pub, uint256[] calldata innerFin, bytes32 rootTrace, bytes32 rootComp, uint256[] calldata v, uint256[] calldata d) external returns (bytes32 hk) {
-        bytes32 sk = keccak256(abi.encodePacked(pub[4], pub[12], pub[7]));
-        require(sigStaged[sk], "sigs");
-        require(keccak256(abi.encodePacked(d)) == sigTH[sk], "sig terms");
+        bytes32 sk = _sk(pub);
+        bytes32 dh = keccak256(abi.encodePacked(d));
+        // round 10: the result is filed under keccak(hk, keccak(d)) and only counts once stageHeaders has computed exactly these terms on
+        // chain (_transcript looks it up via sigTH), so stageInner may come first and the proof can ride with stageHeaders in one transaction.
+        if (sigStaged[sk]) require(dh == sigTH[sk], "sig terms");
         require(v.length == 2 * (mwInner + awInner) + 2, "inner ood len");
         for (uint256 i = 0; i < v.length; i++) require(v[i] < P, "inner ood range");
         require(StarkW2Inner.check(v, pub[7], pub[12], pub[13], pub[14], d, mwInner, awInner), "inner ood");
@@ -205,7 +208,8 @@ __ZFWD__
         hk = keccak256(abi.encodePacked(h0, rootComp));
         uint256 z = uint256(keccak256(abi.encodePacked(hk, uint256(100)))) & MASK;
         (uint256 a, uint256 b) = StarkW2Inner.oodAB(v, z, omegaT, h0, 62 + nBind);
-        innerAB[hk] = [a, b]; innerStaged[hk] = true;
+        bytes32 ik = keccak256(abi.encodePacked(hk, dh));
+        innerAB[ik] = [a, b]; innerStaged[ik] = true;
     }
 
     function _transcript(Proof calldata p, Ch memory c) internal view returns (bytes32 h) {
@@ -223,7 +227,8 @@ __ZFWD__
         bytes32 h0 = h;
         h = keccak256(abi.encodePacked(h, p.rootComp));
         // slice 15: the inner OOD values (and so the signatures, D2 and the D3 sums) must have been staged for exactly this transcript
-        require(innerStaged[h], "inner"); { uint256[2] memory ab = innerAB[h]; c.oA = ab[0]; c.oB = ab[1]; }
+        bytes32 ik = keccak256(abi.encodePacked(h, sigTH[_sk(p.pub)]));
+        require(innerStaged[ik], "inner"); { uint256[2] memory ab = innerAB[ik]; c.oA = ab[0]; c.oB = ab[1]; }
         c.z = uint256(keccak256(abi.encodePacked(h, uint256(100)))) & MASK;
         c.gz = mulmod(omegaT, c.z, P);
         { uint256 w8 = _powSmall(omegaT, 8); c.z8 = mulmod(w8, c.z, P); c.z16 = mulmod(w8, c.z8, P); c.z24 = mulmod(w8, c.z16, P); c.z32 = mulmod(w8, c.z24, P); }

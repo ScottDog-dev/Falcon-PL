@@ -2243,3 +2243,45 @@ Bridge (FalconStarkBridge, E2E over the 6 real headers with rotation): replay, w
 forge: **134 tests, 0 failed** (StarkVerifierW2 78, bridge unit 20, bridge E2E 9, sampled 7, older verifier 19, header gas 1). StarkVerifierW2 24,567 B (9 B under EIP-170), FalconStarkBridge 8,975 B.
 Fixtures (the proofs and openings under proofs/) are local and not tracked in git. The cheat proofs are env-selectable (STARK_CHEAT, STARK_CHEAT2..14), defaulting to proofs/n6_c<N>.json; the honest chunks are proofs/n6_k.c0.json and n6_k.c1.json.
 SendW2 has a TRY=true mode that sends stageInner and verifyTx with a fixed gas limit so a rejection is recorded on chain (used for 63.1).
+
+## 64. Round 10 (15 Dec 2026): stageHeaders + verifyTx in one transaction (live Sepolia saving)
+
+### 64.1 Why
+
+On Sepolia's current fork, a transaction pays at least 15,000 + 64 gas per calldata byte (the calldata floor). The first live run (section 63, report 3.1) showed verifyTx (96,196 B) and stageInner (33,252 B) paying that floor rather than their execution gas: 6,171,544 and 2,143,128. stageHeaders is computation-heavy (8.7M gas, small calldata), so carrying the proof in the same transaction hides the floor.
+
+### 64.2 Change (security checks unchanged)
+
+stageInner previously had to come after stageHeaders (it checked keccak(d) against the on-chain sigTH). It can now come first:
+- The inner AIR check still runs over the supplied signature terms d, exactly as before.
+- Its result is filed under keccak(hk, keccak(d)), where hk is the existing inner key (bound to the proof's public inputs). An entry for different terms, or for another transcript, is a different key, so nobody can overwrite or reuse a pending entry.
+- _transcript (verifyTx / submitChunk) looks the result up under keccak(hk, sigTH[sk]), where sigTH is what stageHeaders computed on chain from the real headers and signatures. So inner work only counts when its d equals the on-chain terms; otherwise verify reverts "inner".
+- If headers are already staged, stageInner still rejects wrong terms early ("sig terms"). The old order (headers, inner, verify) keeps working.
+- New stateless router StarkW2Batch.stageAndVerify(verifier, stageCall, verifyCall): checks the two selectors ("sel"), calls stageHeaders then verifyTx on the verifier, and bubbles any revert, so the transaction is all-or-nothing.
+- Helper _sk() replaces the repeated keccak(pub[4], pub[12], pub[7]). StarkVerifierW2 stays 24,567 B (9 B under EIP-170); StarkW2Batch 712 B.
+
+### 64.3 Tests
+
+test/BatchW2.t.sol (8 new): inner-first + batch accepted (key and headers hash checked); old order still accepted; inner-first without headers rejected "inner"; inner-first with tampered terms rejected "inner"; each of the 6 headers altered in the batch rejected; reuse of an inner result for another transcript rejected "inner"; router selector guard; all 14 full-size N=6 cheat proofs (section 63) rejected in the new order.
+forge: **142 tests, 0 failed** (134 existing + 8).
+
+### 64.4 Measurements
+
+Local anvil fork of Sepolia (same 6-header proof, heights 353131-353136): all 42 transactions succeeded; merged transaction 13,044,583 gas, 123,876 B calldata.
+Limits: 13.04M is under the 2^24 = 16,777,216 per-transaction cap (about 3.7M headroom). The transaction is about 124 KB against geth's ~128 KB (131,072 B) transaction-size limit, about 7 KB headroom. The N=6 proof has a fixed shape so this size does not vary, but a larger batch would not fit this way.
+
+Sepolia (chain 11155111), deployer 0x36d0Eb37b9F738c2b246fe1D5C2dCD9bf744A24E, libraries and periodic tables reused from the first deployment (identical code):
+
+| Step | Contract | Tx | Gas |
+|---|---|---|---|
+| deploy | StarkVerifierW2 0x1935a3bb0d303fade92102b06960f8890adf7873 | [tx](https://sepolia.etherscan.io/tx/0x875fed42cec03518897f6c67a32fb53cb6d37003a43212a4b858f6e4704f6ac9) | 43,221,767 |
+| deploy | StarkW2Batch 0x871d37d66e89a42ead15a94c5cb1ba2f28253ff4 | [tx](https://sepolia.etherscan.io/tx/0xb3cd052007b52ce2a1beb26621ca9895c25f3665b42454e93f3c54a1d3f450cc) | 1,306,678 |
+| stageInner | StarkVerifierW2 | [tx](https://sepolia.etherscan.io/tx/0x9253549c4246760547bdca1e7e7c4d168d8e677cbd56d6c7e1422d6be83f4322) | 2,143,128 |
+| stageHeaders + verifyTx | StarkW2Batch.stageAndVerify | [tx](https://sepolia.etherscan.io/tx/0xd24d50777908a0a712003a73e183aebaf4e646fda20f5b416aabc0461c98faa2) | 13,044,595 |
+| deploy | FalconStarkBridge 0x55438edb8b8cd383f3388051eb35dbb7196d8d8a | [tx](https://sepolia.etherscan.io/tx/0x8d7625445d52fa3ec7b5057112aca9860f4052cb1ef7260f06a3a15906f2b022) | 15,008,683 |
+| submitHeaders | FalconStarkBridge | [tx](https://sepolia.etherscan.io/tx/0xacb692e49f3060b324cd536b40d0d9e8474ff819de83587ff2ba57ab74b9c254) | 1,476,228 |
+
+Plus 36 registerKey. All 42 succeeded.
+Per header, live: (2,143,128 + 13,044,595 + 1,476,228) / 6 = **2,777,325 gas**, down from 3,083,983 in the first live run (-306,658, about 9.9%). The local (pre-fork pricing) test figure stays 2,536,967.
+
+SendW2: BATCH=true runs this order; PER_A / PER_B reuse deployed periodic tables; pass --libraries to reuse deployed libraries.
