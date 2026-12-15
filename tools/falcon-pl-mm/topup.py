@@ -49,10 +49,13 @@ def fmt(asset: str, raw: int) -> str:
 
 # ---------------------------------------------------------------- planner (pure)
 def plan_topups(bals, recipients, donors, targets, *, treasuries=(), floors=None, low_pct=80, keep_pct=125,
-                fee_reserve_fpl=50, max_run=None, busy=()):
+                fee_reserve_fpl=50, max_run=None, busy=(), deferred=None):
     """bals {wallet: {asset: int}} (FPL included); targets {asset: per-wallet target}.
     Returns (transfers, unmet, capped): transfers = [(src, dest, asset, amount, reason)];
-    unmet[asset] = shortfall no donor could cover; capped[asset] = shortfall held back by max_run."""
+    unmet[asset] = shortfall no donor could cover; capped[asset] = shortfall held back by max_run.
+    If a `deferred` dict is passed it receives shortfall that donors currently marked busy (a transaction of
+    theirs is still in flight) could cover once idle. That is a timing delay, not a lack of funds, so it is
+    NOT counted as unmet."""
     have = {w: {a: int(v) for a, v in x.items()} for w, x in bals.items()}
     floors = {a: int(v) for a, v in (floors or {}).items()}
     max_run = {a: int(v) for a, v in (max_run or {}).items()}
@@ -101,6 +104,14 @@ def plan_topups(bals, recipients, donors, targets, *, treasuries=(), floors=None
                 cap_left -= amt
                 left -= amt
                 plans.append((src, w, asset, amt, f"{asset} {why}"))
+            if left > 0 and cap_left > 0:
+                later = sum(max(0, donor_spare(d, asset)) for d in donors
+                            if d != w and d in busy and d in have and fee_ok(d))
+                if later > 0:
+                    d_amt = min(left, later)
+                    left -= d_amt
+                    if deferred is not None:
+                        deferred[asset] = deferred.get(asset, 0) + d_amt
             if left > 0:
                 (capped if cap_left <= 0 else unmet)[asset] = (capped if cap_left <= 0 else unmet).get(asset, 0) + left
     return plans, unmet, capped
@@ -211,35 +222,180 @@ def notify(key: str, text: str, throttle_s: float, env_file: str = "", now: floa
     return True
 
 
-def treasury_check(treasury: str, bal: dict, assets, floors, *, env_file="", low_runway_days=3.0, throttle_s=6 * 3600, now=None) -> list[str]:
-    """Low-water alerts for one treasury wallet: at/below floor, or runway under low_runway_days."""
+def _post(text: str, env_file: str = "", key: str = "") -> str:
+    """Single choke point for Discord posts from top-up alerts. Always logs an ALERT line."""
+    posted = None
+    try:
+        sys.path.insert(0, os.environ.get("FALCON_MM_DIR", "/opt/falcon-mm"))
+        from falcon_mm.alerts import _webhook_url, post_alert  # type: ignore
+        posted = "webhook" if _webhook_url(env_file) else "no-webhook-configured"
+        post_alert(text, env_file=env_file)
+    except Exception as e:  # alerting must never break a bot
+        posted = "post-failed:" + type(e).__name__
+    print(f"ALERT {key} [{posted}] {text}", flush=True)
+    return posted
+
+
+def notify_daily(key: str, text: str, env_file: str = "", now: float | None = None) -> bool:
+    """At most one post per key per London day (shared across the MM processes)."""
+    t = time.time() if now is None else now
+    day = london_day(t)
+
+    def gate(d):
+        days = d.setdefault("daily", {})
+        if days.get(key) == day:
+            return False
+        days[key] = day
+        return True
+    try:
+        if not shared_update(gate):
+            return False
+    except Exception:
+        return False
+    _post(text, env_file, key)
+    return True
+
+
+def cond_observe(key: str, bad: bool, now: float | None = None, *, confirm: int = 3, repeat_s: float = 24 * 3600) -> str | None:
+    """Shared condition tracker: "fire" after `confirm` consecutive bad runs, "remind" every repeat_s while it
+    stays bad, "recover" once when it clears after firing. Otherwise None."""
+    t = time.time() if now is None else now
+
+    def upd(d):
+        c = d.setdefault("cond", {}).setdefault(key, {"bad": 0, "active": False, "since": 0.0, "last": 0.0})
+        if bad:
+            c["bad"] = int(c.get("bad", 0)) + 1
+            if not c.get("active"):
+                if c["bad"] >= max(1, confirm):
+                    c.update(active=True, since=t, last=t)
+                    return "fire"
+                return None
+            if repeat_s > 0 and t - float(c.get("last", 0)) >= repeat_s:
+                c["last"] = t
+                return "remind"
+            return None
+        was = bool(c.get("active"))
+        c.update(bad=0, active=False)
+        return "recover" if was else None
+    try:
+        return shared_update(upd)
+    except Exception:
+        return None
+
+
+SUMMARY_HOUR = 8  # London hour after which the daily summary may post
+
+
+def daily_summary(env_file: str = "", now: float | None = None, max_age_s: float = 3 * 3600) -> bool:
+    """One folded line per London day: treasuries sitting at/below a floor with nothing blocked, plus rebalance
+    notes where the group has enough funds but they sit in non-donor wallets. Informational: no action unless
+    a separate real alert fired."""
+    t = time.time() if now is None else now
+    ldt = datetime.fromtimestamp(t, tz=timezone.utc).astimezone(LONDON)
+    day = london_day(t)
+    if ldt.hour < SUMMARY_HOUR:
+        return False
+
+    def build(d):
+        if d.get("summary_day") == day:
+            return None
+        tre, imb = [], []
+        for k, v in sorted((d.get("tre") or {}).items()):
+            if v.get("status") == "floor" and t - float(v.get("ts", 0)) <= max_age_s:
+                tre.append(f"{k.split(':', 1)[0]} {v.get('asset')} {v.get('text')}")
+        for k, v in sorted((d.get("imb") or {}).items()):
+            if t - float(v.get("ts", 0)) <= max_age_s:
+                imb.append(f"{k}: {v.get('text')}")
+        if not tre and not imb:
+            return None
+        d["summary_day"] = day
+        parts = []
+        if tre:
+            parts.append("treasury at/below floor, so treasury top-ups of these are off (nothing is blocked on them): " + "; ".join(tre))
+        if imb:
+            parts.append("rebalance notes: " + "; ".join(imb))
+        return "falcon-mm daily summary (informational): " + " | ".join(parts)
+    try:
+        text = shared_update(build)
+    except Exception:
+        return False
+    if not text:
+        return False
+    _post(text, env_file, "daily-summary")
+    return True
+
+
+def treasury_check(treasury: str, bal: dict, assets, floors, *, env_file="", low_runway_days=3.0, throttle_s=24 * 3600, now=None) -> list[str]:
+    """Treasury low-water handling for one treasury wallet.
+
+    * At/below floor: informational. Folded into the once-a-day summary, not posted on its own. The treasury
+      simply having none of an asset is not a fault; a top-up actually blocked by it is reported by group_check.
+    * Above floor but under low_runway_days of measured draw: a real heads-up, once per London day.
+    * Back above floor after being flagged (or after an older LOW alert): one recovery message.
+    Returns the assets that got an immediate (runway or recovery) post."""
+    t = time.time() if now is None else now
     sent = []
     for a in assets:
         b = int(bal.get(a, 0))
         fl = int((floors or {}).get(a, 0))
-        rw = runway_days(a, b - fl, now)
-        rws = "no treasury draw recorded yet" if rw is None else f"about {rw:.1f} days at the measured draw"
-        if b <= fl:
-            txt = f"falcon-mm treasury {treasury} LOW {a}: balance {fmt(a, b)} is at or below its floor {fmt(a, fl)}; top-up transfers of {a} from the treasury are off ({rws})."
-        elif rw is not None and rw < low_runway_days:
-            txt = f"falcon-mm treasury {treasury} low {a}: {fmt(a, b)} (floor {fmt(a, fl)}); runway {rws}."
-        else:
+        rw = runway_days(a, b - fl, t)
+        status = "floor" if b <= fl else ("runway" if rw is not None and rw < low_runway_days else "ok")
+        rec = {"status": status, "asset": a, "ts": t, "text": f"{fmt(a, b)} (floor {fmt(a, fl)})"}
+        old_key = f"tre-low:{treasury}:{a}"
+
+        def upd(d, rec=rec, status=status, a=a, old_key=old_key):
+            tre = d.setdefault("tre", {})
+            prev = (tre.get(f"{treasury}:{a}") or {}).get("status")
+            if prev is None and old_key in d["alerts"] and status == "ok":
+                prev = "floor"  # an older LOW alert went out before status tracking existed
+            tre[f"{treasury}:{a}"] = rec
+            if status == "ok":
+                d["alerts"].pop(old_key, None)
+            return prev
+        try:
+            prev = shared_update(upd)
+        except Exception:
             continue
-        if notify(f"tre-low:{treasury}:{a}", txt, throttle_s, env_file, now):
+        if status == "ok" and prev in ("floor", "runway"):
+            _post(f"falcon-mm treasury {treasury} recovered {a}: {fmt(a, b)} is back above its floor {fmt(a, fl)}.", env_file, f"tre-ok:{treasury}:{a}")
             sent.append(a)
+        elif status == "runway":
+            if notify_daily(f"tre-runway:{treasury}:{a}",
+                            f"falcon-mm treasury {treasury} low {a}: {fmt(a, b)} (floor {fmt(a, fl)}); about {rw:.1f} days left at the measured draw.",
+                            env_file, t):
+                sent.append(a)
+    daily_summary(env_file, t)
     return sent
 
 
-def group_check(pair: str, unmet: dict, group_have: dict, group_target: dict, *, env_file="", throttle_s=3 * 3600, now=None) -> list[str]:
+def group_check(pair: str, unmet: dict, group_have: dict, group_target: dict, *, env_file="", throttle_s=24 * 3600, now=None,
+                treasury_note: str = "") -> list[str]:
+    """Real alert only when a top-up is genuinely blocked for lack of funds: wallets are below the refill
+    threshold, no donor or treasury can cover it, AND the group as a whole holds less than its summed targets.
+    It must persist for 3 runs, then posts once (reminder once a day) and posts a recovery when it clears.
+    If the group holds enough overall but the surplus sits in wallets that don't donate, that is a rebalance
+    note for the daily summary, not an alert. Shortfalls that are only waiting on busy donors never reach here."""
+    t = time.time() if now is None else now
     sent = []
-    for a, short in sorted(unmet.items()):
-        if short <= 0:
-            continue
-        txt = (f"falcon-mm {pair} group below target: need {fmt(a, short)} more across wallets "
-               f"(group holds {fmt(a, group_have.get(a, 0))} vs summed target {fmt(a, group_target.get(a, 0))}; "
-               f"no maker surplus or treasury stock above floor left to move).")
-        if notify(f"group:{pair}:{a}", txt, throttle_s, env_file, now):
+    for a in sorted(set(group_target) | set(unmet)):
+        short = int(unmet.get(a, 0))
+        have, tgt = int(group_have.get(a, 0)), int(group_target.get(a, 0))
+        real = short > 0 and have < tgt
+        note_key = f"{pair}:{a}"
+        if short > 0 and not real:
+            text = f"{fmt(a, short)} short in some wallets, but the group holds {fmt(a, have)} vs summed target {fmt(a, tgt)}; the surplus sits in wallets that don't donate"
+            shared_update(lambda d, k=note_key, text=text: d.setdefault("imb", {}).__setitem__(k, {"ts": t, "text": text}))
+        else:
+            shared_update(lambda d, k=note_key: d.setdefault("imb", {}).pop(k, None))
+        ev = cond_observe(f"group:{pair}:{a}", real, t, confirm=3, repeat_s=throttle_s)
+        if ev in ("fire", "remind"):
+            txt = (f"falcon-mm {pair} top-up blocked: need {fmt(a, short)} more {a} for wallets below the refill threshold "
+                   f"(group holds {fmt(a, have)} vs summed target {fmt(a, tgt)}; no maker surplus or treasury stock above floor left to move)."
+                   f"{' ' + treasury_note if treasury_note else ''}{' (still)' if ev == 'remind' else ''}")
+            _post(txt, env_file, f"group:{pair}:{a}")
             sent.append(a)
+        elif ev == "recover":
+            _post(f"falcon-mm {pair} {a} top-up shortfall cleared: wallets are back above the refill threshold.", env_file, f"group-ok:{pair}:{a}")
     return sent
 
 
@@ -314,11 +470,12 @@ def build_plan(cfg: dict, state: dict, busy=(), now: float | None = None):
     daily = _ints(cfg, "TOPUP_DAILY", base)
     per_run = _ints(cfg, "TOPUP_MAX_RUN", base)
     max_run = {a: max(0, min(per_run.get(a, 1 << 200), daily.get(a, 1 << 200) - int(t["moved"].get(a, 0)))) for a in targets}
+    deferred: dict = {}
     transfers, unmet, capped = plan_topups(
         bals, makers + takers, makers, targets, treasuries=[w for w in tre if w in bals], floors=floors,
         low_pct=int(cfg.get("TOPUP_LOW_PCT", "80")), keep_pct=int(cfg.get("TOPUP_KEEP_PCT", "125")),
-        fee_reserve_fpl=int(cfg.get("FEE_RESERVE_FPL", "50")), max_run=max_run, busy=busy)
-    return {"base": base, "makers": makers, "takers": takers, "treasuries": tre, "targets": targets, "floors": floors,
+        fee_reserve_fpl=int(cfg.get("FEE_RESERVE_FPL", "50")), max_run=max_run, busy=busy, deferred=deferred)
+    return {"deferred": deferred, "base": base, "makers": makers, "takers": takers, "treasuries": tre, "targets": targets, "floors": floors,
             "bals": bals, "transfers": transfers, "unmet": unmet, "capped": capped}
 
 
@@ -353,6 +510,8 @@ def maybe_run(cfg: dict, state: dict, busy=(), *, force: bool = False, dry: bool
             if src in plan["treasuries"]:
                 record_treasury_out(asset, amt, t)
         done.append((src, dest, asset, amt))
+    if plan.get("deferred") and not plan["transfers"]:
+        ts["last"] = t - float(cfg.get("TOPUP_EVERY_S", "300")) + 30  # donors only busy: look again shortly
     if not plan["transfers"]:
         print("topup: nothing below its low threshold" if not (plan["unmet"] or plan["capped"]) else "topup: shortfall but nothing movable", flush=True)
     if plan["capped"]:
