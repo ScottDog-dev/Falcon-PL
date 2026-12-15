@@ -845,7 +845,7 @@ library StarkW2Sig {
     function _p512(uint256 x) private pure returns (uint256) { for (uint256 i = 0; i < 9; i++) x = mulmod(x, x, P); return x; }
     function terms(bytes memory s, uint256 r, uint256 z, uint256 lbI, uint256 nqI, uint256 powI) public pure returns (uint256 seed, uint256[] memory d) {
         uint256 n = s.length / SIGB;
-        require(n > 0 && n <= 8 && s.length == n * SIGB, "sig len"); // 4 signatures per header, up to 2 headers
+        require(n > 0 && n <= 64 && s.length == n * SIGB, "sig len"); // 4 signatures per header, up to 16 headers (round 8)
         seed = uint256(keccak256(abi.encodePacked("fpl-m3-ring", "logup", lbI, nqI, powI, s))) & MASK;
         d = new uint256[](3 * n + 2);
         for (uint256 i = 0; i < n; i++) {
@@ -1052,7 +1052,7 @@ library StarkW2Hdr {
     uint256 internal constant L2 = 34034726;
     function build(bytes calldata hdrs, bytes calldata sb, bytes32[] calldata com) public pure returns (bytes memory s) {
         uint256 nh = hdrs.length / HB;
-        require(nh > 0 && nh <= 2 && hdrs.length == nh * HB && sb.length == 4 * nh * SB && com.length == 6 * nh, "hdr len");
+        require(nh > 0 && nh <= 16 && hdrs.length == nh * HB && sb.length == 4 * nh * SB && com.length == 6 * nh, "hdr len");
         s = new bytes(4 * nh * 2056);
         uint256[] memory st = new uint256[](25); uint256[] memory tt = new uint256[](25); uint256[] memory rct = new uint256[](24);
         bytes memory blk = new bytes(192); uint256[] memory dtmp = new uint256[](5);

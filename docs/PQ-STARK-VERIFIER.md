@@ -2110,3 +2110,70 @@ Outer blocks from m3 (agg, real headers 353131–353134, 4 signers each at commi
 | a: 3 headers, inner Q8 pow26 + e | about 3.07M (estimate) | not measured | about 3.94M (estimate) | about 16.7 GB (estimate; inner 4.05 GB measured) | 104/68 · 106/66 |
 | a: 4 headers | skipped (2^21 outer, about 34 GB) | | | | |
 | b, c, d | not run (see 60.3) | | | | |
+
+## 61. Round 8 (15 Dec 2026): full-resource push — headers per proof, earlier FRI stop, recursion scope
+
+Every number in this section is measured: anvil receipts (--hardfork prague) or prover output on the brain, with `/usr/bin/time -v` maxrss.
+Setup: outer lb6 Q12 pow32 (104 claimed / 68 provable), with the section 60.1 assembly fold. For N ≥ 3 the inner is AggAir lb10 Q8 pow26
+(106 / 66); the 2-header baseline is inner lb10 Q9 pow20 (110 / 65). Inputs are the real consecutive Falcon testnet headers 353131–353141
+(public fields from falcon1 sigs-v2; signers at committee positions 1, 2, 4, 5). Every batch goes through the rotation bridge: genesis 353130 plus 353131's
+committee root, then each header's committee root equals the previous header's opened next_committee_root.
+
+Brain resources: mhr-spec-worker stopped and disabled (Scott, t366u). brain-research-ai paused during the runs, then restarted. Both models unloaded
+through the Ollama API (keep_alive 0). The 2^22 run held both pinned models through the gate's /_gate/hold lease API, so no queued request could reload them.
+Every run had a cgroup MemoryMax and a 0.5 s MemAvailable < 8 GB watchdog; no watchdog abort happened.
+
+### 61.1 Results
+
+Tx count per batch: stageHeaders + stageInner + verifyTx (+ submitHeaders on the bridge). registerKey is a one-time cost of about 690k per new key.
+
+| variant | headers | stageHeaders | stageInner | verifyTx (calldata B) | total | **per header** | + submitHeaders | **per header with submit** | outer rows | prove inner + outer | peak RAM (outer) | result |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| baseline (60.1 fold) | 2 | 2,857,973 | 760,696 | 3,940,032 (92,836) | 7,558,701 | 3,779,351 | 342,623 | 3,950,662 | 2^20 | 24.5 s + about 310 s | 16.69 GB | pass |
+| **a, N=3** | 3 | 4,227,709 | 1,040,093 | 3,945,826 (93,220) | 9,213,628 | **3,071,209** | 468,174 | **3,227,267** | 2^20 (8,121 blocks) | 36.3 + 425.2 s | 17.67 GB | pass |
+| **a, N=4** | 4 | 5,600,864 | 1,320,084 | 4,106,745 (95,524) | 11,027,693 | **2,756,923** | 593,638 | **2,905,333** | 2^21 (10,569) | 38.7 + 438.4 s | 32.42 GB | pass |
+| **a, N=6** | 6 | 8,366,418 | 1,880,816 | 4,129,878 (96,196) | 14,377,112 | **2,396,185** | 844,688 | **2,536,967** | 2^21 (15,465) | 57.9 + 522.9 s | 34.79 GB | pass |
+| **a, N=11** | 11 | 15,275,202 | 3,290,756 | 4,437,292 (100,708) | 23,003,250 | **2,091,205** | 1,472,252 | **2,225,046** | 2^22 (27,705) | 103.7 + 1,176.1 s | 67.89 GB | pass |
+| c, earlier stop (4 FRI layers, 128 final coeffs), N=2 | 2 | 2,857,955 | 760,686 | 4,399,378 (91,172) | 8,018,019 | 4,009,010 | 342,595 | 4,180,307 | 2^20 | 20.1 + 354.8 s | 16.98 GB | **fail: +459k** |
+| c, N=3 | 3 | 4,227,709 | 1,040,093 | 4,383,416 (90,564) | 9,651,218 | 3,217,073 | 468,174 | 3,373,131 | 2^20 | 36.3 + 285.9 s | 18.08 GB | **fail: +438k** |
+
+Notes:
+- **Every N fits one verify tx.** At N=11 the verify calldata is 100,708 B and stageHeaders is 15.28M gas, which is 91% of the 2^24 per-tx cap. **N = 11 is the most per batch**
+  without splitting stageHeaders. With N = 12 stageHeaders would pass the cap (about 1.39M per header).
+- **The curve flattens toward about 1.8M per header.** From N=6 to N=11 the marginal cost is 1,725,228 per header (1,850,740 with submit). Staged signatures (about 1.39M) and inner OOD
+  (about 0.28M) are paid per header, and the verify tx (3.9–4.4M) is shared. Halving the per-header cost again would need cheaper signature staging, not a cheaper verifier.
+- verifyTx sits close to the EIP-7623 calldata floor: at N=11, 4,437,292 gas against a 4,008,100 floor. Verifier compute cuts beyond about 0.4M can't help.
+- **Cheats at N=3 (all rejected):** inner AIR cheat (FPL_CHEAT_AIR, honest outer) reverts with "inner ood"; cheat 13 (wrong copy binding) is rejected.
+  StarkVerifierW2 70/70 with the 3-header proof as the honest fixture (tampered values and nodes, header cheats, transcript cheats). FalconStarkBridgeE2E 4/4 at N=3 (real rotation
+  over 3 headers, replay, wrong genesis committee, forged next root, altered headers). N=4/6/11 were accepted end to end on anvil, bridge included.
+- Contract changes kept: header cap `nh <= 16`, signature cap `n <= 64`, and the E2E test and SendW2 take the openings file from env (STARK_BRIDGE_JSON / BRIDGE_JSON).
+  StarkVerifierW2 is still 24,567 B (9 B under EIP-170).
+
+### 61.2 Experiments b and c (FRI final stage)
+
+- **c (earlier stop) fails.** MIN_FINAL 128 (prover and verifier) drops one FRI layer and saves 1,664 B of verify calldata. But the 128-coefficient final check at 12 queries costs
+  more than it saves: verifyTx +459,346 (N=2) and +437,590 (N=3).
+- With the final Horner loop in calldata assembly, measured with the size limit disabled:
+  - fold 2+8 with 16 final coefficients: verifyTx **3,880,193** (−59,839);
+  - c: 3,910,763.
+  So c still loses by 30,570 even with assembly. The assembly Horner needs StarkVerifierW2 at 24,804 B, **228 B over EIP-170**. It is not committed, and would need about 230 B moved into a library first.
+- **b (fold by 16 in the final stage) was not built.** An exact multiproof model of this proof's FRI layout matches the real proof: 419 values and 695 nodes modelled, against 420 and 691 real.
+  It gives −19 words for 8,8,8,16 (final 64), which is less than c's measured −52 words, and c already loses on gas. b would also need new fold-16 code in a verifier that has 9 B of room.
+
+### 61.3 Experiment d: one more recursion layer (scope, not prototyped)
+
+Scope:
+1. A Poseidon-committed variant of the outer (trace, setup, composition and FRI trees). Today they are keccak, and a keccak AIR (about 2,600 columns) can't be wrapped within RAM.
+2. A wrapper AIR that verifies that outer proof: 12 queries × (3 trees about 25 deep + 5 FRI layers) of Poseidon paths, the leaf hashes of about 35 columns × 2 points, the DEEP and fold arithmetic, and the transcript. That is a circuit of about the same size as wire2 itself.
+3. A wrapper prover and its on-chain verifier.
+
+Estimated effort: about 2–3 weeks for one engineer, plus a new audit surface. Estimated cost: about +17 GB and +5–8 min of proving.
+
+Expected gain: none on verify gas. The wrapper's on-chain verifier has the same shape as the current outer verifier (Q12 lb6, about 35 columns), and verifyTx is already close to the calldata floor.
+The per-header cost is dominated by staging (61.1), which recursion doesn't touch. A smaller final proof would need a non-post-quantum SNARK wrapper, which is excluded. **Not recommended.**
+
+### 61.4 Best combination
+
+**Assembly fold (60.1) + 11 real headers per proof + inner Q8 pow26: 2,091,205 gas per header, 2,225,046 with the rotation bridge's submitHeaders.**
+That is −49.2% against the 4,113,586 baseline (−48.1% against 4,284,898 with submit). Security: outer 104/68, inner 106/66. One batch is 4 txs, every one under the 2^24 cap and 128 KB.
+For lower latency, N=6 gives 2,536,967 with submit using a 2^21 outer (34.8 GB).
