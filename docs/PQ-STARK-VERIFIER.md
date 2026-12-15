@@ -2198,3 +2198,48 @@ Scott chose 6 headers per batch for the STARK bridge ("Go with 6 headers per bat
   Other sizes stay selectable through env; the 2-header pair still passes 4/4 with STARK_REAL_PAIR=proofs/r5_a2.json STARK_BRIDGE_JSON=proofs/real_bridge.json.
 - Scripts: `tools/pq-stark/m4/stark/batch_n6.sh` proves a batch with N=6 by default. SendW2's default openings file is proofs/rb_6.json.
 - Fixtures are not tracked in git, as before. They live in the local forge project.
+
+## 63. Round 9 (15 Dec 2026): full-size N=6 cheat matrix
+
+All proofs here are full size and use the canonical N=6 batch (real Falcon testnet headers 353131–353136, inner AggAir lb10 Q8 pow26, outer lb6 Q12 pow32, one chunk, 2^21 outer rows).
+They were generated on the brain, 3 at a time, with the Ollama models unloaded and held at the gate, a MemAvailable < 8 GB watchdog (never fired), and a cgroup MemoryMax per run.
+Each cheat proof was also sent to a local anvil chain (--hardfork prague): honest staging first, then `stageInner` and `verifyTx` as real transactions. The revert reason was read back by replaying the failed transaction.
+
+### 63.1 Prover cheats at N=6 (14 classes, all rejected)
+
+| # | cheat (prover side) | forge test | anvil: rejected at | reason | outer prove / peak RSS |
+|---|---|---|---|---|---|
+| 1 | wrong opened leaf value in the wiring | testInvalidWiringRejected | verifyTx | ood | 1,011 s / 33.9 GB |
+| 2 | flipped Merkle direction (query index no longer matches the transcript) | testWrongQueryIndexRejected | verifyTx | ood | 749 s / 33.9 GB |
+| 3 | wrong inner OOD value absorbed by the transcript | testWrongTranscriptInputRejected | stageInner | inner ood | 845 s / 33.8 GB |
+| 4 | wrong in-circuit challenge Z + 1 | testWrongChallengeCheatRejected | stageInner | sig terms | 840 s / 33.5 GB |
+| 5 | wrong direction bit in the y product | testWrongBitCheatRejected | verifyTx | ood | 829 s / 33.9 GB |
+| 6 | wrong public inner fin coefficient | testWrongFinCheatRejected | verifyTx | ood | 898 s / 33.7 GB |
+| 7 | wrong inverse hint | testWrongInverseHintCheatRejected | verifyTx | ood | 1,324 s / 33.4 GB |
+| 8 | wrong fold-weight (kappa) hint | testWrongKappaHintCheatRejected | verifyTx | ood | 1,416 s / 33.7 GB |
+| 9 | wrong carried register | testWrongRegisterCheatRejected | verifyTx | ood | 844 s / 33.3 GB |
+| 10 | wrong Kz value | testWrongKzCheatRejected | verifyTx | ood | 642 s / 33.9 GB |
+| 11 | wrong leaf with a valid Merkle path (FPL_CHEAT_LEAF) | testWrongLeafValidPathCheatRejected | stageInner | inner ood | 856 s / 33.7 GB |
+| 12 | wrong inner logup challenge ch0 + 1 | testWrongInnerChallengeCheatRejected | stageInner | sig terms | 914 s / 33.9 GB |
+| 13 | wrong inner OOD copy binding | testWrongInnerOodBindingCheatRejected | stageInner | inner ood | 995 s / 33.8 GB |
+| 14 | inner trace breaks the AIR, outer proof honest (FPL_CHEAT_AIR; h_low true) | testInnerAirCheatRejected | stageInner | inner ood | 813 s / 33.8 GB |
+
+Prove times are higher than the 523 s of the honest N=6 run because 3 proofs shared the CPU and GPU. Peak RSS is the outer maxrss.
+
+### 63.2 Honest N=6
+
+- Honest proof (r8_n6.json) accepted on anvil: stageHeaders 8,366,418, stageInner 1,880,816, verifyTx 4,129,878, submitHeaders 844,688, every transaction status 1 (section 61/62 figures, re-run).
+- Honest 2-chunk N=6 proof (prove 527 s, 34.0 GB; chunks 80,328 B and 80,264 B): accepted by testStagedChunksAccept, and a tampered chunk is rejected by testStagedTamperedChunkRejected.
+
+### 63.3 Header, signature and bridge cheats at N=6 (new forge tests, real N=6 fixture)
+
+Verifier (StarkVerifierW2): each of the 6 headers altered in turn, two middle headers swapped, one header dropped (5 against a proof of 6), a duplicated header, the nonce of the last signature flipped,
+the public key of the last signature flipped (not the committee member), two signers swapped between headers, and the staged signature terms tampered. All rejected.
+Existing tests now run at N=6 as well: header 2 altered, headers swapped, height changed, header replaced by header 1, non-committee key, duplicate member, wrong committee, wrong signature data and challenge, short or unstaged data.
+Bridge (FalconStarkBridge, E2E over the 6 real headers with rotation): replay, wrong genesis committee, forged next root (first, middle and last opening), altered headers, skipped height ("height"), wrong network ("network"), short openings ("opens len"). All rejected.
+
+### 63.4 Totals
+
+forge: **134 tests, 0 failed** (StarkVerifierW2 78, bridge unit 20, bridge E2E 9, sampled 7, older verifier 19, header gas 1). StarkVerifierW2 24,567 B (9 B under EIP-170), FalconStarkBridge 8,975 B.
+Fixtures (the proofs and openings under proofs/) are local and not tracked in git. The cheat proofs are env-selectable (STARK_CHEAT, STARK_CHEAT2..14), defaulting to proofs/n6_c<N>.json; the honest chunks are proofs/n6_k.c0.json and n6_k.c1.json.
+SendW2 has a TRY=true mode that sends stageInner and verifyTx with a fixed gas limit so a rejection is recorded on chain (used for 63.1).

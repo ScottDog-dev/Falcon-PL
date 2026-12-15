@@ -167,6 +167,30 @@ contract FalconStarkBridgeE2E is LoaderW2 {
         (FalconStarkBridge br, bytes32 s) = _e2e(); op[1] = op[4];
         vm.expectRevert(bytes("opening")); br.submitHeaders(s, hdrData, com, op);
     }
+    // ---- round 9: N=6 bridge cheats ----
+    function testE2EMiddleOpeningForgedRejected() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e(); op[3 * 3 + 1] = op[1];   // header 4's next_committee_root replaced
+        vm.expectRevert(); br.submitHeaders(s, hdrData, com, op);
+    }
+    function testE2ELastOpeningForgedRejected() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e(); op[3 * 5] = op[0];   // last header's inner_hash replaced
+        vm.expectRevert(bytes("opening")); br.submitHeaders(s, hdrData, com, op);
+    }
+    function testE2ESkippedHeightRejected() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e();
+        FalconStarkBridge b2 = new FalconStarkBridge(br.verifier(), 2300, 353131, bytes32(hdrData.length), vm.parseJsonBytes32(vm.readFile(vm.envOr("STARK_BRIDGE_JSON", string("proofs/rb_6.json"))), ".root0"));
+        vm.expectRevert(bytes("height")); b2.submitHeaders(s, hdrData, com, op);   // tip is already 353131: the batch starts at 353131
+    }
+    function testE2EWrongNetworkRejected() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e();
+        bytes memory h = hdrData; uint64 h0; bytes32 p0; assembly { h0 := shr(192, mload(add(h, 32))) p0 := mload(add(h, 40)) }
+        FalconStarkBridge b2 = new FalconStarkBridge(br.verifier(), 9999, h0 - 1, p0, vm.parseJsonBytes32(vm.readFile(vm.envOr("STARK_BRIDGE_JSON", string("proofs/rb_6.json"))), ".root0"));
+        vm.expectRevert(bytes("network")); b2.submitHeaders(s, hdrData, com, op);
+    }
+    function testE2EShortOpeningsRejected() public {
+        (FalconStarkBridge br, bytes32 s) = _e2e(); bytes32[] memory o2 = new bytes32[](op.length - 3); for (uint256 i = 0; i < o2.length; i++) o2[i] = op[i];
+        vm.expectRevert(bytes("opens len")); br.submitHeaders(s, hdrData, com, o2);
+    }
     function testE2ERejectsAlteredHeaders() public {
         (FalconStarkBridge br, bytes32 s) = _e2e(); bytes memory h = hdrData; h[50] = bytes1(uint8(h[50]) ^ 1);
         vm.expectRevert(bytes("headers")); br.submitHeaders(s, h, com, op);

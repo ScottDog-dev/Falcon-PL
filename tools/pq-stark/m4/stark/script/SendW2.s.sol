@@ -18,6 +18,12 @@ contract SendW2 is Script, LoaderW2 {
         string memory ss = vm.envOr("SAMPLED_SET", string(""));
         if (bytes(ss).length == 0) v.stageHeaders(hdrData, sigBlob, com, ps[0].pub[12], ps[0].pub[7]);
         else _stageSampled(v, ss, ps[0].pub[12], ps[0].pub[7]);
+        if (vm.envOr("TRY", false)) {   // round 9 (cheat proofs): send each step as its own transaction and keep going when one is rejected
+            // an explicit gas limit makes forge send the call as a transaction even though it reverts (no gas estimation)
+            (bool ok1,) = address(v).call{gas: 16_000_000}(abi.encodeCall(v.stageInner, (ps[0].pub, ps[0].innerFin, ps[0].rootTrace, ps[0].rootComp, innerOod, sigTerms))); ok1;
+            (bool ok2,) = address(v).call{gas: 16_000_000}(abi.encodeCall(v.verifyTx, (ps[0]))); ok2;
+            vm.stopBroadcast(); return;
+        }
         v.stageInner(ps[0].pub, ps[0].innerFin, ps[0].rootTrace, ps[0].rootComp, innerOod, sigTerms);
         if (fs.length == 1) v.verifyTx(ps[0]);
         else for (uint256 i = 0; i < fs.length; i++) v.submitChunk(ps[i]);

@@ -71,7 +71,7 @@ contract LoaderW2 is Test {
 }
 
 contract StarkVerifierW2Test is LoaderW2 {
-    function _f() internal view returns (string memory) { return vm.envOr("STARK_PROOF", string("proofs/w2.json")); }
+    function _f() internal view returns (string memory) { return vm.envOr("STARK_PROOF", string("proofs/r8_n6.json")); }
     function _s() internal returns (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) { uint256[4] memory prm; (p, prm) = _load(_f()); v = _deploy(prm); }
 
     function testHonestProofVerifies() public {
@@ -138,13 +138,13 @@ contract StarkVerifierW2Test is LoaderW2 {
     /// prover wired a wrong opened leaf value (chain no longer reaches the public root): must be rejected
     function testInvalidWiringRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT", string("proofs/w2c1.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT", string("proofs/n6_c1.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
     function testStagedChunksAccept() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p0; StarkVerifierW2.Proof memory p1;
-        (p0, prm) = _load(vm.envOr("STARK_CHUNK0", string("proofs/w2k.c0.json")));
-        (p1, prm) = _load(vm.envOr("STARK_CHUNK1", string("proofs/w2k.c1.json")));
+        (p0, prm) = _load(vm.envOr("STARK_CHUNK0", string("proofs/n6_k.c0.json")));
+        (p1, prm) = _load(vm.envOr("STARK_CHUNK1", string("proofs/n6_k.c1.json")));
         StarkVerifierW2 v = _deploy(prm);
         bytes32 h = v.verify(p0);
         v.submitChunk(p0);
@@ -154,7 +154,7 @@ contract StarkVerifierW2Test is LoaderW2 {
     }
     function testStagedTamperedChunkRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p1;
-        (p1, prm) = _load(vm.envOr("STARK_CHUNK1", string("proofs/w2k.c1.json")));
+        (p1, prm) = _load(vm.envOr("STARK_CHUNK1", string("proofs/n6_k.c1.json")));
         StarkVerifierW2 v = _deploy(prm);
         p1.preVals[0] ^= 1;
         vm.expectRevert(); v.submitChunk(p1);
@@ -181,13 +181,13 @@ contract StarkVerifierW2Test is LoaderW2 {
     /// prover flipped one Merkle direction bit: the path no longer matches the index derived from the inner transcript
     function testWrongQueryIndexRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT2", string("proofs/w2c2.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT2", string("proofs/n6_c2.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
     /// prover changed one inner OOD value absorbed by the transcript: the chain no longer reaches HF
     function testWrongTranscriptInputRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT3", string("proofs/w2c3.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT3", string("proofs/n6_c3.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 
@@ -261,14 +261,14 @@ contract StarkVerifierW2Test is LoaderW2 {
     /// prover cheat 13: one public inner OOD value differs from the transcript cell that absorbed it (copy binding breaks)
     function testWrongInnerOodBindingCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT13", string("proofs/w2c13.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT13", string("proofs/n6_c13.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
     /// inner proof whose committed trace breaks the inner AIR (FPL_CHEAT_AIR): the outer proof itself is honest (h_low = true),
     /// so only the D2 check rejects it
     function testInnerAirCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT14", string("proofs/w2c14.json"))); StarkVerifierW2 v = _deployRaw(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT14", string("proofs/n6_c14.json"))); StarkVerifierW2 v = _deployRaw(prm);
         v.stageHeaders(hdrData, sigBlob, com, lastPub[12], lastPub[7]);
         vm.expectRevert(bytes("inner ood")); v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms);
         vm.expectRevert(bytes("inner")); v.verify(p);
@@ -283,13 +283,13 @@ contract StarkVerifierW2Test is LoaderW2 {
     /// prover feeds a wrong inner logup challenge (ch0 + 1): the ch0 fork block no longer ends at pub[12]
     function testWrongInnerChallengeCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT12", string("proofs/w2c12.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT12", string("proofs/n6_c12.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
     /// prover feeds a wrong in-circuit challenge (Z + 1): the fork block no longer ends at pub[7]
     function testWrongChallengeCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT4", string("proofs/w2c4.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT4", string("proofs/n6_c4.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
     /// slice 7: the public fin list is bound to the fin transcript cells; a changed coefficient breaks the binding
@@ -305,25 +305,25 @@ contract StarkVerifierW2Test is LoaderW2 {
     /// prover flips one direction bit in the y running product (index bits unchanged)
     function testWrongBitCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT5", string("proofs/w2c5.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT5", string("proofs/n6_c5.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
     /// prover publishes a wrong fin coefficient (and runs Horner over it)
     function testWrongFinCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT6", string("proofs/w2c6.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT6", string("proofs/n6_c6.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
     /// slice 9: prover puts a wrong DEEP inverse hint (iz_0 + 1) in the Horner block
     function testWrongInverseHintCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT7", string("proofs/w2c7.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT7", string("proofs/n6_c7.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 
     function testWrongLeafValidPathCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT11", string("proofs/w2c11.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT11", string("proofs/n6_c11.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 
@@ -334,13 +334,13 @@ contract StarkVerifierW2Test is LoaderW2 {
 
     function testWrongRegisterCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT9", string("proofs/w2c9.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT9", string("proofs/n6_c9.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 
     function testWrongKzCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT10", string("proofs/w2c10.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT10", string("proofs/n6_c10.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 
@@ -351,7 +351,7 @@ contract StarkVerifierW2Test is LoaderW2 {
     /// slice 9: prover puts a wrong fold weight hint (kappa_0 + 1)
     function testWrongKappaHintCheatRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p;
-        (p, prm) = _load(vm.envOr("STARK_CHEAT8", string("proofs/w2c8.json"))); StarkVerifierW2 v = _deploy(prm);
+        (p, prm) = _load(vm.envOr("STARK_CHEAT8", string("proofs/n6_c8.json"))); StarkVerifierW2 v = _deploy(prm);
         vm.expectRevert(); v.verify(p);
     }
 
@@ -396,6 +396,59 @@ contract StarkVerifierW2Test is LoaderW2 {
         (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
     }
     /// a key outside the committee is rejected at staging
+    // ---- round 9: N=6 header and signature cheats (the default fixture is the canonical 6-header batch) ----
+    /// any single header of the batch altered after proving (parent, hash, height, network bytes): the inner message no longer matches
+    function testEachHeaderAlteredRejected() public {
+        uint256 nh = _hd().length / 76; assertEq(nh, 6);
+        for (uint256 j = 0; j < nh; j++) {
+            bytes memory h = _hd(); h[76 * j + 8 + 3] = bytes1(uint8(h[76 * j + 8 + 3]) ^ 1); // inside the parent hash
+            (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
+        }
+    }
+    /// two middle headers swapped (linkage order broken)
+    function testMiddleHeadersSwappedRejected() public {
+        bytes memory h = _hd(); bytes memory t = new bytes(76);
+        for (uint256 i = 0; i < 76; i++) { t[i] = h[2 * 76 + i]; h[2 * 76 + i] = h[3 * 76 + i]; h[3 * 76 + i] = t[i]; }
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// a header dropped from the batch (5 headers against a proof of 6)
+    function testDroppedHeaderRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory h = hdrData; bytes memory h5 = new bytes(h.length - 76); for (uint256 i = 0; i < h5.length; i++) h5[i] = h[i];
+        vm.expectRevert(); v.stageHeaders(h5, sigBlob, com, lastPub[12], lastPub[7]);
+    }
+    /// a header repeated in place of another (duplicate height)
+    function testDuplicateHeaderInBatchRejected() public {
+        bytes memory h = _hd(); for (uint256 i = 0; i < 76; i++) h[5 * 76 + i] = h[4 * 76 + i];
+        (StarkVerifierW2 v, StarkVerifierW2.Proof memory p) = _h2raw(h); vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// bad signature material: the nonce of the last signature of the last header flipped (another HashToPoint c)
+    function testLastSignatureNonceTamperedRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory s = sigBlob; s[s.length - 1065 + 5] = bytes1(uint8(s[s.length - 1065 + 5]) ^ 1); v.stageHeaders(hdrData, s, com, lastPub[12], lastPub[7]);
+        vm.expectRevert(bytes("inner")); v.verify(p);
+    }
+    /// bad signature material: the public key h of the last signature of the last header is not the committee member's
+    function testLastSignatureKeyTamperedRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory s = sigBlob; s[s.length - 1065 + 41 + 3] = bytes1(uint8(s[s.length - 1065 + 41 + 3]) ^ 1);
+        vm.expectRevert(); v.stageHeaders(hdrData, s, com, lastPub[12], lastPub[7]);
+    }
+    /// bad signature material: a signer of header 4 replaced by another member's signature block (wrong member index for that key)
+    function testSignerSwappedBetweenHeadersRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory s = sigBlob; for (uint256 i = 0; i < 1065; i++) { bytes1 t = s[i]; s[i] = s[(4 * 4 + 1) * 1065 + i]; s[(4 * 4 + 1) * 1065 + i] = t; }
+        vm.expectRevert(); v.stageHeaders(hdrData, s, com, lastPub[12], lastPub[7]);
+    }
+    /// staged signature terms tampered: stageInner must refuse
+    function testSigTermsTamperedRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(_f()); StarkVerifierW2 v = _deploy(prm);
+        uint256[] memory t = sigTerms; uint256[] memory t2 = new uint256[](t.length); for (uint256 i = 0; i < t.length; i++) t2[i] = t[i];
+        t2[t2.length - 3] = addmod(t2[t2.length - 3], 1, PP);
+        StarkVerifierW2 v2 = _deployRaw(prm); v2.stageHeaders(hdrData, sigBlob, com, lastPub[12], lastPub[7]);
+        vm.expectRevert(); v2.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, t2); v;
+    }
+
     function testNonCommitteeKeyRejected() public {
         uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(vm.envOr("STARK_HN", string("proofs/r8_n6.json"))); StarkVerifierW2 v = _deployRaw(prm);
         bytes memory sbl = sigBlob; sbl[1065 + 41 + 3] = bytes1(uint8(sbl[1065 + 41 + 3]) ^ 1);
