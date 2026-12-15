@@ -50,6 +50,8 @@ class PairConfig:
     fee_buffer_fpl: str = "50"
     fee_reserve_fpl: str = "50"
     expiry_blocks: str = "40"
+    # Taker order expiry. Empty means use expiry_blocks. Makers want long-lived quotes; takers don't.
+    taker_expiry_blocks: str = ""
     tick_s: str = "20"
     interval_s: str = "15"
 
@@ -63,6 +65,9 @@ class PairConfig:
 
     def base_raw(self) -> int:
         return 10 ** self.base_decimals
+
+    def taker_expiry(self) -> int:
+        return int(self.taker_expiry_blocks or self.expiry_blocks)
 
     def is_paused(self) -> bool:
         if self.paused:
@@ -81,6 +86,8 @@ class MmConfig:
     amm_max_pool_frac: Decimal = Decimal("0.02")
     rebalance_enabled: bool = True
     wallet_transfer_first: bool = True
+    # Optional [topup] section: low_pct/keep_pct thresholds, treasury_floors, max_run, commit_wait_s, low_runway_days.
+    topup: dict[str, Any] = field(default_factory=dict)
     state_dir: str = "/var/lib/falcon-mm"
     health_file: str = "/var/lib/falcon-mm/health.json"
     state_file: str = "/var/lib/falcon-mm/state.json"
@@ -97,6 +104,11 @@ class MmConfig:
     cancel_all_file: str = ""
     tick_s: float = 20.0
     alert_min_interval_s: int = 900
+    # Book / inventory condition alerts: ticks a condition must persist before it fires, and the
+    # reminder interval while it stays bad (0 = never remind).
+    book_alert_confirm_ticks: int = 4
+    inv_alert_confirm_ticks: int = 2
+    alert_repeat_s: int = 21600
 
     @property
     def dry_writes(self) -> bool:
@@ -144,6 +156,7 @@ def _pair(name: str, raw: dict[str, Any]) -> PairConfig:
         fee_buffer_fpl=_s(raw.get("fee_buffer_fpl"), "50"),
         fee_reserve_fpl=_s(raw.get("fee_reserve_fpl"), "50"),
         expiry_blocks=_s(raw.get("expiry_blocks"), "40"),
+        taker_expiry_blocks=_s(raw.get("taker_expiry_blocks"), ""),
         tick_s=_s(raw.get("tick_s"), "20"),
         interval_s=_s(raw.get("interval_s"), "15"),
     )
@@ -183,6 +196,10 @@ def load_config(path: str) -> MmConfig:
         cancel_all_file=_s(raw.get("cancel_all_file")),
         tick_s=float(raw.get("tick_s", 20)),
         alert_min_interval_s=int(raw.get("alert_min_interval_s", 900)),
+        book_alert_confirm_ticks=int(raw.get("book_alert_confirm_ticks", 4)),
+        inv_alert_confirm_ticks=int(raw.get("inv_alert_confirm_ticks", 2)),
+        alert_repeat_s=int(raw.get("alert_repeat_s", 21600)),
+        topup=dict(raw.get("topup") or {}),
     )
 
 

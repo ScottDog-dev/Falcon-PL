@@ -11,7 +11,9 @@ from falcon_mm.caps import DailyCaps, london_day
 from falcon_mm.config import load_config, pair_to_mm_env, public_summary
 from falcon_mm.inventory import WalletBal, gaps_for_pair, below_target
 from falcon_mm.rebalance import plan_amm_swaps, plan_wallet_transfers
+from falcon_mm.alerts import AlertGate
 from falcon_mm.service import Engine
+from unittest import mock
 
 
 def write_cfg(tmp, **overrides):
@@ -276,6 +278,108 @@ class TestCancelAllEngine(unittest.TestCase):
             self.assertEqual(calls, [("cancel-order", "--who", "mmeth01", "--order-id", "2")])
             self.assertEqual(eth["placed"], [])
             self.assertEqual(eth["transfers"], [])
+
+
+class TestAlertDedupe(unittest.TestCase):
+    def test_gate_once_per_day_and_condition_lifecycle(self):
+        g = AlertGate()
+        self.assertTrue(g.allow_daily("cap:X", "2026-12-14"))
+        self.assertFalse(g.allow_daily("cap:X", "2026-12-14"))
+        self.assertTrue(g.allow_daily("cap:X", "2026-12-15"))
+        evs = [g.observe("book", True, t, confirm=3, repeat_s=1000) for t in (0, 10, 20, 30, 500, 1100)]
+        self.assertEqual(evs, [None, None, "fire", None, None, "remind"])
+        self.assertEqual(g.observe("book", False, 1200), "recover")
+        self.assertIsNone(g.observe("book", False, 1300))
+        g2 = AlertGate.from_dict(g.to_dict())
+        self.assertIsNone(g2.observe("book", True, 2000, confirm=3))  # a flap needs to persist again
+
+    def test_state_survives_restart_without_refiring(self):
+        g = AlertGate()
+        for t in range(3):
+            g.observe("book", True, t, confirm=3)
+        g2 = AlertGate.from_dict(g.to_dict())
+        self.assertIsNone(g2.observe("book", True, 10, confirm=3, repeat_s=1000))
+
+
+class TestAlertEngine(unittest.TestCase):
+    def _engine(self, tmp, accounts, book, **pair_over):
+        path = write_cfg(tmp, mode="live", topup={"low_pct": 80, "keep_pct": 125, "fee_reserve_fpl": 5})
+        cfg = load_config(path)
+        cfg.book_alert_confirm_ticks = 3
+        cfg.inv_alert_confirm_ticks = 1
+        for k, v in pair_over.items():
+            setattr(cfg.pairs["ETH-FPL"], k, v)
+        cfg.rebalance_enabled = False
+        return cfg, Engine(cfg, io_factory=lambda env: FakeIO(env, accounts=accounts, book=book))
+
+    def test_daily_cap_message_once_per_day(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("falcon_mm.service.post_alert", return_value=True) as pa:
+            accounts = {"mmeth01": (50000, 3 * 10 ** 18, 1), "mmeth02": (50000, 3 * 10 ** 18, 1), "mmtakereth01": (50000, 10 ** 18, 1)}
+            cfg, eng = self._engine(tmp, accounts, {"bids": [{"price": 49500}], "asks": [{"price": 50500}]},
+                                    daily_cap_base=1, daily_cap_fpl=1)
+            for _ in range(6):
+                eng.tick({})
+            texts = [c.args[0] for c in pa.call_args_list if "daily cap" in c.args[0]]
+            self.assertEqual(len(texts), 1)
+            self.assertIn("once per day", texts[0])
+
+    def test_wallet_to_wallet_topup_does_not_use_daily_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts = {"mmeth01": (50000, 4 * 10 ** 18, 1), "mmeth02": (50000, 0, 1), "mmtakereth01": (50000, 10 ** 18, 1)}
+            cfg, eng = self._engine(tmp, accounts, {"bids": [{"price": 49500}], "asks": [{"price": 50500}]},
+                                    daily_cap_base=1, daily_cap_fpl=1)
+            cfg.rebalance_enabled = True
+            cfg.mode = "shadow"
+            eth = eng.tick({})["pairs"]["ETH-FPL"]
+            self.assertTrue(eth["transfers"])
+            self.assertEqual(eng.caps.used.get("ETH-FPL", {}).get("base", 0), 0)
+
+    def test_empty_book_alert_needs_persistence_is_deduped_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("falcon_mm.service.post_alert", return_value=True) as pa:
+            accounts = {"mmeth01": (50000, 3 * 10 ** 18, 1), "mmeth02": (50000, 3 * 10 ** 18, 1), "mmtakereth01": (50000, 10 ** 18, 1)}
+            book = {"bids": [], "asks": []}
+            cfg, eng = self._engine(tmp, accounts, book)
+            eng.io_factory = lambda env: FakeIO(env, accounts=accounts, book=book)
+            pair = cfg.pairs["ETH-FPL"]
+            for _ in range(2):
+                eng._book_condition(pair, 0, 0)
+            self.assertEqual(pa.call_count, 0)  # a flicker is not an alert
+            for _ in range(10):
+                eng._book_condition(pair, 0, 0)
+            self.assertEqual([("EMPTY book" in c.args[0]) for c in pa.call_args_list], [True])
+            eng._book_condition(pair, 2, 2)
+            self.assertEqual(pa.call_count, 2)
+            self.assertIn("recovered", pa.call_args_list[-1].args[0])
+            eng._book_condition(pair, 2, 2)
+            self.assertEqual(pa.call_count, 2)
+
+    def test_inventory_alert_only_below_refill_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("falcon_mm.service.post_alert", return_value=True) as pa:
+            tgt = 10 ** 18
+            accounts = {"mmeth01": (50000, 3 * tgt, 1), "mmeth02": (50000, 3 * tgt, 1), "mmtakereth01": (50000, int(tgt * 0.93), 1)}
+            cfg, eng = self._engine(tmp, accounts, {"bids": [{"price": 49500}], "asks": [{"price": 50500}]})
+            eng.tick({})
+            self.assertFalse([c for c in pa.call_args_list if "inventory" in c.args[0]])
+            accounts["mmtakereth01"] = (50000, int(tgt * 0.5), 1)
+            for _ in range(4):
+                eng.tick({})
+            inv = [c.args[0] for c in pa.call_args_list if "inventory" in c.args[0]]
+            self.assertEqual(len(inv), 1)
+            self.assertIn("80% refill threshold", inv[0])
+            accounts["mmtakereth01"] = (50000, tgt, 1)
+            eng.tick({})
+            self.assertTrue([c for c in pa.call_args_list if "inventory recovered" in c.args[0]])
+
+
+class TestTakerExpiry(unittest.TestCase):
+    def test_taker_expiry_falls_back_to_expiry_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(write_cfg(tmp))
+            p = cfg.pairs["ETH-FPL"]
+            p.expiry_blocks = "60"
+            self.assertEqual(p.taker_expiry(), 60)
+            p.taker_expiry_blocks = "20"
+            self.assertEqual(p.taker_expiry(), 20)
 
 
 if __name__ == "__main__":

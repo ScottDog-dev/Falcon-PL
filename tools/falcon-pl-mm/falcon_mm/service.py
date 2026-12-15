@@ -10,15 +10,16 @@ import time
 from typing import Any, Callable
 
 from .alerts import AlertGate, post_alert
-from .caps import DailyCaps
+from .caps import DailyCaps, london_day
 from .config import MmConfig, PairConfig, pair_to_mm_env, public_summary
 from .inventory import WalletBal, below_target, gaps_for_pair, snapshot, total
-from .rebalance import AmmSwap, Transfer, plan_amm_swaps, plan_wallet_transfers
+from .rebalance import AmmSwap, Transfer, plan_amm_swaps, plan_wallet_transfers, plan_wallet_transfers_ex
 
 # Reuse the proven pair-generic maker/taker, including the one-sided book fix.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mm  # noqa: E402
 import mmtaker  # noqa: E402
+import topup  # noqa: E402
 
 
 def load_json(path: str, default):
@@ -35,6 +36,13 @@ def save_json(path: str, obj) -> None:
     with open(tmp, "w") as f:
         json.dump(obj, f, indent=1, sort_keys=True)
     os.replace(tmp, path)
+
+
+def _fmt(raw: int, decimals: int) -> str:
+    """Human amount from raw units (trimmed to 4 dp)."""
+    if decimals <= 0:
+        return str(int(raw))
+    return f"{int(raw) / 10 ** decimals:.4f}".rstrip("0").rstrip(".") or "0"
 
 
 def _short(out: str) -> str:
@@ -134,21 +142,31 @@ class Engine:
         if short:
             bits = ", ".join(f"{g.wallet} {g.asset} have={g.have} target={g.target}" for g in short)
             print(f"inventory short {pair.pair}: {bits}", flush=True)
-            self._alert(
-                f"inv:{pair.pair}",
-                f"falcon-mm [{self.cfg.mode}] {pair.pair} inventory below target: {bits}",
-                now=now,
-            )
+        self._inventory_condition(pair, short, now=now)
 
+        tcfg = self.cfg.topup or {}
         if self.cfg.rebalance_enabled and self.cfg.wallet_transfer_first:
-            xfers = plan_wallet_transfers(bals, gaps)
+            floors = {k: int(v) for k, v in (tcfg.get("treasury_floors") or {}).items()}
+            treasuries = [t for t in self.cfg.treasury_wallets if t in bals]
+            xfers, unmet, capped = plan_wallet_transfers_ex(
+                bals, gaps,
+                treasuries=treasuries, floors=floors,
+                low_pct=int(tcfg.get("low_pct", 100)), keep_pct=int(tcfg.get("keep_pct", 100)),
+                fee_buffer_fpl=int(tcfg.get("fee_reserve_fpl", 2)),
+                max_run={k: int(v) for k, v in (tcfg.get("max_run") or {}).items()},
+                donors=pair.maker_wallets,
+            )
+            self._topup_alerts(pair, bals, unmet, floors, tcfg, now=now)
             for xf in xfers:
-                if not self._within_caps(pair, xf.asset, xf.amount, now=now):
+                # Moving the bots' own funds between their own wallets is not trading volume, so only
+                # treasury-sourced transfers count against (and wait on) the daily cap.
+                counted = xf.src in treasuries
+                if counted and not self._within_caps(pair, xf.asset, xf.amount, now=now):
                     summ["cap_blocked"] = True
                     continue
-                out = self._submit_transfer(env, xf)
+                out = self._submit_transfer(env, xf, io=io, treasuries=treasuries, tcfg=tcfg)
                 summ["transfers"].append({"src": xf.src, "dest": xf.dest, "asset": xf.asset, "amount": xf.amount, "result": _short(out)})
-                if "accepted" in out:
+                if counted and "accepted" in out:
                     self.caps.record(
                         pair.pair,
                         add_base=xf.amount if xf.asset == pair.base_asset else 0,
@@ -202,14 +220,9 @@ class Engine:
         try:
             ob = io.orderbook(pair.pair)
             bids, asks = len(ob.get("bids") or []), len(ob.get("asks") or [])
-            if bids == 0 or asks == 0:
-                self._alert(
-                    f"book:{pair.pair}",
-                    f"falcon-mm [{self.cfg.mode}] {pair.pair} one-sided or empty book bids={bids} asks={asks}",
-                    now=now,
-                )
-        except Exception:
-            pass
+            self._book_condition(pair, bids, asks, now=now)
+        except Exception as e:
+            print("book check failed", pair.pair, type(e).__name__, flush=True)
         return summ
 
     def _within_caps(self, pair: PairConfig, asset: str, amount: int, now: float | None = None) -> bool:
@@ -225,20 +238,115 @@ class Engine:
         )
         if not ok:
             print(f"daily cap {pair.pair} blocked {asset} {amount}", flush=True)
-            self._alert(
-                f"cap:{pair.pair}",
-                f"falcon-mm [{self.cfg.mode}] {pair.pair} daily cap reached; paused further size this London day",
-                now=now,
-            )
+            day = london_day(now)
+            if self.alerts.allow_daily(f"cap:{pair.pair}", day):
+                used = self.caps.used.get(pair.pair) or {}
+                self._post(
+                    f"cap:{pair.pair}",
+                    f"falcon-mm [{self.cfg.mode}] {pair.pair} daily cap reached "
+                    f"({pair.base_asset} {_fmt(int(used.get('base', 0)), pair.base_decimals)} of {_fmt(pair.daily_cap_base, pair.base_decimals)}, "
+                    f"FPL {int(used.get('fpl', 0))} of {pair.daily_cap_fpl}). Taker trades and treasury top-ups pause until London midnight; "
+                    f"makers keep quoting. This message is sent once per day.",
+                )
         return ok
 
-    def _submit_transfer(self, env: dict, xf: Transfer) -> str:
-        if xf.asset == "FPL":
-            return self._ctl(env, "pay", "--from", xf.src, "--to", xf.dest, "--amount", str(xf.amount))
-        return self._ctl(
-            env, "pay-asset", "--from", xf.src, "--to", xf.dest,
-            "--asset", xf.asset, "--amount", str(xf.amount),
+    def _inventory_condition(self, pair: PairConfig, short: list, now: float | None = None) -> None:
+        """Alert only when a wallet falls below the refill threshold (topup low_pct of target), i.e. when
+        the auto top-up should have acted. Deduped while it persists, with a recovery message."""
+        low_pct = int((self.cfg.topup or {}).get("low_pct", 100))
+        low = [g for g in short if g.have * 100 < g.target * low_pct]
+        key = f"inv:{pair.pair}"
+        ev = self.alerts.observe(
+            key, bool(low), now, confirm=self.cfg.inv_alert_confirm_ticks, repeat_s=self.cfg.alert_repeat_s,
         )
+        if ev in ("fire", "remind"):
+            bits = ", ".join(
+                f"{g.wallet} {g.asset} {_fmt(g.have, pair.base_decimals if g.asset == pair.base_asset else 0)}"
+                f"/{_fmt(g.target, pair.base_decimals if g.asset == pair.base_asset else 0)}" for g in low
+            )
+            self._post(
+                key,
+                f"falcon-mm [{self.cfg.mode}] {pair.pair} inventory below the {low_pct}% refill threshold"
+                f"{' (still)' if ev == 'remind' else ''}: {bits}. Auto top-up has not fixed it.",
+            )
+        elif ev == "recover":
+            self._post(key, f"falcon-mm [{self.cfg.mode}] {pair.pair} inventory recovered: all wallets back above the {low_pct}% refill threshold.")
+
+    def _book_condition(self, pair: PairConfig, bids: int, asks: int, now: float | None = None) -> None:
+        key = f"book:{pair.pair}"
+        ev = self.alerts.observe(
+            key, bids == 0 or asks == 0, now,
+            confirm=self.cfg.book_alert_confirm_ticks, repeat_s=self.cfg.alert_repeat_s,
+        )
+        if ev in ("fire", "remind"):
+            kind = "EMPTY book" if bids == 0 and asks == 0 else "one-sided book"
+            self._post(
+                key,
+                f"falcon-mm [{self.cfg.mode}] {pair.pair} {kind}: bids={bids} asks={asks} for "
+                f"{self.cfg.book_alert_confirm_ticks}+ checks in a row{' (still)' if ev == 'remind' else ''}. "
+                f"I'll post once when it recovers.",
+            )
+        elif ev == "recover":
+            mins = int(self.alerts.last_recovered_after_s // 60)
+            self._post(key, f"falcon-mm [{self.cfg.mode}] {pair.pair} book recovered: bids={bids} asks={asks} (was bad for ~{mins} min).")
+
+    def _post(self, key: str, text: str) -> None:
+        ok = post_alert(text, env_file=self.cfg.discord_env_file)
+        print(f"ALERT {key} posted={ok}", flush=True)
+
+    def _submit_transfer(self, env: dict, xf: Transfer, io=None, treasuries=(), tcfg: dict | None = None) -> str:
+        """Send one transfer. Live mode waits for the donor's sequence to move so the maker tick that
+        follows never reuses it; treasury sends hold the shared treasury lock and are logged for runway."""
+        def go() -> str:
+            if xf.asset == "FPL":
+                return self._ctl(env, "pay", "--from", xf.src, "--to", xf.dest, "--amount", str(xf.amount))
+            return self._ctl(
+                env, "pay-asset", "--from", xf.src, "--to", xf.dest,
+                "--asset", xf.asset, "--amount", str(xf.amount),
+            )
+
+        is_tre = xf.src in treasuries
+        if self.cfg.dry_writes or io is None:
+            return go()
+        seq0 = None
+        try:
+            seq0 = int(io.account(xf.src)[2])
+        except Exception:
+            pass
+        with (topup.treasury_lock() if is_tre else topup._null()):
+            out = go()
+            if "accepted" in out and seq0 is not None:
+                end = time.time() + float((tcfg or {}).get("commit_wait_s", 60))
+                while time.time() < end:
+                    time.sleep(2)
+                    try:
+                        if int(io.account(xf.src)[2]) > seq0:
+                            break
+                    except Exception:
+                        pass
+        if "accepted" in out and is_tre:
+            try:
+                topup.record_treasury_out(xf.asset, xf.amount)
+            except Exception as e:
+                print("treasury outflow log failed", type(e).__name__, flush=True)
+        return out
+
+    def _topup_alerts(self, pair: PairConfig, bals: dict, unmet: dict, floors: dict, tcfg: dict, now: float | None = None) -> None:
+        """Treasury low-water (with days of runway) and one throttled group-below-target alert."""
+        try:
+            for t in self.cfg.treasury_wallets:
+                b = bals.get(t)
+                if b is not None and floors:
+                    topup.treasury_check(
+                        t, {**b.assets, "FPL": b.fpl}, [pair.base_asset, "FPL"], floors,
+                        env_file=self.cfg.discord_env_file, low_runway_days=float(tcfg.get("low_runway_days", 3)), now=now,
+                    )
+            wallets = pair.all_wallets()
+            have = {a: sum(bals[w].get(a) for w in wallets if w in bals) for a in pair.inventory_targets}
+            tgt = {a: int(v) * len(wallets) for a, v in pair.inventory_targets.items()}
+            topup.group_check(pair.pair, unmet, have, tgt, env_file=self.cfg.discord_env_file, now=now)
+        except Exception as e:
+            print("topup alerts failed", type(e).__name__, flush=True)
 
     def _submit_swap(self, env: dict, sw: AmmSwap) -> str:
         # who: first maker with inventory of token_in; IO doesn't pick here — caller can refine.
@@ -277,13 +385,15 @@ class Engine:
             summ["taker"] = {"skip": w, "fpl": bal[0], "base": bal[1]}
             return
         side, px, amt, mid, ref = d
-        if not self._within_caps(pair, pair.base_asset if side == "sell" else "FPL", amt if side == "sell" else int(env["QUOTE_MIN_FPL"])):
+        # Count the real FPL value of a buy (amount x price), not just the minimum quote size.
+        quote_fpl = max(1, int(amt) * int(px) // int(mm.resolve_base_raw(env)))
+        if not self._within_caps(pair, pair.base_asset if side == "sell" else "FPL", amt if side == "sell" else quote_fpl):
             summ["cap_blocked"] = True
             return
         out = self._ctl(
             env, "place-order", "--who", w, "--pair", pair.pair, "--side", side,
             "--price", str(px), "--amount", str(amt),
-            "--expiry-height", str(int(tip) + int(pair.expiry_blocks)),
+            "--expiry-height", str(int(tip) + pair.taker_expiry()),
         )
         ok = "accepted" in out
         summ["taker"] = {"wallet": w, "side": side, "px": px, "amt": amt, "ok": ok}
@@ -291,7 +401,7 @@ class Engine:
             self.caps.record(
                 pair.pair,
                 add_base=amt if side == "sell" else 0,
-                add_fpl=int(float(env["QUOTE_MIN_FPL"])) if side == "buy" else 0,
+                add_fpl=quote_fpl if side == "buy" else 0,
             )
 
     def tick(self, state: dict, now: float | None = None) -> dict:
