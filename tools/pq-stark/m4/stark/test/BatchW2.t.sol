@@ -81,4 +81,63 @@ contract BatchW2Test is LoaderW2 {
             vm.expectRevert(); batch.stageAndVerify(address(v), a, b);
         }
     }
+
+    // ---- FM-29 round 8: two-transaction path (stageHeaders + submitChunk(c0) through the router, then submitChunk(c1)) ----
+    function _c0() internal view returns (string memory) { return vm.envOr("STARK_CHUNK0", string("proofs/n6_k.c0.json")); }
+    function _c1() internal view returns (string memory) { return vm.envOr("STARK_CHUNK1", string("proofs/n6_k.c1.json")); }
+    function testChunkedBatchAccepts() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p0; StarkVerifierW2.Proof memory p1;
+        (p1, prm) = _load(_c1()); (p0, prm) = _load(_c0()); StarkVerifierW2 v = _deployRaw(prm);
+        v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms);
+        bytes memory a = abi.encodeCall(StarkVerifierW2.stageHeaders, (hdrData, sigBlob, com, lastPub[12], lastPub[7]));
+        bytes memory b = abi.encodeCall(StarkVerifierW2.submitChunk, (p0));
+        uint256 g = gasleft(); batch.stageAndVerify(address(v), a, b); console.log("tx1 stageHeaders+submitChunk(c0) gas (in-EVM)", g - gasleft());
+        bytes32 s = v.verify(p0);
+        assertFalse(v.accepted(s));
+        g = gasleft(); v.submitChunk(p1); console.log("tx2 submitChunk(c1) gas (in-EVM)", g - gasleft());
+        assertTrue(v.accepted(s));
+        assertEq(v.keyOf(s), keccak256(abi.encodePacked(p0.pub[4], p0.pub[12], p0.pub[7])));
+        assertEq(v.headersOf(v.keyOf(s)), keccak256(hdrData));
+    }
+    /// the same chunk sent twice never completes the session
+    function testChunkedSameChunkTwiceNotAccepted() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p0; (p0, prm) = _load(_c0()); StarkVerifierW2 v = _deployRaw(prm);
+        v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms);
+        batch.stageAndVerify(address(v), abi.encodeCall(StarkVerifierW2.stageHeaders, (hdrData, sigBlob, com, lastPub[12], lastPub[7])), abi.encodeCall(StarkVerifierW2.submitChunk, (p0)));
+        v.submitChunk(p0);
+        assertFalse(v.accepted(v.verify(p0)));
+    }
+    /// second chunk before any headers are staged: rejected "inner"
+    function testChunkedSecondChunkWithoutHeadersRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p1; (p1, prm) = _load(_c1()); StarkVerifierW2 v = _deployRaw(prm);
+        v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms);
+        vm.expectRevert(bytes("inner")); v.submitChunk(p1);
+    }
+    /// tampered second chunk after an honest first transaction: rejected, session stays unaccepted
+    function testChunkedTamperedSecondChunkRejected() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p0; StarkVerifierW2.Proof memory p1;
+        (p1, prm) = _load(_c1()); (p0, prm) = _load(_c0()); StarkVerifierW2 v = _deployRaw(prm);
+        v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms);
+        batch.stageAndVerify(address(v), abi.encodeCall(StarkVerifierW2.stageHeaders, (hdrData, sigBlob, com, lastPub[12], lastPub[7])), abi.encodeCall(StarkVerifierW2.submitChunk, (p0)));
+        p1.friVals[0] ^= 1;
+        vm.expectRevert(); v.submitChunk(p1);
+        assertFalse(v.accepted(v.verify(p0)));
+    }
+    /// router still refuses any other second call (e.g. stageInner)
+    function testChunkedRouterSelectorGuard() public {
+        uint256[4] memory prm; StarkVerifierW2.Proof memory p0; (p0, prm) = _load(_c0()); StarkVerifierW2 v = _deployRaw(prm);
+        bytes memory a = abi.encodeCall(StarkVerifierW2.stageHeaders, (hdrData, sigBlob, com, lastPub[12], lastPub[7]));
+        bytes memory c = abi.encodeCall(StarkVerifierW2.stageInner, (lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms));
+        vm.expectRevert(bytes("sel")); batch.stageAndVerify(address(v), a, c);
+    }
+    /// the 14 full-size N=6 cheat proofs sent through the router as submitChunk (full range): every one rejected
+    function testChunkedCheatProofsRejected() public {
+        for (uint256 k = 1; k <= 14; k++) {
+            string memory f = string.concat("proofs/n6_c", vm.toString(k), ".json");
+            uint256[4] memory prm; StarkVerifierW2.Proof memory p; (p, prm) = _load(f); StarkVerifierW2 v = _deployRaw(prm);
+            try v.stageInner(lastPub, lastFin, lastRT, lastRC, innerOod, sigTerms) {} catch {}
+            bytes memory a = abi.encodeCall(StarkVerifierW2.stageHeaders, (hdrData, sigBlob, com, lastPub[12], lastPub[7]));
+            vm.expectRevert(); batch.stageAndVerify(address(v), a, abi.encodeCall(StarkVerifierW2.submitChunk, (p)));
+        }
+    }
 }

@@ -18,10 +18,12 @@ contract SendW2 is Script, LoaderW2 {
         address pa = vm.envOr("PER_A", address(0)); address pb = vm.envOr("PER_B", address(0)); // reuse already deployed periodic tables
         StarkVerifierW2 v = new StarkVerifierW2(prm[0], prm[1], prm[2], prm[3], pa == address(0) ? _deployPer(perCoA) : pa, pb == address(0) ? _deployPer(perCoB) : pb, rootPre, logC, bindW, bindC);
         if (vm.envOr("BATCH", false)) {   // round 10: stageInner first, then stageHeaders + verifyTx in one transaction
-            require(fs.length == 1, "batch: one proof file");
             StarkW2Batch bt = new StarkW2Batch();
             v.stageInner(ps[0].pub, ps[0].innerFin, ps[0].rootTrace, ps[0].rootComp, innerOod, sigTerms);
-            bt.stageAndVerify(address(v), abi.encodeCall(v.stageHeaders, (hdrData, sigBlob, com, ps[0].pub[12], ps[0].pub[7])), abi.encodeCall(v.verifyTx, (ps[0])));
+            // FM-29 round 8: several chunk files = stageHeaders + submitChunk(c0) in one transaction, then submitChunk for the rest
+            bt.stageAndVerify(address(v), abi.encodeCall(v.stageHeaders, (hdrData, sigBlob, com, ps[0].pub[12], ps[0].pub[7])),
+                fs.length == 1 ? abi.encodeCall(v.verifyTx, (ps[0])) : abi.encodeCall(v.submitChunk, (ps[0])));
+            for (uint256 i = 1; i < fs.length; i++) v.submitChunk(ps[i]);
             _bridge(v, ps[0]); vm.stopBroadcast(); return;
         }
         string memory ss = vm.envOr("SAMPLED_SET", string(""));
