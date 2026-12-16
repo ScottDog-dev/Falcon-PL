@@ -112,13 +112,38 @@ extern "C" int fpl_gpu_ntt(Fe* a, const Fe* w, const Fe* one, size_t n, int lg) 
   if (lg < LDS_LOG) return 9;
   TwKey key; memcpy(key.w, w->l, 32); key.n = n; Fe* dtw;
   auto it = g_tw.find(key);
-  if (it == g_tw.end()) { if (hipMalloc(&dtw, (n / 2) * sizeof(Fe)) != hipSuccess) return 1; k_tw<<<(n / 2 + 255) / 256, 256>>>(dtw, *w, *one, n / 2); g_tw[key] = dtw; } else dtw = it->second;
+  if (it == g_tw.end()) { if (hipMalloc(&dtw, (n / 2) * sizeof(Fe)) != hipSuccess) return 1; k_tw<<<(n / 2 + 255) / 256, 256>>>(dtw, *w, *one, n / 2); if (hipDeviceSynchronize() != hipSuccess) return 7; g_tw[key] = dtw; } else dtw = it->second;
   if (n > g_cap) { if (g_src) { hipFree(g_src); hipFree(g_dst); } if (hipMalloc(&g_src, n * sizeof(Fe)) != hipSuccess || hipMalloc(&g_dst, n * sizeof(Fe)) != hipSuccess) return 2; g_cap = n; }
   if (hipMemcpy(g_src, a, n * sizeof(Fe), hipMemcpyHostToDevice) != hipSuccess) return 3;
   int B = 256; k_lds<<<n >> LDS_LOG, 512>>>(g_src, g_dst, dtw, n, lg);
   size_t hh = (size_t)1 << LDS_LOG; int rem = lg - LDS_LOG;
   while (rem >= 2) { k_r4<<<(n / 4 + B - 1) / B, B>>>(g_dst, dtw, n, hh); hh <<= 2; rem -= 2; }
   if (rem == 1) k_stage<<<(n / 2 + B - 1) / B, B>>>(g_dst, dtw, n, hh);
+  if (hipGetLastError() != hipSuccess) return 5; if (hipDeviceSynchronize() != hipSuccess) return 6;
   if (hipMemcpy(a, g_dst, n * sizeof(Fe), hipMemcpyDeviceToHost) != hipSuccess) return 4;
   return 0;
+}
+
+// ---------------- FM-29: proof-of-work grinding on the GPU ----------------
+// Same rule as the Rust prover: nonce = smallest n >= 0 with the top pow_bits of keccak256(h || be64(n))[0..8] (big-endian) all zero.
+__global__ void k_grind(u64 h0, u64 h1, u64 h2, u64 h3, int pow_bits, u64 base, unsigned long long* found) {
+  u64 nn = base + blockIdx.x * (u64)blockDim.x + threadIdx.x;
+  u64 in[5] = {h0, h1, h2, h3, __builtin_bswap64(nn)}; u64 out[4];
+  keccak(in, 5, out);
+  u64 top = __builtin_bswap64(out[0]);
+  if ((top >> (64 - pow_bits)) == 0) atomicMin(found, (unsigned long long)nn);
+}
+extern "C" int fpl_gpu_grind(const uint8_t* h32, int pow_bits, u64* out) {
+  if (pow_bits <= 0 || pow_bits > 63) return 9;
+  u64 hw[4]; memcpy(hw, h32, 32); // little-endian lanes == keccak byte order
+  static bool rc_ok = false; if (!rc_ok) { if (hipMemcpyToSymbol(HIP_SYMBOL(dRC), hRC, sizeof(hRC)) != hipSuccess) return 8; rc_ok = true; } // device round constants are not set anywhere else in the FFI path
+  unsigned long long* dfound; if (hipMalloc(&dfound, 8) != hipSuccess) return 1;
+  const u64 NONE = ~0ull; const u64 BATCH = 1ull << 28; const int B = 256;
+  for (u64 base = 0;; base += BATCH) {
+    if (hipMemcpy(dfound, &NONE, 8, hipMemcpyHostToDevice) != hipSuccess) return 2;
+    k_grind<<<(unsigned)(BATCH / B), B>>>(hw[0], hw[1], hw[2], hw[3], pow_bits, base, dfound);
+    if (hipGetLastError() != hipSuccess) return 5;
+    unsigned long long f; if (hipMemcpy(&f, dfound, 8, hipMemcpyDeviceToHost) != hipSuccess) return 3;
+    if (f != NONE) { *out = f; hipFree(dfound); return 0; }
+  }
 }

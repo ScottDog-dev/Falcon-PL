@@ -116,7 +116,7 @@ fn cons(c: &[F], n: &[F], p: &[F; 13], pb: &[F; 5], k3: F, al: &[F], rho: F, ch:
 fn bnd(c: &[F], pb: &[F; 5], al: &[F]) -> F { al[28].mul(c[0].sub(pb[4])).add(al[29].mul(c[1].sub(c[A0]))).add(al[30].mul(c[2].sub(fe(2)))).add(al[31].mul(c[IX])).add(al[32].mul(c[A0].sub(pb[0]))) }
 fn canon_bits(x: F) -> Vec<u8> { let c = x.canon(); let mut b = vec![0u8; 256]; for i in 0..256 { b[i] = ((c[i / 64] >> (i % 64)) & 1) as u8; } b } // LSB first
 fn main() {
-    init_r2();
+    init_r2(); gpu_selftest();
     let args: Vec<String> = std::env::args().collect();
     let dump = &args[1]; let nq: usize = args[2].parse().unwrap(); let pow_bits: u32 = args[3].parse().unwrap();
     let lb: u32 = args[4].parse().unwrap(); let out = &args[5];
@@ -248,6 +248,7 @@ fn main() {
     let wt = root_of_unity(log_t); let wn = root_of_unity(log_n); let s = fe(3);
     let tco: Vec<Vec<F>> = cols.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(cols);
     let prco: Vec<Vec<F>> = pre.par_iter().map(|c| coset_interp(c, one(), wt)).collect(); drop(pre);
+    if std::env::var("FPL_PROF").is_ok() { eprintln!("PH interp {:.3}", t0.elapsed().as_secs_f64()); }
     let tq = t / 2; // layer-0 leaf offset: the two points of a leaf are mp and mp + t/2 of one coset
     let coset_vals = |co: &[&Vec<F>], r: usize| -> Vec<Vec<F>> { let sh = s.mul(wn.pow_u(r as u64)); co.iter().map(|c| coset_eval(c, sh, wt, t)).collect() };
     let leaf_h = |v: &Vec<Vec<F>>, mp: usize| -> H32 { let mut b = Vec::with_capacity(2 * v.len() * 32); for tt in 0..2 { for c in v { b.extend_from_slice(&c[mp + tt * tq].be()); } } kc(&[&b]) };
@@ -259,6 +260,7 @@ fn main() {
     let alpha: Vec<F> = (0..(NA + nbind) as u64).map(|k| from_hash(&kc(&[&h, &u256(k)]))).collect();
     let n8 = 8 * t; let w8 = wn.pow_u((bl / 8) as u64);
     let te: Vec<Vec<F>> = tco.iter().chain(prco.iter()).collect::<Vec<_>>().par_iter().map(|c| coset_eval(c, s, w8, n8)).collect();
+    if std::env::var("FPL_PROF").is_ok() { eprintln!("PH lde {:.3}", t0.elapsed().as_secs_f64()); }
     let ep = (t / 128) as u64; let (sp, wp) = (s.pow_u(ep), w8.pow_u(ep));
     let ptab: Vec<[F; 13]> = (0..1024u64).into_par_iter().map(|q| { let y = sp.mul(wp.pow_u(q)); let mut o = [F::default(); 13]; for k in 0..13 { o[k] = horner(&pco[k], y); } o }).collect();
     let (stt, w8t) = (s.pow_u(t as u64), w8.pow_u(t as u64));
@@ -319,17 +321,23 @@ fn main() {
                 // fold by 2: (f(y) + f(-y)) / 2 + beta0 / y * (f(y) - f(-y)) / 2
                 o[k] = vv[0].add(vv[1]).add(beta0.mul(d[12]).mul(vv[0].sub(vv[1]))).mul(inv2); } });
         for (mp, x) in res.into_iter().enumerate() { cur[r + bl * mp] = x; } }
+    if std::env::var("FPL_PROF").is_ok() { eprintln!("PH comp_layer0 {:.3}", t0.elapsed().as_secs_f64()); }
     let (mut sc, mut wc) = (s.pow_u(2), wn.pow_u(2));
     let mut fri_trees: Vec<Tree> = vec![]; let mut fri_layers: Vec<Vec<F>> = vec![]; let mut fri_roots = vec![];
     for _i in 0..nf { let c = cur.len() / FOLD; let tr = commit(&[&cur], c);
         h = kc(&[&h, &tr.root()]); let beta = from_hash(&h); fri_roots.push(tr.root());
         let nx = fold_layer(&cur, sc, wc, beta, &zinv8, inv8); sc = sc.pow_u(8); wc = wc.pow_u(8);
         fri_trees.push(tr); fri_layers.push(std::mem::replace(&mut cur, nx)); }
+    if std::env::var("FPL_PROF").is_ok() { eprintln!("PH fri {:.3}", t0.elapsed().as_secs_f64()); }
     let dl = t2 >> (LOG_FOLD as usize * nf);
     let fc = coset_interp(&cur, sc, wc); let final_low = fc[dl..].iter().all(|x| *x == F::default()); let fin = &fc[..dl];
     let mut fb = vec![]; fb.extend_from_slice(&h); for v in fin { fb.extend_from_slice(&v.be()); } h = kc(&[&fb]);
+    if std::env::var("FPL_PROF").is_ok() { eprintln!("PH final {:.3}", t0.elapsed().as_secs_f64()); }
     let mut nonce = 0u64; let mut base = 0u64;
-    loop { if let Some(x) = (base..base + 65536).into_par_iter().find_first(|nn| { let hp = kc(&[&h, &nn.to_be_bytes()]); pow_bits == 0 || (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pow_bits)) == 0 }) { nonce = x; break; } base += 65536; }
+    #[cfg(gpu)] let gdone = if gpu_on() && pow_bits > 0 { let mut nn = 0u64; let rc = unsafe { fpl_gpu_grind(h.as_ptr(), pow_bits as i32, &mut nn) }; assert_eq!(rc, 0, "gpu grind"); nonce = nn; true } else { false };
+    #[cfg(not(gpu))] let gdone = false;
+    if !gdone { loop { if let Some(x) = (base..base + 65536).into_par_iter().find_first(|nn| { let hp = kc(&[&h, &nn.to_be_bytes()]); pow_bits == 0 || (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pow_bits)) == 0 }) { nonce = x; break; } base += 65536; } }
+    if std::env::var("FPL_PROF").is_ok() { eprintln!("PH grind {:.3}", t0.elapsed().as_secs_f64()); }
     h = kc(&[&h, &nonce.to_be_bytes()]);
     let qs: Vec<usize> = (0..nq).map(|k| (u64::from_be_bytes(kc(&[&h, &u256(k as u64)])[24..].try_into().unwrap()) as usize) & (c0 - 1)).collect();
     let prove_s = t0.elapsed().as_secs_f64();

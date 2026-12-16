@@ -49,11 +49,18 @@ fn root_of_unity(lg: u32) -> F { let pm1 = [0u64, 0, 0, 0x0800000000000011]; let
     for i in 0..4 { let lo = pm1[i] >> lg; let hi = if i < 3 && lg > 0 { pm1[i + 1] << (64 - lg) } else { 0 }; e[i] = lo | hi; } fe(3).pow(&e) }
 fn u256(x: u64) -> H32 { let mut o = [0u8; 32]; o[24..].copy_from_slice(&x.to_be_bytes()); o }
 fn kc(parts: &[&[u8]]) -> H32 { let mut k = Keccak256::new(); for p in parts { k.update(p); } k.finalize().into() }
-#[cfg(gpu)] extern "C" { fn fpl_gpu_ntt(a: *mut F, w: *const F, one: *const F, n: usize, lg: i32) -> i32; }
+#[cfg(gpu)] extern "C" { fn fpl_gpu_ntt(a: *mut F, w: *const F, one: *const F, n: usize, lg: i32) -> i32; fn fpl_gpu_grind(h32: *const u8, pow_bits: i32, out: *mut u64) -> i32; }
 #[cfg(gpu)] static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[allow(dead_code)] fn gpu_on() -> bool { static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *G.get_or_init(|| std::env::var("FPL_GPU").map(|v| v == "1").unwrap_or(false)) }
+#[allow(dead_code)] fn gpu_ntt_min() -> usize { std::env::var("FPL_GPU_NTT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize << 16) }
 fn ntt(a: &mut [F], w: F) {
-    #[cfg(gpu)] { if a.len() >= (1 << 16) && gpu_on() { let _g = GPU_LOCK.lock().unwrap(); let o = one(); let rc = unsafe { fpl_gpu_ntt(a.as_mut_ptr(), &w, &o, a.len(), a.len().trailing_zeros() as i32) }; assert_eq!(rc, 0, "gpu ntt"); return; } }
+    #[cfg(gpu)] { if a.len() >= gpu_ntt_min() && gpu_on() { let _g = GPU_LOCK.lock().unwrap(); let o = one(); let chk: Option<Vec<F>> = if std::env::var("FPL_GPU_VERIFY").is_ok() { Some(a.to_vec()) } else { None };
+            let rc = unsafe { fpl_gpu_ntt(a.as_mut_ptr(), &w, &o, a.len(), a.len().trailing_zeros() as i32) }; assert_eq!(rc, 0, "gpu ntt");
+            if let Some(mut c) = chk { drop(_g); ntt_cpu(&mut c, w); let bad = c.iter().zip(a.iter()).filter(|(p, q)| p != q).count(); eprintln!("GPUVERIFY n=2^{} mismatches={}", a.len().trailing_zeros(), bad); if bad > 0 { a.copy_from_slice(&c); } }
+            return; } }
+    ntt_cpu(a, w)
+}
+fn ntt_cpu(a: &mut [F], w: F) {
     let n = a.len(); let lg = n.trailing_zeros();
     for i in 0..n { let j = i.reverse_bits() >> (usize::BITS - lg); if i < j { a.swap(i, j); } }
     let mut tw = vec![one(); n / 2]; for k in 1..n / 2 { tw[k] = tw[k - 1].mul(w); }
@@ -95,3 +102,19 @@ fn sorted_unique(mut v: Vec<usize>) -> Vec<usize> { v.sort(); v.dedup(); v }
 fn hx(v: &[F]) -> String { v.iter().map(|x| format!("\"{}\"", x.hex())).collect::<Vec<_>>().join(",") }
 fn hh(v: &[H32]) -> String { v.iter().map(|x| format!("\"0x{}\"", x.iter().map(|b| format!("{:02x}", b)).collect::<String>())).collect::<Vec<_>>().join(",") }
 fn rss_kb() -> u64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.split_whitespace().nth(1).unwrap().parse().unwrap())).unwrap_or(0) }
+
+/// FM-29 self-test: FPL_GPU_SELFTEST=lo..hi compares the GPU NTT with the CPU NTT on pseudo-random input for each size 2^lg.
+#[allow(dead_code)] fn gpu_selftest() { let Ok(v) = std::env::var("FPL_GPU_SELFTEST") else { return };
+    let (lo, hi): (u32, u32) = { let p: Vec<u32> = v.split("..").map(|x| x.parse().unwrap()).collect(); (p[0], p[1]) };
+    for lg in lo..=hi { let n = 1usize << lg; let w = root_of_unity(lg);
+        let mut x = 0x9e3779b97f4a7c15u64; let a: Vec<F> = (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; fe(x) }).collect();
+        let mut c = a.clone(); let t = Instant::now(); ntt_cpu(&mut c, w); let tc = t.elapsed().as_secs_f64();
+        let mut g = a.clone(); let t = Instant::now(); ntt(&mut g, w); let tg = t.elapsed().as_secs_f64();
+        let bad = c.iter().zip(g.iter()).filter(|(p, q)| p != q).count();
+        eprintln!("SELFTEST lg={} cpu_s={:.3} gpu_s={:.3} mismatches={}", lg, tc, tg, bad); }
+    #[cfg(gpu)] for (i, pb) in [8u32, 12, 16, 20, 24].iter().enumerate() { let h = kc(&[&[i as u8; 7]]);
+        let t = Instant::now(); let mut cpu = 0u64; let mut base = 0u64; loop { if let Some(x) = (base..base + 65536).into_par_iter().find_first(|nn| { let hp = kc(&[&h, &nn.to_be_bytes()]); (u64::from_be_bytes(hp[..8].try_into().unwrap()) >> (64 - pb)) == 0 }) { cpu = x; break; } base += 65536; } let tc = t.elapsed().as_secs_f64();
+        let t = Instant::now(); let mut g = 0u64; let rc = unsafe { fpl_gpu_grind(h.as_ptr(), *pb as i32, &mut g) }; let tg = t.elapsed().as_secs_f64();
+        let hp = kc(&[&h, &g.to_be_bytes()]); let gz = u64::from_be_bytes(hp[..8].try_into().unwrap()).leading_zeros();
+        eprintln!("GRINDTEST pow={} rc={} cpu_nonce={} gpu_nonce={} gpu_lz={} cpu_s={:.3} gpu_s={:.3}", pb, rc, cpu, g, gz, tc, tg); }
+    std::process::exit(0); }
