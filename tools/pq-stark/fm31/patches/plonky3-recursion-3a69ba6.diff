@@ -1,0 +1,22 @@
+diff --git a/recursion/examples/common/mod.rs b/recursion/examples/common/mod.rs
+index b6d490d..67fe0ee 100644
+--- a/recursion/examples/common/mod.rs
++++ b/recursion/examples/common/mod.rs
+@@ -780,7 +780,7 @@ macro_rules! define_field_module_types {
+                 log_blowup: fp.log_blowup,
+                 log_final_poly_len: fp.log_final_poly_len,
+                 num_queries,
+-                batch_proof_of_work_bits: 0,
++                batch_proof_of_work_bits: std::env::var("BPOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                 commit_proof_of_work_bits: fp.commit_pow_bits,
+                 query_proof_of_work_bits: fp.query_pow_bits,
+                 mmcs: ChallengeMmcs::new(val_mmcs.clone()),
+@@ -1097,7 +1097,7 @@ macro_rules! define_field_module_types_quintic {
+                 log_blowup: fp.log_blowup,
+                 log_final_poly_len: fp.log_final_poly_len,
+                 num_queries,
+-                batch_proof_of_work_bits: 0,
++                batch_proof_of_work_bits: std::env::var("BPOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                 commit_proof_of_work_bits: fp.commit_pow_bits,
+                 query_proof_of_work_bits: fp.query_pow_bits,
+                 mmcs: ChallengeMmcs::new(val_mmcs.clone()),

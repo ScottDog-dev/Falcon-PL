@@ -1,0 +1,26 @@
+diff --git a/examples/Cargo.toml b/examples/Cargo.toml
+index 572f0fb..901f2cd 100644
+--- a/examples/Cargo.toml
++++ b/examples/Cargo.toml
+@@ -10,8 +10,6 @@ keywords.workspace = true
+ categories.workspace = true
+ publish = false
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
+-tikv-jemallocator.workspace = true
+ 
+ [package.metadata.plonky3]
+ # This package contains host executables rather than an embedded library.
+diff --git a/examples/src/lib.rs b/examples/src/lib.rs
+index 76eb457..90d60cc 100644
+--- a/examples/src/lib.rs
++++ b/examples/src/lib.rs
+@@ -7,8 +7,6 @@
+ //! allocator, which has no huge pages to offer and measures no slower than jemalloc there.
+ 
+ #[cfg(target_os = "linux")]
+-#[global_allocator]
+-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+ 
+ /// jemalloc reads its configuration from this symbol before the first allocation.
+ ///

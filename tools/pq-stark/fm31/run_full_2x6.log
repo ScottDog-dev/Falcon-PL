@@ -1,0 +1,38 @@
+host replay OK: 12 headers 353131..353142, 4-of-6 sigs verify, SHA openings match
+leaf circuit built 0.6s: privs 42574 fs_perms 970 ok true
+leaf prepare 2.8s
+LEAF h353131 prove 17.54s size 1581477 B verify OK
+LEAF h353132 prove 17.54s size 1577765 B verify OK
+LEAF h353133 prove 17.53s size 1585317 B verify OK
+LEAF h353134 prove 17.42s size 1588581 B verify OK
+LEAF h353135 prove 17.82s size 1582085 B verify OK
+LEAF h353136 prove 18.62s size 1574597 B verify OK
+LEAF h353137 prove 16.49s size 1573893 B verify OK
+LEAF h353138 prove 18.20s size 1575941 B verify OK
+LEAF h353139 prove 16.98s size 1579877 B verify OK
+LEAF h353140 prove 17.10s size 1571525 B verify OK
+LEAF h353141 prove 16.64s size 1582725 B verify OK
+LEAF h353142 prove 17.37s size 1581413 B verify OK
+LEAF peak RSS 3991 MB
+TAMPER T1 skipped header (h3 after h1 state): REJECTED (WitnessConflict { witness_id: WitnessId(319), existing: "ExtField { value: [353133, 0, 0, )
+TAMPER T2 broken parent link: REJECTED (InvalidNonPrimitiveOpInput { op: NpoTypeId(keccak_f1600), witness_id: WitnessId(607344), e)
+TAMPER T3 fake committee change: REJECTED (WitnessConflict { witness_id: WitnessId(230217), existing: "ExtField { value: [34818, 0, 0)
+TAMPER T4 mismatched join: REJECTED (StateTransition(DiscontinuousState { coefficient: 0 }))
+AGG batch1 depth1: setup 7.71s prove 18.05s size 700387 B peakRSS 5212 MB
+AGG batch1 depth1: setup 8.05s prove 20.01s size 704195 B peakRSS 5203 MB
+AGG batch1 depth1: setup 8.27s prove 17.23s size 702403 B peakRSS 5280 MB
+AGG batch1 depth2: setup 2.49s prove 5.54s size 684746 B peakRSS 2370 MB
+AGG batch1 depth3: setup 2.52s prove 5.48s size 683530 B peakRSS 2376 MB
+AGG batch2 depth1: setup 7.35s prove 17.98s size 698243 B peakRSS 5315 MB
+AGG batch2 depth1: setup 7.56s prove 17.82s size 699043 B peakRSS 5311 MB
+AGG batch2 depth1: setup 7.98s prove 17.61s size 702819 B peakRSS 5312 MB
+AGG batch2 depth2: setup 2.74s prove 5.76s size 682826 B peakRSS 2438 MB
+AGG batch2 depth3: setup 2.54s prove 6.31s size 681418 B peakRSS 2436 MB
+batches done 190.8s
+AGG root join 1: setup 2.45s prove 5.76s size 682666 B peakRSS 2425 MB
+ROOT verifies against host anchors: start h353130 -> end h353142 count 12
+wrong start anchor: REJECTED
+wrong end anchor: REJECTED
+wrong count: REJECTED
+WRAP lb4 Q31 pow20: setup 3.28s prove 9.41s size 380146 B peakRSS 3055 MB verify OK (anchors)
+FM31 CHAIN OK

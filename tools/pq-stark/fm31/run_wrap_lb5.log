@@ -1,0 +1,34 @@
+host replay OK: 12 headers 353131..353142, 4-of-6 sigs verify, SHA openings match
+leaf circuit built 0.7s: privs 42574 fs_perms 970 ok true
+leaf prepare 2.6s
+LEAF h353131 prove 17.73s size 1582405 B verify OK
+LEAF h353132 prove 16.97s size 1581157 B verify OK
+LEAF h353133 prove 18.27s size 1573989 B verify OK
+LEAF h353134 prove 16.92s size 1582245 B verify OK
+LEAF h353135 prove 18.59s size 1581829 B verify OK
+LEAF h353136 prove 18.17s size 1581541 B verify OK
+LEAF h353137 prove 17.05s size 1573893 B verify OK
+LEAF h353138 prove 18.58s size 1575941 B verify OK
+LEAF h353139 prove 17.02s size 1578981 B verify OK
+LEAF h353140 prove 17.60s size 1580517 B verify OK
+LEAF h353141 prove 16.74s size 1582725 B verify OK
+LEAF h353142 prove 17.40s size 1581477 B verify OK
+LEAF peak RSS 4010 MB
+AGG batch1 depth1: setup 7.73s prove 17.77s size 706019 B peakRSS 5171 MB
+AGG batch1 depth1: setup 8.05s prove 17.62s size 709219 B peakRSS 5285 MB
+AGG batch1 depth1: setup 8.30s prove 19.21s size 704931 B peakRSS 5262 MB
+AGG batch1 depth2: setup 2.77s prove 6.05s size 676842 B peakRSS 2398 MB
+AGG batch1 depth3: setup 2.70s prove 5.38s size 684074 B peakRSS 2415 MB
+AGG batch2 depth1: setup 7.69s prove 17.47s size 698243 B peakRSS 5336 MB
+AGG batch2 depth1: setup 8.14s prove 17.95s size 703907 B peakRSS 5337 MB
+AGG batch2 depth1: setup 7.74s prove 17.89s size 704643 B peakRSS 5335 MB
+AGG batch2 depth2: setup 2.51s prove 5.32s size 676426 B peakRSS 2422 MB
+AGG batch2 depth3: setup 2.32s prove 5.65s size 678602 B peakRSS 2429 MB
+batches done 190.1s
+AGG root join 1: setup 2.58s prove 5.95s size 683146 B peakRSS 2430 MB
+ROOT verifies against host anchors: start h353130 -> end h353142 count 12
+wrong start anchor: REJECTED
+wrong end anchor: REJECTED
+wrong count: REJECTED
+WRAP lb5 Q25 pow20: setup 5.64s prove 19.01s size 328562 B peakRSS 4980 MB verify OK (anchors)
+FM31 CHAIN OK
