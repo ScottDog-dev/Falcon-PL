@@ -3,6 +3,9 @@ pragma solidity ^0.8.28;
 
 import {KeccakBatchStarkVerifier} from "../src/KeccakBatchStarkVerifier.sol";
 import {FalconChainVerifierRouter} from "../src/FalconChainVerifierRouter.sol";
+import {DagBlob0124, DagBlob3, DagBlob5} from "../src/DagBlobs.sol";
+import {AirConstraintVerifier} from "../src/AirConstraintVerifier.sol";
+import {FriVerifier} from "../src/FriVerifier.sol";
 
 interface Vm {
     function readFileBinary(string calldata path) external view returns (bytes memory);
@@ -16,6 +19,8 @@ contract VerifierTest {
     bytes32 constant PRE_ROOT_12 = 0x19355fccd2d97d561c30c8a011a63285377a576807d74b6cff277cb020b41428;
     bytes32 constant PRE_ROOT_2  = 0x66b3d5bcada59d75d480a904ccba84d3fb9ed450c2d89ec0767a615a922570d2;
 
+    AirConstraintVerifier air;
+    FriVerifier fri;
     KeccakBatchStarkVerifier verifier12;
     FalconChainVerifierRouter router12;
     bytes proof12;
@@ -24,7 +29,9 @@ contract VerifierTest {
     event LogGas(string label, uint256 val);
 
     function setUp() public {
-        verifier12 = new KeccakBatchStarkVerifier(PRE_ROOT_12);
+        air = new AirConstraintVerifier(address(new DagBlob0124()), address(new DagBlob3()), address(new DagBlob5()));
+        fri = new FriVerifier();
+        verifier12 = new KeccakBatchStarkVerifier(PRE_ROOT_12, address(air), address(fri));
         router12 = new FalconChainVerifierRouter(verifier12);
         proof12 = vm.readFileBinary("vectors/honest_proof.bin");
         bytes memory ancRaw = vm.readFileBinary("vectors/public_anchors.bin");
@@ -83,7 +90,7 @@ contract VerifierTest {
     }
 
     function testHonest2HeaderProof() public {
-        KeccakBatchStarkVerifier verifier2 = new KeccakBatchStarkVerifier(PRE_ROOT_2);
+        KeccakBatchStarkVerifier verifier2 = new KeccakBatchStarkVerifier(PRE_ROOT_2, address(air), address(fri));
         bytes memory proof2 = vm.readFileBinary("vectors_nh2/honest_proof.bin");
         bytes memory ancRaw = vm.readFileBinary("vectors_nh2/public_anchors.bin");
         uint32[131] memory anc2;

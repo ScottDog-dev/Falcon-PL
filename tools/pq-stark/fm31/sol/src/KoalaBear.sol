@@ -42,27 +42,27 @@ library KoalaBear {
     }
 
     function fAdd(uint256 a, uint256 b) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             r := add(a, b)
             if iszero(lt(r, 0x7f000001)) { r := sub(r, 0x7f000001) }
         }
     }
 
     function fSub(uint256 a, uint256 b) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             r := sub(add(a, 0x7f000001), b)
             if iszero(lt(r, 0x7f000001)) { r := sub(r, 0x7f000001) }
         }
     }
 
     function fNeg(uint256 a) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             r := mul(iszero(iszero(a)), sub(0x7f000001, a))
         }
     }
 
     function fMul(uint256 a, uint256 b) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             r := mod(mul(a, b), 0x7f000001)
         }
     }
@@ -82,11 +82,14 @@ library KoalaBear {
         return fPow(a, P - 2);
     }
 
-    // ---- Packed Quintic Extension EF = F[X] / (X^5 + X^2 - 1), so X^5 = 1 - X^2 ----
-    // X^5 = 1 - X^2
-    // X^6 = X - X^3
-    // X^7 = X^2 - X^4
-    // X^8 = X^3 - X^5 = X^3 - 1 + X^2 = -1 + X^2 + X^3
+    function bitRev(uint256 x, uint256 bits) internal pure returns (uint256 r) {
+        unchecked {
+            for (uint256 i = 0; i < bits; i++) {
+                r = (r << 1) | (x & 1);
+                x >>= 1;
+            }
+        }
+    }
 
     function packEF(uint256 c0, uint256 c1, uint256 c2, uint256 c3, uint256 c4) internal pure returns (uint256) {
         return c0 | (c1 << 32) | (c2 << 64) | (c3 << 96) | (c4 << 128);
@@ -96,8 +99,28 @@ library KoalaBear {
         return c0;
     }
 
+    /// @notice Read a canonical packed EF5 (5 little-endian uint32s = 20 bytes) from calldata at byte offset `off`.
+    function readEFCalldataLE(bytes calldata data, uint256 off) internal pure returns (uint256 r) {
+        assembly ("memory-safe") {
+            let s := add(data.offset, off)
+            let w := calldataload(s)
+            // Bytes 0..19 are in top 160 bits of w (big-endian word)
+            let b0 := shr(224, w)
+            let c0 := or(or(shl(24, and(b0, 0xff)), shl(16, and(shr(8, b0), 0xff))), or(shl(8, and(shr(16, b0), 0xff)), and(shr(24, b0), 0xff)))
+            let b1 := and(shr(192, w), 0xffffffff)
+            let c1 := or(or(shl(24, and(b1, 0xff)), shl(16, and(shr(8, b1), 0xff))), or(shl(8, and(shr(16, b1), 0xff)), and(shr(24, b1), 0xff)))
+            let b2 := and(shr(160, w), 0xffffffff)
+            let c2 := or(or(shl(24, and(b2, 0xff)), shl(16, and(shr(8, b2), 0xff))), or(shl(8, and(shr(16, b2), 0xff)), and(shr(24, b2), 0xff)))
+            let b3 := and(shr(128, w), 0xffffffff)
+            let c3 := or(or(shl(24, and(b3, 0xff)), shl(16, and(shr(8, b3), 0xff))), or(shl(8, and(shr(16, b3), 0xff)), and(shr(24, b3), 0xff)))
+            let b4 := and(shr(96, w), 0xffffffff)
+            let c4 := or(or(shl(24, and(b4, 0xff)), shl(16, and(shr(8, b4), 0xff))), or(shl(8, and(shr(16, b4), 0xff)), and(shr(24, b4), 0xff)))
+            r := or(or(or(or(c0, shl(32, c1)), shl(64, c2)), shl(96, c3)), shl(128, c4))
+        }
+    }
+
     function efAdd(uint256 a, uint256 b) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             let p := 0x7f000001
             let m := 0xffffffff
             let s0 := add(and(a, m), and(b, m))
@@ -115,7 +138,7 @@ library KoalaBear {
     }
 
     function efSub(uint256 a, uint256 b) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             let p := 0x7f000001
             let m := 0xffffffff
             let s0 := sub(add(and(a, m), p), and(b, m))
@@ -137,7 +160,7 @@ library KoalaBear {
     }
 
     function efMulBase(uint256 a, uint256 s) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             let p := 0x7f000001
             let m := 0xffffffff
             let r0 := mod(mul(and(a, m), s), p)
@@ -150,7 +173,7 @@ library KoalaBear {
     }
 
     function efMul(uint256 a, uint256 b) internal pure returns (uint256 r) {
-        assembly {
+        assembly ("memory-safe") {
             let p := 0x7f000001
             let m := 0xffffffff
             let a0 := and(a, m)
@@ -165,7 +188,6 @@ library KoalaBear {
             let b3 := and(shr(96, b), m)
             let b4 := and(shr(128, b), m)
 
-            // Unreduced products (max 5 * (2^31)^2 < 2^65, zero overflow in uint256)
             let d0 := mul(a0, b0)
             let d1 := add(mul(a0, b1), mul(a1, b0))
             let d2 := add(add(mul(a0, b2), mul(a1, b1)), mul(a2, b0))
@@ -176,14 +198,7 @@ library KoalaBear {
             let d7 := add(mul(a3, b4), mul(a4, b3))
             let d8 := mul(a4, b4)
 
-            // Reduce mod X^5 + X^2 - 1:
-            // X^5 = 1 - X^2, X^6 = X - X^3, X^7 = X^2 - X^4, X^8 = -1 + X^2 + X^3
-            // r0 = d0 + d5 - d8
-            // r1 = d1 + d6
-            // r2 = d2 - d5 + d7 + d8
-            // r3 = d3 - d6 + d8
-            // r4 = d4 - d7
-            let p4 := mul(p, 0x10000000000000000) // plenty of headroom for subtraction
+            let p4 := mul(p, 0x10000000000000000)
             let r0 := mod(sub(add(add(d0, d5), p4), d8), p)
             let r1 := mod(add(d1, d6), p)
             let r2 := mod(sub(add(add(add(d2, d7), d8), p4), d5), p)
@@ -194,8 +209,33 @@ library KoalaBear {
         }
     }
 
+    /// @notice Multiply an EF5 element by X: (c0,c1,c2,c3,c4)*X = (c4, c0, c1 - c4, c2, c3)
+    function efMulX(uint256 a) internal pure returns (uint256 r) {
+        assembly ("memory-safe") {
+            let p := 0x7f000001
+            let m := 0xffffffff
+            let c0 := and(a, m)
+            let c1 := and(shr(32, a), m)
+            let c2 := and(shr(64, a), m)
+            let c3 := and(shr(96, a), m)
+            let c4 := and(shr(128, a), m)
+            let n2 := sub(add(c1, p), c4)
+            if iszero(lt(n2, p)) { n2 := sub(n2, p) }
+            r := or(or(or(or(c4, shl(32, c0)), shl(64, n2)), shl(96, c2)), shl(128, c3))
+        }
+    }
+
+    /// @notice Recompose 5 EF5 chunks from calldata at `off` as sum_{k=0}^4 chunks[k] * X^k (Horner with efMulX).
+    function recompose5Calldata(bytes calldata data, uint256 off) internal pure returns (uint256 acc) {
+        acc = readEFCalldataLE(data, off + 80);
+        acc = efAdd(efMulX(acc), readEFCalldataLE(data, off + 60));
+        acc = efAdd(efMulX(acc), readEFCalldataLE(data, off + 40));
+        acc = efAdd(efMulX(acc), readEFCalldataLE(data, off + 20));
+        acc = efAdd(efMulX(acc), readEFCalldataLE(data, off));
+    }
+
     function efPow(uint256 base, uint256 exp) internal pure returns (uint256 res) {
-        res = 1; // packed (1, 0, 0, 0, 0)
+        res = 1;
         uint256 b = base;
         while (exp > 0) {
             if ((exp & 1) != 0) res = efMul(res, b);
@@ -204,14 +244,12 @@ library KoalaBear {
         }
     }
 
-    /// @notice Frobenius automorphism a -> a^p using Plonky3 KoalaBearParameters::FROBENIUS_COEFFS
     function efFrob(uint256 a) internal pure returns (uint256) {
         uint256 a0 = a & MASK32;
         uint256 a1 = (a >> 32) & MASK32;
         uint256 a2 = (a >> 64) & MASK32;
         uint256 a3 = (a >> 96) & MASK32;
         uint256 a4 = (a >> 128) & MASK32;
-        // X^p, X^{2p}, X^{3p}, X^{4p} from KoalaBearParameters::FROBENIUS_COEFFS
         uint256 res = fromBase(a0);
         res = efAdd(res, efMulBase(packEF(1576402667, 1173144480, 1567662457, 1206866823, 2428146), a1));
         res = efAdd(res, efMulBase(packEF(1680345488, 1381986, 615237464, 1380104858, 295431824), a2));
@@ -220,7 +258,6 @@ library KoalaBear {
         return res;
     }
 
-    /// @notice Multiplicative inverse in EF using Frobenius norm: a^{-1} = conj / N(a)
     function efInv(uint256 a) internal pure returns (uint256) {
         require(a != 0, "KB: efDiv0");
         uint256 f1 = efFrob(a);
@@ -228,7 +265,27 @@ library KoalaBear {
         uint256 f3 = efFrob(f2);
         uint256 f4 = efFrob(f3);
         uint256 conj = efMul(efMul(f1, f2), efMul(f3, f4));
-        uint256 norm = efMul(a, conj); // in base field: c0 only
+        uint256 norm = efMul(a, conj);
         return efMulBase(conj, fInv(norm & MASK32));
+    }
+
+    /// @notice Montgomery batch inversion in EF5: replaces xs[i] with xs[i]^{-1} using a single efInv.
+    function efBatchInvInPlace(uint256[] memory xs, uint256 len) internal pure {
+        if (len == 0) return;
+        uint256[] memory pref = new uint256[](len);
+        uint256 acc = 1;
+        unchecked {
+            for (uint256 i = 0; i < len; i++) {
+                pref[i] = acc;
+                acc = efMul(acc, xs[i]);
+            }
+            uint256 invAcc = efInv(acc);
+            for (uint256 i = len; i > 0; i--) {
+                uint256 idx = i - 1;
+                uint256 orig = xs[idx];
+                xs[idx] = efMul(invAcc, pref[idx]);
+                invAcc = efMul(invAcc, orig);
+            }
+        }
     }
 }
