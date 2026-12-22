@@ -427,15 +427,323 @@ fn main() {
     { let mut bad = exp.clone(); bad[2 * NS] += F::ONE; println!("wrong count: {}", if root.2.verify(&root.0, &bad).is_err() { "REJECTED" } else { "ACCEPTED (BAD)" }); }
     // ---- final wrap layer at higher blow-up ----
     let wlist = std::env::var("WLIST").unwrap_or_else(|_| format!("{}:{}", env("WLB", 0), env("WQ", 31)));
-    for item in wlist.split(',') { let mut it2 = item.split(':'); let wl: u32 = it2.next().unwrap().parse().unwrap(); let wq: u32 = it2.next().unwrap().parse().unwrap(); if wl == 0 { continue; } let wpow = env("WPOW", 20);
-        let wdesc = FriConfigV1::new(SuiteIdV1::KoalaBearD5Poseidon2BinaryFri, wl, 0, 2, wq, 0, wpow, 0, 0, 0, 0);
+    let outfile = std::env::var("OUTFILE").ok();
+    for item in wlist.split(',') {
+        let parts: Vec<&str> = item.split(':').collect();
+        let wl: u32 = parts[0].parse().unwrap();
+        let wq: u32 = parts[1].parse().unwrap();
+        if wl == 0 { continue; }
+        let wpow: u32 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or_else(|| env("WPOW", 20));
+        let wmla: u32 = parts.get(3).and_then(|x| x.parse().ok()).unwrap_or(2);
+        let wlfp: u32 = parts.get(4).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let bits = (wq as f64) * (wl as f64) / 2.0 + (wpow as f64);
+        let wdesc = FriConfigV1::new(SuiteIdV1::KoalaBearD5Poseidon2BinaryFri, wl, wlfp, wmla, wq, 0, wpow, 0, 0, 0, 0);
         let wcfg = koala_bear_d5_poseidon2_binary(&wdesc, &limits.verifier).expect("wcfg");
         hwm_reset(); let t = Instant::now();
         let layer = TrustedPreparedLayer::<Config, Config, BatchOnly, _, 5>::new(TrustedPreparedSource::BatchStark { verifier: root.2.clone(), proof: &root.0, statement: &root.1 }, wcfg, backend(), ProveNextLayerParams::default()).expect("wrap setup");
         let t1 = t.elapsed().as_secs_f64();
         let out = layer.prove(TrustedPreparedInput::BatchStark { proof: &root.0, statement: &root.1 }).expect("wrap prove");
+        let t2 = t.elapsed().as_secs_f64() - t1;
         layer.verifier().verify(&out.0, &exp).expect("wrap verify");
         let sz = postcard::to_allocvec(&out.0).map(|x| x.len()).unwrap_or(0);
-        println!("WRAP lb{wl} Q{wq} pow{wpow}: setup {:.2}s prove {:.2}s size {} B peakRSS {} MB verify OK (anchors)", t1, t.elapsed().as_secs_f64() - t1, sz, hwm_mb()); }
+        let rss = hwm_mb();
+        println!("WRAP lb{wl} Q{wq} pow{wpow} mla{wmla} lfp{wlfp} bits{bits:.1}: setup {t1:.2}s prove {t2:.2}s size {sz} B peakRSS {rss} MB verify OK (anchors)");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if let Some(ref p) = outfile {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{wl}\t{wq}\t{wpow}\t{wmla}\t{wlfp}\t{bits:.1}\t{t1:.2}\t{t2:.2}\t{sz}\t{rss}\tOK");
+            }
+        }
+    }
+    // ---- Keccak-committed final wrap layer for EVM verification ----
+    if std::env::var("KECCAK").is_ok() {
+        use p3_challenger::{HashChallenger, SerializingChallenger32};
+        use p3_commit::ExtensionMmcs;
+        use p3_dft::Radix2DitParallel;
+        use p3_fri::{FriParameters, TwoAdicFriPcs};
+        use p3_keccak::Keccak256Hash;
+        use p3_merkle_tree::MerkleTreeMmcs;
+        use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
+        use p3_uni_stark::StarkConfig;
+        use p3_circuit_prover::{
+            RecomposeAirBuilder, RecomposeProver, poseidon2_air_builders_for_configs,
+            poseidon2_preprocessor, poseidon2_table_provers_d5, recompose_preprocessor,
+            Poseidon2SharedPreprocessor,
+        };
+
+        static LOG_CHAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static LOG_BUF: std::sync::Mutex<Vec<(Vec<u8>, [u8; 32])>> = std::sync::Mutex::new(Vec::new());
+        #[derive(Clone, Copy, Default)]
+        struct LogKeccak;
+        impl p3_symmetric::CryptographicHasher<u8, [u8; 32]> for LogKeccak {
+            fn hash_iter<I: IntoIterator<Item = u8>>(&self, input: I) -> [u8; 32] {
+                let v: Vec<u8> = input.into_iter().collect();
+                let out = Keccak256Hash.hash_slice(&v);
+                if LOG_CHAL.load(std::sync::atomic::Ordering::Relaxed) {
+                    LOG_BUF.lock().unwrap().push((v, out));
+                }
+                out
+            }
+            fn hash_iter_slices<'a, I: IntoIterator<Item = &'a [u8]>>(&self, input: I) -> [u8; 32] {
+                let mut v = Vec::new();
+                for s in input { v.extend_from_slice(s); }
+                let out = Keccak256Hash.hash_slice(&v);
+                if LOG_CHAL.load(std::sync::atomic::Ordering::Relaxed) {
+                    LOG_BUF.lock().unwrap().push((v, out));
+                }
+                out
+            }
+        }
+        type ByteHash = LogKeccak;
+        type FieldHash = SerializingHasher<ByteHash>;
+        type MyCompress = CompressionFunctionFromHasher<ByteHash, 2, 32>;
+        type ValMmcs = MerkleTreeMmcs<F, u8, FieldHash, MyCompress, 2, 32>;
+        type ChallengeMmcs = ExtensionMmcs<F, EF, ValMmcs>;
+        type Dft = Radix2DitParallel<F>;
+        type KChallenger = SerializingChallenger32<F, HashChallenger<u8, ByteHash, 32>>;
+        type KPcs = TwoAdicFriPcs<F, Dft, ValMmcs, ChallengeMmcs>;
+        type KConfig = StarkConfig<KPcs, EF, KChallenger>;
+
+        let kwlb = env("KWLB", 4) as usize;
+        let kwq = env("KWQ", 31) as usize;
+        let kwpow = env("KWPOW", 20) as usize;
+        let kwmla = env("KWMLA", 2) as usize;
+        let kwlfp = env("KWLFP", 0) as usize;
+        let kbits = (kwq as f64) * (kwlb as f64) / 2.0 + (kwpow as f64);
+
+        let byte_hash = ByteHash {};
+        let field_hash = FieldHash::new(byte_hash);
+        let compress = MyCompress::new(byte_hash);
+        let val_mmcs = ValMmcs::new(field_hash, compress, 0);
+        let challenge_mmcs = ChallengeMmcs::new(val_mmcs.clone());
+        let fri_params = FriParameters {
+            log_blowup: kwlb,
+            log_final_poly_len: kwlfp,
+            max_log_arity: kwmla,
+            num_queries: kwq,
+            commit_proof_of_work_bits: 0,
+            batch_proof_of_work_bits: 0,
+            query_proof_of_work_bits: kwpow,
+            mmcs: challenge_mmcs,
+        };
+        let pcs = KPcs::new(Dft::default(), val_mmcs, fri_params);
+        let kchal = KChallenger::from_hasher(vec![], byte_hash);
+        let kcfg = KConfig::new(pcs, kchal);
+
+        let p2cfg = Poseidon2Config::KOALA_BEAR_D1_W16;
+        let pre: Vec<Box<dyn NpoPreprocessor<F>>> = vec![
+            if p2cfg.is_shared() {
+                Box::new(Poseidon2SharedPreprocessor::new(vec![p2cfg]))
+            } else {
+                poseidon2_preprocessor::<F>()
+            },
+            recompose_preprocessor::<F>(true),
+        ];
+        let mut airb: Vec<Box<dyn NpoAirBuilder<KConfig, 5>>> =
+            poseidon2_air_builders_for_configs::<KConfig, 5>(vec![p2cfg]);
+        airb.push(Box::new(RecomposeAirBuilder::<5>::new(1, true)));
+        let mut provs = poseidon2_table_provers_d5::<KConfig>(p2cfg);
+        provs.push(Box::new(RecomposeProver::<5>::new(1, true)));
+
+        hwm_reset();
+        let t = Instant::now();
+        let klayer = TrustedPreparedLayer::<Config, KConfig, BatchOnly, _, 5>::new_outer(
+            TrustedPreparedSource::BatchStark { verifier: root.2.clone(), proof: &root.0, statement: &root.1 },
+            kcfg,
+            backend(),
+            ProveNextLayerParams::default(),
+            pre,
+            airb,
+            provs,
+        ).expect("keccak wrap setup");
+        let t1 = t.elapsed().as_secs_f64();
+        let kout = klayer.prove_outer(TrustedPreparedInput::BatchStark { proof: &root.0, statement: &root.1 }).expect("keccak wrap prove");
+        let t2 = t.elapsed().as_secs_f64() - t1;
+        let kver = klayer.verifier_outer();
+        LOG_BUF.lock().unwrap().clear();
+        LOG_CHAL.store(true, std::sync::atomic::Ordering::Relaxed);
+        kver.verify(&kout.0, &exp).expect("keccak wrap verify");
+        LOG_CHAL.store(false, std::sync::atomic::Ordering::Relaxed);
+        let sz = postcard::to_allocvec(&kout.0).map(|x| x.len()).unwrap_or(0);
+        let bp_sz = postcard::to_allocvec(&kout.0.proof).map(|x| x.len()).unwrap_or(0);
+        let rss = hwm_mb();
+        println!("KECCAK_WRAP lb{kwlb} Q{kwq} pow{kwpow} mla{kwmla} lfp{kwlfp} bits{kbits:.1}: setup {t1:.2}s prove {t2:.2}s total_size {sz} B batch_proof_size {bp_sz} B peakRSS {rss} MB verify OK");
+        // Print exact table structure for Solidity verifier design
+        let bp = &kout.0.proof;
+        println!("KECCAK_TABLES n={} degree_bits={:?}", bp.degree_bits.len(), bp.degree_bits);
+        for (idx, inst) in bp.opened_values.instances.iter().enumerate() {
+            let b = &inst.base_opened_values;
+            let pre_w = b.preprocessed.as_ref().map(|p| (p.local.len(), p.next.as_ref().map(|n| n.len()).unwrap_or(0)));
+            let next_w = b.trace_next.as_ref().map(|n| n.len()).unwrap_or(0);
+            println!("  table[{idx}] log_deg={} pre={pre_w:?} main_local={} main_next={next_w} perm_local={} perm_next={} quot_chunks={} has_lookup={}",
+                bp.degree_bits[idx], b.trace_local.len(), inst.permutation_local.len(), inst.permutation_next.len(), b.quotient_chunks.len(), bp.lookup_terminals[idx].is_some());
+        }
+        println!("KECCAK_FRI commit_rounds={} final_poly_len={} input_openings={} commit_phase_openings={}",
+            bp.opening_proof.commit_phase_commits.len(),
+            bp.opening_proof.final_poly.len(),
+            bp.opening_proof.input_openings.len(),
+            bp.opening_proof.commit_phase_openings.len());
+        // Export compact binary proof + public anchors + verifier metadata for Solidity verifier
+        if let Ok(dump_dir) = std::env::var("KDUMP") {
+            use p3_field::{BasedVectorSpace, PrimeField32};
+            std::fs::create_dir_all(&dump_dir).unwrap();
+            let bp = &kout.0.proof;
+            let pre_root: [u8; 32] = kver.common_data().preprocessed.as_ref().unwrap().commitment.roots()[0];
+            let main_root: [u8; 32] = bp.commitments.main.roots()[0];
+            let perm_root: [u8; 32] = bp.commitments.permutation.as_ref().unwrap().roots()[0];
+            let quot_root: [u8; 32] = bp.commitments.quotient_chunks.roots()[0];
+
+            let push_ef = |buf: &mut Vec<u8>, x: EF| {
+                for c in <EF as BasedVectorSpace<F>>::as_basis_coefficients_slice(&x) {
+                    buf.extend_from_slice(&c.as_canonical_u32().to_le_bytes());
+                }
+            };
+            let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+            let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
+
+            // 1. public_anchors.bin: 131 u32 LE
+            let mut anc = Vec::with_capacity(exp.len() * 4);
+            for &x in &exp { push_u32(&mut anc, x.as_canonical_u32()); }
+            std::fs::write(format!("{dump_dir}/public_anchors.bin"), &anc).unwrap();
+
+            // 2. honest_proof.bin: flat zero-copy layout for Solidity verifier
+            let mut bin: Vec<u8> = Vec::with_capacity(400_000);
+            // Fixed header
+            bin.extend_from_slice(&main_root);
+            bin.extend_from_slice(&perm_root);
+            bin.extend_from_slice(&quot_root);
+            push_u32(&mut bin, bp.lookup_pow_witness.map(|w| w.as_canonical_u32()).unwrap_or(0));
+            push_u32(&mut bin, bp.ood_pow_witness.as_canonical_u32());
+            push_u32(&mut bin, bp.opening_proof.batch_pow_witness.as_canonical_u32());
+            push_u32(&mut bin, bp.opening_proof.query_pow_witness.as_canonical_u32());
+            push_u16(&mut bin, bp.opening_proof.commit_phase_commits.len() as u16);
+            push_u16(&mut bin, kwq as u16);
+            push_u16(&mut bin, bp.opening_proof.final_poly.len() as u16);
+            for &db in &bp.degree_bits { bin.push(db as u8); }
+            // 6 lookup terminals (each 20 B)
+            for t in &bp.lookup_terminals {
+                push_ef(&mut bin, t.as_ref().unwrap().0);
+            }
+            // OOD opened values in exact coms_to_verify order: main, quotient, preprocessed, permutation
+            for inst in &bp.opened_values.instances {
+                let b = &inst.base_opened_values;
+                for &x in &b.trace_local { push_ef(&mut bin, x); }
+                if let Some(nxt) = &b.trace_next { for &x in nxt { push_ef(&mut bin, x); } }
+            }
+            for inst in &bp.opened_values.instances {
+                for ch in &inst.base_opened_values.quotient_chunks { for &x in ch { push_ef(&mut bin, x); } }
+            }
+            for &inst_idx in &kver.common_data().preprocessed.as_ref().unwrap().matrix_to_instance {
+                let pre = bp.opened_values.instances[inst_idx].base_opened_values.preprocessed.as_ref().unwrap();
+                for &x in &pre.local { push_ef(&mut bin, x); }
+                if let Some(nxt) = &pre.next { for &x in nxt { push_ef(&mut bin, x); } }
+            }
+            for inst in &bp.opened_values.instances {
+                for &x in &inst.permutation_local { push_ef(&mut bin, x); }
+                for &x in &inst.permutation_next { push_ef(&mut bin, x); }
+            }
+            // FRI commit phase commits + pow witnesses + final_poly
+            for c in &bp.opening_proof.commit_phase_commits {
+                bin.extend_from_slice(&c.roots()[0]);
+            }
+            for &w in &bp.opening_proof.commit_pow_witnesses {
+                push_u32(&mut bin, w.as_canonical_u32());
+            }
+            for &x in &bp.opening_proof.final_poly {
+                push_ef(&mut bin, x);
+            }
+            // Input openings (4 batches: main, quotient, preprocessed, permutation)
+            for batch in &bp.opening_proof.input_openings {
+                push_u16(&mut bin, batch.opened_values.len() as u16);
+                push_u16(&mut bin, batch.opened_values[0].len() as u16);
+                for q_rows in &batch.opened_values {
+                    for row in q_rows {
+                        push_u16(&mut bin, row.len() as u16);
+                        for &v in row { push_u32(&mut bin, v.as_canonical_u32()); }
+                    }
+                }
+                push_u32(&mut bin, batch.opening_proof.sibling_hashes.len() as u32);
+                for sib in &batch.opening_proof.sibling_hashes {
+                    bin.extend_from_slice(sib);
+                }
+            }
+            // Commit phase openings
+            for step in &bp.opening_proof.commit_phase_openings {
+                push_u16(&mut bin, step.sibling_values.len() as u16);
+                push_u16(&mut bin, step.sibling_values[0].len() as u16);
+                for sibs in &step.sibling_values {
+                    for &x in sibs { push_ef(&mut bin, x); }
+                }
+                push_u32(&mut bin, step.opening_proof.sibling_hashes.len() as u32);
+                for sib in &step.opening_proof.sibling_hashes {
+                    bin.extend_from_slice(sib);
+                }
+            }
+            std::fs::write(format!("{dump_dir}/honest_proof.bin"), &bin).unwrap();
+
+            // Write meta.txt with hex constants for Solidity
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            let mut meta = String::new();
+            meta.push_str(&format!("PREPROCESSED_ROOT=0x{}\n", hex(&pre_root)));
+            meta.push_str(&format!("MAIN_ROOT=0x{}\n", hex(&main_root)));
+            meta.push_str(&format!("PERM_ROOT=0x{}\n", hex(&perm_root)));
+            meta.push_str(&format!("QUOT_ROOT=0x{}\n", hex(&quot_root)));
+            meta.push_str(&format!("KWLB={kwlb}\nKWQ={kwq}\nKWPOW={kwpow}\nKWMLA={kwmla}\nKWLFP={kwlfp}\nBITS={kbits:.1}\n"));
+            meta.push_str(&format!("PROOF_BIN_BYTES={}\nPOSTCARD_BYTES={}\n", bin.len(), bp_sz));
+            meta.push_str(&format!("DEGREE_BITS={:?}\n", bp.degree_bits));
+            meta.push_str(&format!("NUM_COMMIT_ROUNDS={}\n", bp.opening_proof.commit_phase_commits.len()));
+            for (r, step) in bp.opening_proof.commit_phase_openings.iter().enumerate() {
+                meta.push_str(&format!("COMMIT_ROUND_{r}_ARITY={} SIBLINGS={}\n", step.sibling_values[0].len() + 1, step.opening_proof.sibling_hashes.len()));
+            }
+            for (b_idx, batch) in bp.opening_proof.input_openings.iter().enumerate() {
+                let ws: Vec<usize> = batch.opened_values[0].iter().map(|r| r.len()).collect();
+                meta.push_str(&format!("INPUT_BATCH_{b_idx}_WIDTHS={ws:?} SIBLINGS={}\n", batch.opening_proof.sibling_hashes.len()));
+            }
+            // Dump transcript hash calls (first 15 calls are the Fiat-Shamir transcript, rest are Merkle)
+            {
+                let buf = LOG_BUF.lock().unwrap();
+                let mut tlog = String::new();
+                for (idx, (inp, out)) in buf.iter().enumerate() {
+                    if idx < 20 || inp.len() > 2000 {
+                        let head = hex(&inp[..inp.len().min(128)]);
+                        tlog.push_str(&format!("CALL[{idx}] len={} head=0x{head} out=0x{}\n", inp.len(), hex(out)));
+                    }
+                }
+                std::fs::write(format!("{dump_dir}/transcript_calls.txt"), &tlog).unwrap();
+                // Save full transcript call inputs for calls 0..16 so we can extract exact domain separator seeds
+                let mut seeds = String::new();
+                for (idx, (inp, out)) in buf.iter().take(16).enumerate() {
+                    seeds.push_str(&format!("CALL {idx} len={} out=0x{}\n", inp.len(), hex(out)));
+                    if inp.len() <= 2000 {
+                        seeds.push_str(&format!("HEX 0x{}\n", hex(inp)));
+                    } else {
+                        seeds.push_str(&format!("HEAD128 0x{}\nTAIL64 0x{}\n", hex(&inp[..128]), hex(&inp[inp.len()-64..])));
+                    }
+                }
+                let c0 = &buf[0].0;
+                let batch_seed = &c0[..c0.len() - (120 + 32 + 524 + 32)];
+                let pcs_seed = &buf[4].0[32..32 + 636];
+                let fri_seed = &buf[5].0[32..buf[5].0.len() - 32];
+                // Verify our OOD byte slice in honest_proof.bin matches buf[4].0[32+636..] byte-for-byte!
+                let ood_start = 32*3 + 4*4 + 2*3 + 6 + 6*20;
+                let ood_len = 55420usize;
+                meta.push_str(&format!("PRE_MATRIX_TO_INST={:?}\n", kver.common_data().preprocessed.as_ref().unwrap().matrix_to_instance));
+                std::fs::write(format!("{dump_dir}/call4.bin"), &buf[4].0).unwrap();
+                if let Some(pos) = buf[4].0.windows(16).position(|w| w == &bin[ood_start..ood_start + 16]) {
+                    meta.push_str(&format!("OOD_FOUND_AT_CALL4_OFFSET={pos} (pcs_seed_len={})\n", pos - 32));
+                }
+                meta.push_str(&format!("BATCH_SEED=0x{}\nPCS_SEED=0x{}\nFRI_SEED=0x{}\n", hex(batch_seed), hex(pcs_seed), hex(fri_seed)));
+                meta.push_str(&format!("CALL12_POW_OUT=0x{}\nCALL13_OUT=0x{}\nCALL14_OUT=0x{}\n", hex(&buf[12].1), hex(&buf[13].1), hex(&buf[14].1)));
+                std::fs::write(format!("{dump_dir}/transcript_seeds.txt"), &seeds).unwrap();
+            }
+            std::fs::write(format!("{dump_dir}/meta.txt"), &meta).unwrap();
+            println!("KDUMP wrote {}/honest_proof.bin ({} B) + public_anchors.bin ({} B) + meta.txt", dump_dir, bin.len(), anc.len());
+        }
+        // Wrong anchor checks
+        { let mut bad = exp.clone(); bad[0] += F::ONE; println!("KECCAK wrong start anchor: {}", if kver.verify(&kout.0, &bad).is_err() { "REJECTED" } else { "ACCEPTED (BAD)" }); }
+        { let mut bad = exp.clone(); bad[NS + 3] += F::ONE; println!("KECCAK wrong end anchor: {}", if kver.verify(&kout.0, &bad).is_err() { "REJECTED" } else { "ACCEPTED (BAD)" }); }
+        { let mut bad = exp.clone(); bad[2 * NS] += F::ONE; println!("KECCAK wrong count: {}", if kver.verify(&kout.0, &bad).is_err() { "REJECTED" } else { "ACCEPTED (BAD)" }); }
+    }
     println!("FM31 CHAIN OK");
 }
