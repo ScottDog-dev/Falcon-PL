@@ -351,6 +351,7 @@ pub mod frost_vault;
 pub mod lc;
 pub mod falcon_qc;
 pub mod qc_header;
+pub mod header_mmr;
 pub mod utc_header;
 pub mod health;
 pub mod health_web;
@@ -15501,7 +15502,10 @@ impl Node {
     }
 
     pub fn accept_ledger(&mut self, ledger: &Ledger) -> Result<AcceptResult, String> {
-        self.accept_ledger_ex(ledger, true)
+        let t = std::time::Instant::now();
+        let r = self.accept_ledger_ex(ledger, true);
+        crate::header_mmr::note_accept(t.elapsed().as_nanos() as u64);
+        r
     }
 
     /// Catch-up / admin force: immediate commit without live lottery/QC staging.
@@ -16296,6 +16300,7 @@ impl Node {
         self.tip_hash = ledger.ledger_hash.clone();
         self.tip_roots = Some((ledger.height, ledger.ledger_hash.clone(), root, claim_root_hex));
         self.chain.push(ledger.clone());
+        crate::header_mmr::on_commit(&self.id, ledger.height, &ledger.ledger_hash); // FM-35 prototype hook (env FM35_MMR)
         if let Some(store) = &self.body_store {
             let _ = store.put(ledger);
         }
