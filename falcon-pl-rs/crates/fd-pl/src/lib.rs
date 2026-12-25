@@ -352,6 +352,7 @@ pub mod lc;
 pub mod falcon_qc;
 pub mod qc_header;
 pub mod header_mmr;
+pub mod checkpoint;
 pub mod utc_header;
 pub mod health;
 pub mod health_web;
@@ -373,7 +374,7 @@ use body_store::BodyStore;
 use bridge::{BridgeProof, BridgeState, RailHeader};
 use crypto::{sha256_hex, CryptoScheme, KeyRing};
 use qc_header::{
-    committee_leaf_hexes_for_ids, committee_root_for_ids, inner_hash_hex, outer_hash_hex, parse32,
+    committee_leaf_hexes_for_ids, committee_root_for_ids, inner_hash_hex, outer_hash_hex, outer_hash_v5_hex, parse32,
 };
 use utc_header::{header_domain, packer_msg_for_domain, HeaderDomain};
 use defi::{AmmPool, DefiState, LendingMarket, NATIVE as DEFI_NATIVE};
@@ -2228,6 +2229,10 @@ pub struct Ledger {
     /// v4: next-6 ids (v8 draw from inner_hash).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_committee: Vec<String>,
+    /// v5 (Stage 1 Base bridge): SHA-256 MMR root over leaves 0..height-1 (64 lowercase hex).
+    /// Empty on pre-activation blocks so existing v4 seal hash is untouched.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header_mmr_root: String,
     /// Test-only: one Falcon signature over the Merkle root of tx payloads.
     /// Empty on the published body, which still carries every sender signature.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2293,6 +2298,9 @@ pub struct LedgerHeader {
     pub current_committee: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_committee: Vec<String>,
+    /// v5 (Stage 1 Base bridge): SHA-256 MMR root over leaves 0..height-1 (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header_mmr_root: String,
 }
 
 fn merkle_node(tag: u8, a: &[u8], b: &[u8]) -> [u8; 32] {
@@ -2493,6 +2501,7 @@ impl Ledger {
             inner_hash: String::new(),
             current_committee: Vec::new(),
             next_committee: Vec::new(),
+            header_mmr_root: String::new(),
             batch_root: String::new(),
             batch_sig: String::new(),
             batch_paths: Vec::new(),
@@ -2587,6 +2596,7 @@ impl Ledger {
             inner_hash,
             current_committee,
             next_committee,
+            header_mmr_root: String::new(),
             batch_root: String::new(),
             batch_sig: String::new(),
             batch_paths: Vec::new(),
@@ -2905,7 +2915,15 @@ impl Ledger {
             let Ok(claim) = parse32(&self.claim_root) else {
                 return false;
             };
-            if outer_hash_hex(&inner, &next_root, &claim) != self.ledger_hash {
+            let expected_hash = if !self.header_mmr_root.is_empty() {
+                let Ok(mmr) = parse32(&self.header_mmr_root) else {
+                    return false;
+                };
+                outer_hash_v5_hex(&inner, &next_root, &claim, &mmr)
+            } else {
+                outer_hash_hex(&inner, &next_root, &claim)
+            };
+            if expected_hash != self.ledger_hash {
                 return false;
             }
             return vf(&self.packer, &self.packer_public_key, &msg, &self.packer_sig);
@@ -2981,6 +2999,7 @@ impl Ledger {
             inner_hash: self.inner_hash.clone(),
             current_committee: self.current_committee.clone(),
             next_committee: self.next_committee.clone(),
+            header_mmr_root: self.header_mmr_root.clone(),
         }
     }
 
@@ -3045,6 +3064,7 @@ impl LedgerHeader {
             inner_hash: self.inner_hash.clone(),
             current_committee: self.current_committee.clone(),
             next_committee: self.next_committee.clone(),
+            header_mmr_root: self.header_mmr_root.clone(),
             batch_root: String::new(),
             batch_sig: String::new(),
             batch_paths: Vec::new(),
@@ -4171,6 +4191,10 @@ pub struct Node {
     pub qc_header_version: u32,
     /// First v4 ledger height. 0 = v4 not armed. Runtime; from bridge.json.
     pub qc_start_height: u64,
+    /// Stage 1 Base bridge: first height sealing header_mmr_root (v5 outer seal). 0 = unarmed.
+    pub header_mmr_from_height: u64,
+    /// In-memory header MMR covering leaves 0..tip_height (size == tip_height + 1 after genesis).
+    pub header_mmr: crate::header_mmr::Mmr<crate::header_mmr::MemStore>,
     /// v2.9.60: first ledger height that applies Gloas ETH LC rules. From
     /// [`network_eth_lc_gloas_from_height`]; runtime only (not snapshotted).
     pub eth_lc_gloas_from_height: u64,
@@ -4375,6 +4399,11 @@ impl Node {
         let vote_miss_from_height = params_v2::network_vote_miss_from_height(cfg.network_id);
         let seat_key_registry = params_v2::network_seat_keys(cfg.network_id);
         let eth_v3_bridge = eth_v3_bridge_or_panic(crate::evm_spv::sepolia_qc_v3_bridge_addr());
+        let genesis_hash = sha256_hex(b"pl-genesis-v1");
+        let mut header_mmr = crate::header_mmr::Mmr::new(crate::header_mmr::MemStore::default());
+        if let Ok(g32) = parse32(&genesis_hash) {
+            header_mmr.append(0, &g32);
+        }
         Self {
             id: id.into(),
             cfg,
@@ -4520,6 +4549,8 @@ impl Node {
             btc_exit_mode: crate::bitvm2_exit::BtcExitMode::from_env(),
             qc_header_version: 3,
             qc_start_height: 0,
+            header_mmr_from_height: 0,
+            header_mmr,
             eth_lc_gloas_from_height,
             eth_v3_from_height,
             bitvm2_m1_from_height,
@@ -5761,6 +5792,11 @@ impl Node {
     /// v4 pack/verify for this ledger height.
     pub fn qc_v4_at(&self, height: u64) -> bool {
         self.qc_v4_armed() && height >= self.qc_start_height
+    }
+
+    /// Stage 1 Base bridge: true when header_mmr_root (v5 outer seal) is active at height.
+    pub fn header_mmr_at(&self, height: u64) -> bool {
+        self.header_mmr_from_height > 0 && self.qc_v4_at(height) && height >= self.header_mmr_from_height
     }
 
     /// Lottery uses v8 (inner_hash seed) once the tip itself is a v4 ledger.
@@ -14839,7 +14875,15 @@ impl Node {
         let inner = parse32(&inner_hash)?;
         let next_root = parse32(&next_committee_root)?;
         let claim = parse32(&claim_root_hex)?;
-        let ledger_hash = outer_hash_hex(&inner, &next_root, &claim);
+        let (header_mmr_root, ledger_hash) = if self.header_mmr_at(height) {
+            let mmr_root = self.header_mmr.root();
+            (
+                hex::encode(mmr_root),
+                outer_hash_v5_hex(&inner, &next_root, &claim, &mmr_root),
+            )
+        } else {
+            (String::new(), outer_hash_hex(&inner, &next_root, &claim))
+        };
         Ok(Ledger {
             height,
             parent_hash: self.tip_hash.clone(),
@@ -14863,6 +14907,7 @@ impl Node {
             inner_hash,
             current_committee,
             next_committee,
+            header_mmr_root,
             batch_root: String::new(),
             batch_sig: String::new(),
             batch_paths: Vec::new(),
@@ -16057,6 +16102,17 @@ impl Node {
         if ledger.next_committee_root != want_next_root {
             return Err("v4 next_committee_root mismatch".into());
         }
+        if self.header_mmr_at(ledger.height) {
+            if ledger.header_mmr_root.is_empty() {
+                return Err("v5 height missing header_mmr_root".into());
+            }
+            let want_mmr = hex::encode(self.header_mmr.root());
+            if ledger.header_mmr_root != want_mmr {
+                return Err("v5 header_mmr_root mismatch".into());
+            }
+        } else if !ledger.header_mmr_root.is_empty() {
+            return Err("v5 header_mmr_root before header_mmr_from_height".into());
+        }
         Ok(())
     }
 
@@ -16300,6 +16356,11 @@ impl Node {
         self.tip_hash = ledger.ledger_hash.clone();
         self.tip_roots = Some((ledger.height, ledger.ledger_hash.clone(), root, claim_root_hex));
         self.chain.push(ledger.clone());
+        if self.header_mmr.leaves == ledger.height {
+            if let Ok(h32) = parse32(&ledger.ledger_hash) {
+                self.header_mmr.append(ledger.height, &h32);
+            }
+        }
         crate::header_mmr::on_commit(&self.id, ledger.height, &ledger.ledger_hash); // FM-35 prototype hook (env FM35_MMR)
         if let Some(store) = &self.body_store {
             let _ = store.put(ledger);
@@ -22818,6 +22879,61 @@ mod tests {
     }
 
     #[test]
+    fn header_mmr_activation_transition_and_continuity() {
+        let vals = ["v1", "v2", "v3", "v4", "v5", "v6"];
+        let users = vec![("alice".into(), 1_000_000u64), ("bob".into(), 1_000_000u64)];
+        let cfg = ChainConfig {
+            network_id: 9101,
+            scheme: CryptoScheme::HmacDev,
+            pack_budget_ms: 0,
+            max_txs_per_ledger: 8,
+            ..Default::default()
+        };
+        let mut net = Network::bootstrap(&vals, 1_000, &users, cfg);
+        for n in net.nodes.values_mut() {
+            n.qc_header_version = 4;
+            n.qc_start_height = 1;
+            n.header_mmr_from_height = 4;
+        }
+        for h in 0..6 {
+            let _ = net.payment(
+                if h % 2 == 0 { "alice" } else { "bob" },
+                if h % 2 == 0 { "bob" } else { "alice" },
+                5,
+                2,
+            );
+            net.tick_all(100);
+            net.seal_next_height().expect("seal");
+        }
+        let n0 = net.nodes.values().next().unwrap();
+        assert_eq!(n0.chain.len(), 6);
+        for l in &n0.chain[0..3] {
+            assert!(l.is_v4(), "h={} should be v4", l.height);
+            assert!(l.header_mmr_root.is_empty(), "h={} must be pre-activation", l.height);
+            assert!(l.verify_packer(&n0.keys), "h={} v4 seal must verify", l.height);
+        }
+        let mut hashes = vec![(0u64, sha256_hex(b"pl-genesis-v1"))];
+        for l in &n0.chain {
+            if l.height >= 4 {
+                assert!(!l.header_mmr_root.is_empty(), "h={} must seal header_mmr_root", l.height);
+                let bf = crate::checkpoint::backfill_mmr_from_hashes(&hashes).unwrap();
+                assert_eq!(l.header_mmr_root, hex::encode(bf.root()), "h={} MMR root continuity", l.height);
+                assert!(l.verify_packer(&n0.keys), "h={} v5 seal must verify", l.height);
+                let mut bad = l.clone();
+                bad.header_mmr_root = "ff".repeat(32);
+                assert!(!bad.verify_packer(&n0.keys), "tampered header_mmr_root must fail");
+            }
+            hashes.push((l.height, l.ledger_hash.clone()));
+        }
+        let r0 = n0.header_mmr.root();
+        for n in net.nodes.values() {
+            assert_eq!(n.tip_hash, n0.tip_hash);
+            assert_eq!(n.header_mmr.root(), r0);
+            assert_eq!(n.header_mmr.leaves, 7);
+        }
+    }
+
+    #[test]
     fn pending_body_push_is_packer_or_hub_only() {
         let stub = |packer: &str| Ledger {
             height: 2,
@@ -22842,6 +22958,7 @@ mod tests {
             inner_hash: String::new(),
             current_committee: vec![],
             next_committee: vec![],
+            header_mmr_root: String::new(),
             batch_root: String::new(),
             batch_sig: String::new(),
             batch_paths: Vec::new(),
