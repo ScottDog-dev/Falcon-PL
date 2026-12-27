@@ -11,6 +11,9 @@ use fd_pl_snark::falcon::native::{committee_key_root, decode_pk, pk_leaf, N};
 /// ASCII prefix. Solidity: `bytes("pl-ledger:v4-seal")` (17 bytes, not 16).
 pub const SEAL_PREFIX: &[u8] = b"pl-ledger:v4-seal";
 
+/// ASCII prefix for post-activation header MMR outer seal (17 bytes).
+pub const SEAL_PREFIX_V5: &[u8] = b"pl-ledger:v5-seal";
+
 pub fn parse32(hex_s: &str) -> Result<[u8; 32], String> {
     let h = hex_s.trim().trim_start_matches("0x").trim_start_matches("0X");
     let b = hex::decode(h).map_err(|e| e.to_string())?;
@@ -52,6 +55,24 @@ pub fn outer_hash_hex(inner: &[u8; 32], next_root: &[u8; 32], claim_root: &[u8; 
     buf.extend_from_slice(next_root);
     buf.extend_from_slice(claim_root);
     debug_assert_eq!(buf.len(), 113);
+    hex::encode(sha256_raw(&buf))
+}
+
+/// Post-activation v5 outer `ledger_hash`: binds `header_mmr_root` (32 B, covering leaves `0..h-1`).
+/// Solidity: `sha256(abi.encodePacked("pl-ledger:v5-seal", inner, nextRoot, claimRoot, headerMmrRoot))`.
+pub fn outer_hash_v5_hex(
+    inner: &[u8; 32],
+    next_root: &[u8; 32],
+    claim_root: &[u8; 32],
+    header_mmr_root: &[u8; 32],
+) -> String {
+    let mut buf = Vec::with_capacity(17 + 128);
+    buf.extend_from_slice(SEAL_PREFIX_V5);
+    buf.extend_from_slice(inner);
+    buf.extend_from_slice(next_root);
+    buf.extend_from_slice(claim_root);
+    buf.extend_from_slice(header_mmr_root);
+    debug_assert_eq!(buf.len(), 145);
     hex::encode(sha256_raw(&buf))
 }
 

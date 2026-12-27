@@ -733,6 +733,8 @@ impl Node {
             btc_exit_mode: crate::bitvm2_exit::BtcExitMode::from_env(),
             qc_header_version: 3,
             qc_start_height: 0,
+            header_mmr_from_height: 0,
+            header_mmr: crate::header_mmr::Mmr::new(crate::header_mmr::MemStore::default()),
             eth_lc_gloas_from_height,
             eth_v3_from_height,
             bitvm2_m1_from_height,

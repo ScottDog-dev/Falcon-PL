@@ -542,6 +542,23 @@ impl KeyRing {
         self.publics.contains_key(id)
     }
 
+    /// Stage 1 bridge: Falcon-512 detached signature over raw (binary) message bytes, e.g. the
+    /// 92-byte QC statement "fpl-falcon-qc-v2" || height || parent || hash || network that the
+    /// STARK circuit verifies. HMAC-dev is refused (the STARK circuit is Falcon-512 only).
+    pub fn sign_raw(&self, id: &str, message: &[u8]) -> Result<String, CryptoErr> {
+        let sk = self
+            .secrets
+            .get(id)
+            .ok_or_else(|| CryptoErr::NoSecret(id.into()))?;
+        match sk {
+            SecretKey::Falcon(sk) => {
+                let sig = falcon512::detached_sign(message, sk);
+                Ok(hex::encode(sig.as_bytes()))
+            }
+            SecretKey::Hmac(_) => Err(CryptoErr::Sign("sign_raw needs falcon-512".into())),
+        }
+    }
+
     pub fn sign(&self, id: &str, message: &str) -> Result<String, CryptoErr> {
         let sk = self
             .secrets

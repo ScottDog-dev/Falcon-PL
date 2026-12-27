@@ -1,0 +1,4 @@
+RESULT logN=16 n=65536 CPU_ntt_s=0.005 CPU_merkle_s=0.003 GPU_ntt_s=0.001 GPU_merkle_s=0.000 GPU_upload_s=0.004 GPU_download_s=0.001 match=yes ntt_speedup=8.3x merkle_speedup=16.3x
+RESULT logN=20 n=1048576 CPU_ntt_s=0.044 CPU_merkle_s=0.024 GPU_ntt_s=0.009 GPU_merkle_s=0.001 GPU_upload_s=0.007 GPU_download_s=0.009 match=yes ntt_speedup=4.7x merkle_speedup=26.6x
+RESULT logN=22 n=4194304 CPU_ntt_s=0.151 CPU_merkle_s=0.046 GPU_ntt_s=0.088 GPU_merkle_s=0.004 GPU_upload_s=0.020 GPU_download_s=0.032 match=yes ntt_speedup=1.7x merkle_speedup=11.9x
+RESULT logN=24 n=16777216 CPU_ntt_s=0.555 CPU_merkle_s=0.203 GPU_ntt_s=0.567 GPU_merkle_s=0.008 GPU_upload_s=0.071 GPU_download_s=0.083 match=yes ntt_speedup=1.0x merkle_speedup=24.4x

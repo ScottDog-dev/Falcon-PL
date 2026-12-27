@@ -74,3 +74,11 @@ path = "src/bin/falcon_pl_loadgen.rs"
 [dev-dependencies]
 ark-bn254 = "0.4"
 ark-groth16 = { version = "0.4", default-features = false, features = ["std"] }
+
+[[bin]]
+name = "falcon-mmr-backfill"
+path = "src/bin/falcon_mmr_backfill.rs"
+
+[[bin]]
+name = "falcon-stage1-e2e"
+path = "src/bin/falcon_stage1_e2e.rs"

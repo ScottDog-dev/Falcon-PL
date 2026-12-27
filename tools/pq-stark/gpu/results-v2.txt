@@ -1,0 +1,9 @@
+RESULT_V2 runs (13 Dec 2026, brain: Radeon 8060S gfx1151, ROCm 7.2.4; CPU OpenMP 32 threads). Output matched the CPU byte-for-byte in every run.
+run1: logN=16 CPU 0.0045 s | GPU v1 0.0004 s | GPU v2 0.0003 s (14.5x)
+run1: logN=20 CPU 0.0350 s | GPU v1 0.0095 s | GPU v2 0.0061 s (5.8x)
+run1: logN=22 CPU 0.0851 s | GPU v1 0.0904 s | GPU v2 0.0597 s (1.4x)
+run1: logN=24 CPU 0.5098 s | GPU v1 1.4535 s | GPU v2 0.4035 s (1.3x)
+run2: logN=16 CPU 0.0051 s | GPU v1 0.0006 s | GPU v2 0.0003 s (16.1x)
+run2: logN=20 CPU 0.0401 s | GPU v1 0.0095 s | GPU v2 0.0060 s (6.7x)
+run2: logN=22 CPU 0.0959 s | GPU v1 0.0798 s | GPU v2 0.0534 s (1.8x)
+run2: logN=24 CPU 0.5811 s | GPU v1 1.0242 s | GPU v2 0.4007 s (1.5x)

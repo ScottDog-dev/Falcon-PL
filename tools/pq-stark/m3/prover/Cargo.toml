@@ -1,0 +1,15 @@
+[package]
+name = "fpl-stark-m3"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+rayon = "1.10"
+sha3 = "0.10"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+
+[workspace]
