@@ -15547,10 +15547,7 @@ impl Node {
     }
 
     pub fn accept_ledger(&mut self, ledger: &Ledger) -> Result<AcceptResult, String> {
-        let t = std::time::Instant::now();
-        let r = self.accept_ledger_ex(ledger, true);
-        crate::header_mmr::note_accept(t.elapsed().as_nanos() as u64);
-        r
+        self.accept_ledger_ex(ledger, true)
     }
 
     /// Catch-up / admin force: immediate commit without live lottery/QC staging.
@@ -16361,7 +16358,6 @@ impl Node {
                 self.header_mmr.append(ledger.height, &h32);
             }
         }
-        crate::header_mmr::on_commit(&self.id, ledger.height, &ledger.ledger_hash); // FM-35 prototype hook (env FM35_MMR)
         if let Some(store) = &self.body_store {
             let _ = store.put(ledger);
         }

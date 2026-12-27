@@ -77,7 +77,6 @@ fn main() {
         args.checkpoint_epoch_len
     );
 
-    let refill = std::env::var("FM35_REFILL").is_ok();
     for i in 0..args.txs {
         let (from, to) = match i % 4 {
             0 => ("alice", "bob"),
@@ -100,13 +99,7 @@ fn main() {
         println!("checkpoint_committee[epoch=0]={:?} root={}..", cp_committee, &cp_committee_root[..16]);
     }
 
-    for _k in 0..args.heights {
-        if refill && _k % 4 == 0 {
-            for i in 0..64 {
-                let (from, to) = match i % 4 { 0 => ("alice", "bob"), 1 => ("bob", "carol"), 2 => ("carol", "dave"), _ => ("dave", "alice") };
-                let _ = net.payment(from, to, 1, 2);
-            }
-        }
+    for _ in 0..args.heights {
         net.tick_all(100);
         match net.seal_next_height() {
             Ok(r) => {
@@ -161,6 +154,5 @@ fn main() {
         let m: Vec<_> = net.nodes.values().map(|n| n.header_mmr.root()).collect();
         h.iter().all(|x| x == &h[0]) && m.iter().all(|x| x == &m[0])
     };
-    fd_pl::header_mmr::report("demo");
     println!("tip_height={} all_agree={agree}", net.tip_height());
 }
