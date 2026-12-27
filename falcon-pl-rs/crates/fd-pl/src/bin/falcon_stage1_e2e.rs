@@ -193,6 +193,48 @@ fn main() {
             )
             .unwrap();
 
+            // Equivocation fixture (epoch 1 only): the SAME epoch-1 checkpoint committee signs a second,
+            // conflicting checkpoint for epoch 1 (rewritten header MMR root). Local test fixture only.
+            if cp_epoch == 1 {
+                let mut bad = cp.clone();
+                bad.header_mmr_root = format!("0x{}", hex::encode(fd_pl::crypto::sha256_raw(b"fm36-equivocating-mmr-root")));
+                let bad_digest = bad.digest().unwrap();
+                assert_ne!(bad_digest, digest);
+                let bad_msg = stmt_v2(led.height, &parent, &bad_digest, a.network_id);
+                let bdir = out.join("epoch1_conflict").join(format!("h{}", led.height));
+                fs::create_dir_all(bdir.join("committee")).unwrap();
+                for (slot, id) in cp_com.iter().enumerate() {
+                    let pk = n0.keys.public_hex(id).unwrap();
+                    fs::write(
+                        bdir.join("committee").join(format!("v{}.pub.json", slot + 1)),
+                        serde_json::json!({"id": id, "pk_hex": pk}).to_string(),
+                    ).unwrap();
+                }
+                // a different 4-of-6 subset (slots 1,2,4,5 -> members 1,2,4,5) is fine; use slots 2,3,4,5 via prover slots
+                for (k, sname) in [(1usize, "v2"), (2, "v3"), (4, "v5"), (5, "v6")] {
+                    let id = &cp_com[k];
+                    let sig = n0.keys.sign_raw(id, &bad_msg).expect("falcon raw sign");
+                    let sd = bdir.join(format!("sigs-{k}"));
+                    fs::create_dir_all(&sd).unwrap();
+                    fs::write(sd.join(format!("{sname}.json")), serde_json::json!({"id": id, "sig_hex": sig}).to_string()).unwrap();
+                }
+                fs::write(
+                    bdir.join("header.json"),
+                    serde_json::json!({"height": led.height, "parent": h32(&parent), "hash": h32(&bad_digest), "network": a.network_id}).to_string(),
+                ).unwrap();
+                summary["epoch1_conflict"] = serde_json::json!({
+                    "epoch": 1,
+                    "height": led.height,
+                    "mmr_size": bad.mmr_size,
+                    "ledger_hash": bad.ledger_hash,
+                    "header_mmr_root": bad.header_mmr_root,
+                    "next_committee_root": bad.next_checkpoint_committee_root,
+                    "digest": h32(&bad_digest),
+                    "committee": cp_com,
+                    "committee_root": format!("0x{cp_root}"),
+                });
+            }
+
             // withdrawal proof: an earlier block (height 2) inside this checkpoint's tree (size = height)
             let wd_index = 2u64;
             let wd_leaf = n0.chain.iter().find(|l| l.height == wd_index).unwrap().ledger_hash.clone();
