@@ -265,6 +265,40 @@ pub fn withdraw_leaf(note32: &[u8; 32], dest20: &[u8; 20], amount: u64, usdc: bo
     Sha256::digest(&buf).into()
 }
 
+/// Base Sepolia chain ID (OP-Stack testnet).
+pub const BASE_SEPOLIA_CHAIN_ID: u64 = 84532;
+
+/// Must match FalconBaseVault.withdrawalLeaf:
+/// sha256("base-wd-v1|" || note32 || dest20 || uint64_be || flag).
+pub fn base_withdraw_leaf(note32: &[u8; 32], dest20: &[u8; 20], amount: u64, usdc: bool) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(11 + 32 + 20 + 8 + 1);
+    buf.extend_from_slice(b"base-wd-v1|");
+    buf.extend_from_slice(note32);
+    buf.extend_from_slice(dest20);
+    buf.extend_from_slice(&amount.to_be_bytes());
+    buf.push(if usdc { 1 } else { 0 });
+    Sha256::digest(&buf).into()
+}
+
+pub fn base_withdraw_leaf_hex(note_id_hex: &str, dest: &str, amount: u64, usdc: bool) -> Result<String, String> {
+    let nb = hex::decode(norm_hex(note_id_hex)).map_err(|e| e.to_string())?;
+    if nb.len() != 32 {
+        return Err("note_id must be 32 bytes".into());
+    }
+    let mut note = [0u8; 32];
+    note.copy_from_slice(&nb);
+    let dest20 = parse_eth_addr(dest)?;
+    Ok(hex::encode(base_withdraw_leaf(&note, &dest20, amount, usdc)))
+}
+
+/// Must match FalconBaseVault.refundNoteId: sha256("refund|" || depositId).
+pub fn base_refund_note_id(deposit_id: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(7 + 32);
+    buf.extend_from_slice(b"refund|");
+    buf.extend_from_slice(deposit_id);
+    Sha256::digest(&buf).into()
+}
+
 pub fn withdraw_leaf_hex(note_id_hex: &str, dest: &str, amount: u64, usdc: bool) -> Result<String, String> {
     let nb = hex::decode(norm_hex(note_id_hex)).map_err(|e| e.to_string())?;
     if nb.len() != 32 {

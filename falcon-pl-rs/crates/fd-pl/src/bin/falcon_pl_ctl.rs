@@ -1243,6 +1243,56 @@ enum Cmd {
         #[arg(long)]
         keys_dir: PathBuf,
     },
+    /// Stage 1 Base Sepolia bridge (v5): burn fETH or fUSDC and emit a base-wd-v1| leaf.
+    SubmitBaseWithdraw {
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value = "ETH")]
+        asset: String,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long)]
+        external_to: String,
+        #[arg(long, default_value_t = 2)]
+        fee: u64,
+        #[arg(long, default_value = "hmac")]
+        scheme: String,
+        #[arg(long, default_value = "")]
+        keys_dir: String,
+        #[arg(long, default_value_t = NETWORK_ID_PRIVATE_V22)]
+        network_id: u32,
+    },
+    /// Stage 1 Base Sepolia bridge (v5): watcher-submitted FalconBaseVault Deposit.
+    SubmitBaseDeposit {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        deposit_id: String,
+        #[arg(long)]
+        sender: String,
+        #[arg(long)]
+        dest20: String,
+        #[arg(long, default_value = "")]
+        credit_to: String,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long)]
+        deposit_timestamp: u64,
+        #[arg(long)]
+        base_block: u64,
+        #[arg(long, default_value = "")]
+        tx_hash: String,
+        #[arg(long, default_value_t = 2)]
+        fee: u64,
+        #[arg(long, default_value = "hmac")]
+        scheme: String,
+        #[arg(long, default_value = "")]
+        keys_dir: String,
+        #[arg(long, default_value_t = NETWORK_ID_PRIVATE_V22)]
+        network_id: u32,
+    },
     /// Signed RailWithdraw including optional BIP143 vault tx.
     SubmitRailWithdraw {
         #[arg(long)]
@@ -5909,6 +5959,76 @@ async fn run() -> Result<()> {
                 rows.push(serde_json::json!({"id": id, "leaf": leaf}));
             }
             println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        Cmd::SubmitBaseWithdraw {
+            account,
+            asset,
+            amount,
+            external_to,
+            fee,
+            scheme,
+            keys_dir,
+            network_id,
+        } => {
+            let (tx, r) = submit_body(
+                &args.addr,
+                &account,
+                "",
+                amount,
+                fee,
+                0,
+                &scheme,
+                &keys_dir,
+                network_id,
+                TxBody::BaseWithdraw {
+                    asset,
+                    amount,
+                    external_to,
+                },
+            )
+            .await?;
+            println!("submit-base-withdraw tx={} {}", tx.tx_id, serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::SubmitBaseDeposit {
+            account,
+            asset,
+            deposit_id,
+            sender,
+            dest20,
+            credit_to,
+            amount,
+            deposit_timestamp,
+            base_block,
+            tx_hash,
+            fee,
+            scheme,
+            keys_dir,
+            network_id,
+        } => {
+            let (tx, r) = submit_body(
+                &args.addr,
+                &account,
+                "",
+                0,
+                fee,
+                0,
+                &scheme,
+                &keys_dir,
+                network_id,
+                TxBody::BaseDeposit {
+                    asset,
+                    deposit_id,
+                    sender,
+                    dest20,
+                    credit_to,
+                    amount,
+                    deposit_timestamp,
+                    base_block,
+                    tx_hash,
+                },
+            )
+            .await?;
+            println!("submit-base-deposit tx={} {}", tx.tx_id, serde_json::to_string_pretty(&r)?);
         }
         Cmd::SubmitRailWithdraw {
             account,

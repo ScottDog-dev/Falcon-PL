@@ -112,6 +112,59 @@ impl<S: Store> Mmr<S> {
         bag(self.leaves, &self.peak_hashes)
     }
 
+    /// Inclusion proof for leaf `i` against an earlier (or current) MMR of `size` leaves.
+    /// Returns `None` if `size == 0`, `i >= size`, `size > self.leaves`, or the backing store
+    /// does not hold all nodes for `size` (e.g. a peaks-only snapshot restore).
+    pub fn prove_at_size(&self, i: u64, size: u64) -> Option<Proof> {
+        if size == 0 || i >= size || size > self.leaves {
+            return None;
+        }
+        let needed_nodes = 2 * size - (size.count_ones() as u64);
+        if self.store.len() < needed_nodes {
+            return None;
+        }
+        let sizes = mountain_sizes(size);
+        let mut start = 0u64;
+        let mut mtn = 0usize;
+        let mut peak_positions = Vec::with_capacity(sizes.len());
+        let mut cursor = 0u64;
+        for (j, &s) in sizes.iter().enumerate() {
+            let sub_nodes = 2 * s - 1;
+            peak_positions.push(cursor + sub_nodes - 1);
+            cursor += sub_nodes;
+            if i >= start && i < start + s {
+                mtn = j;
+            }
+            start += s;
+        }
+        let height = sizes[mtn].trailing_zeros() as usize;
+        let mut idx = i;
+        let mut pos = 2 * i - (i.count_ones() as u64);
+        let mut sibs = Vec::with_capacity(height);
+        let mut is_right = Vec::with_capacity(height);
+        for h in 0..height {
+            if idx & 1 == 1 {
+                let sib_pos = pos - ((1u64 << (h + 1)) - 1);
+                sibs.push(self.store.get(sib_pos));
+                is_right.push(true);
+                pos += 1;
+            } else {
+                let sib_pos = pos + ((1u64 << (h + 1)) - 1);
+                sibs.push(self.store.get(sib_pos));
+                is_right.push(false);
+                pos = sib_pos + 1;
+            }
+            idx >>= 1;
+        }
+        let mut others = Vec::with_capacity(peak_positions.len().saturating_sub(1));
+        for (j, &p) in peak_positions.iter().enumerate() {
+            if j != mtn {
+                others.push(self.store.get(p));
+            }
+        }
+        Some(Proof { size, index: i, siblings: sibs, is_right, peak_index: mtn, other_peaks: others })
+    }
+
     /// Inclusion proof for leaf `i` in the current MMR (size = leaves).
     pub fn prove(&self, i: u64) -> Proof {
         assert!(i < self.leaves);

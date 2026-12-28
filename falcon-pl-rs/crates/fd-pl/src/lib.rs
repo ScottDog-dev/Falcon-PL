@@ -636,6 +636,8 @@ fn account_tx_json(tx: &Tx, led: &Ledger) -> serde_json::Value {
             TxBody::SetExternalAddrsBatch { .. } => "set_external_addrs_batch",
             TxBody::PlaceLimitOrder { .. } => "place_limit_order",
             TxBody::CancelOrder { .. } => "cancel_order",
+            TxBody::BaseWithdraw { .. } => "base_withdraw",
+            TxBody::BaseDeposit { .. } => "base_deposit",
             _ => "tx",
         },
         "account": tx.account,
@@ -1471,6 +1473,30 @@ pub enum TxBody {
     SetExternalAddrsBatch {
         addrs: BTreeMap<String, String>,
     },
+    /// Stage 1 Base Sepolia bridge (v5): burn fETH or fUSDC on Falcon and
+    /// append a `base-wd-v1|` withdrawal leaf to `claim_root`.
+    /// Appended last: earlier serde / bincode indexes stay.
+    BaseWithdraw {
+        asset: String,
+        amount: u64,
+        external_to: String,
+    },
+    /// Stage 1 Base Sepolia bridge (v5): watcher-submitted `FalconBaseVault`
+    /// `Deposit` resolution (mint to `credit_to` matching `dest20`, or
+    /// commit a `base-wd-v1|` refund leaf after 3 days / non-creditable dest).
+    /// Appended last: earlier serde / bincode indexes stay.
+    BaseDeposit {
+        asset: String,
+        deposit_id: String,
+        sender: String,
+        dest20: String,
+        credit_to: String,
+        amount: u64,
+        deposit_timestamp: u64,
+        base_block: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tx_hash: String,
+    },
 }
 
 /// Alias for [`TxBody`] used by callers referring to transaction payloads.
@@ -1826,6 +1852,8 @@ impl Tx {
                 // Multi-chain links v2: may be an account's first signed tx.
                 // Refused before its height ahead of any key enroll.
                 | TxBody::SetExternalAddrsBatch { .. }
+                | TxBody::BaseWithdraw { .. }
+                | TxBody::BaseDeposit { .. }
         )
     }
 }
@@ -4198,6 +4226,8 @@ pub struct Node {
     pub header_mmr: crate::header_mmr::Mmr<crate::header_mmr::MemStore>,
     /// FM-37: checkpoint epoch length in blocks (0 = default 1200). Runtime.
     pub checkpoint_epoch_len: u64,
+    /// Stage 1 Base Sepolia watcher account (empty = "watcher-eth").
+    pub base_watcher_account: String,
     /// FM-37: runtime-only v5 / checkpoint state.
     pub v5: crate::v5_runtime::V5Runtime,
     /// v2.9.60: first ledger height that applies Gloas ETH LC rules. From
@@ -4557,6 +4587,7 @@ impl Node {
             header_mmr_from_height: 0,
             header_mmr,
             checkpoint_epoch_len: 0,
+            base_watcher_account: String::new(),
             v5: Default::default(),
             eth_lc_gloas_from_height,
             eth_v3_from_height,
@@ -4617,6 +4648,7 @@ impl Node {
         // FM-37: absent = 0 = v5 unarmed.
         self.header_mmr_from_height = cfg.header_mmr_from_height;
         self.checkpoint_epoch_len = cfg.checkpoint_epoch_len;
+        self.base_watcher_account = cfg.base_watcher_account;
         self.bridge_cfg_startup = Some(fp);
     }
 
@@ -5086,6 +5118,24 @@ impl Node {
     pub fn external_addrs_v2_tx_pre_activation<T: TxView + ?Sized>(&self, tx: &T) -> bool {
         matches!(tx.tx_body(), TxBody::SetExternalAddrsBatch { .. })
             && !self.external_addrs_v2_open()
+    }
+
+    /// Stage 1 Base Sepolia bridge is active once v5 (`header_mmr_from_height`)
+    /// is active at the ledger being built (`tip + 1`).
+    pub fn base_bridge_open(&self) -> bool {
+        self.header_mmr_at(self.tip_height.saturating_add(1))
+    }
+
+    pub fn base_bridge_tx_pre_activation<T: TxView + ?Sized>(&self, tx: &T) -> bool {
+        matches!(
+            tx.tx_body(),
+            TxBody::BaseWithdraw { .. } | TxBody::BaseDeposit { .. }
+        ) && !self.base_bridge_open()
+    }
+
+    pub fn effective_base_watcher(&self) -> &str {
+        let w = self.base_watcher_account.trim();
+        if w.is_empty() { "watcher-eth" } else { w }
     }
 
     /// Single-link validation for the ledger built now: generic v2.10.0 rule
@@ -5649,6 +5699,7 @@ impl Node {
             || self.external_addrs_tx_pre_activation(tx)
             || self.external_addrs_v2_tx_pre_activation(tx)
             || self.orderbook_tx_pre_activation(tx)
+            || self.base_bridge_tx_pre_activation(tx)
     }
 
     /// v2.9.62: same treatment for the new v2 tx kinds before `H_act` (not
@@ -8238,6 +8289,120 @@ impl Node {
         Ok(())
     }
 
+    /// Stage 1 Base Sepolia bridge (v5): burn fETH or fUSDC and append a
+    /// `base-wd-v1|` leaf to `claim_root`.
+    pub fn base_withdraw(
+        &mut self,
+        asset: &str,
+        from: &str,
+        amount: u64,
+        external_to: &str,
+    ) -> Result<String, String> {
+        let height = self.tip_height.saturating_add(1);
+        if !self.header_mmr_at(height) {
+            return Err(crate::bridge::BASE_BRIDGE_NOT_ACTIVE.into());
+        }
+        if asset != crate::bridge::RAIL_ETH && asset != crate::bridge::RAIL_USDC {
+            return Err(format!("base withdraw supports ETH or USDC, got {asset}"));
+        }
+        if amount == 0 {
+            return Err("amount must be > 0".into());
+        }
+        let dest20 = crate::evm_spv::parse_eth_addr(external_to)?;
+        let dest_hex = hex::encode(dest20);
+        self.defi.debit_asset(from, asset, amount)?;
+        let note = self
+            .bridge
+            .rail_mut(asset)?
+            .withdraw(from, amount, &format!("0x{dest_hex}"), self.tip_height)?;
+        let usdc = asset == crate::bridge::RAIL_USDC;
+        let leaf = self
+            .bridge
+            .rail_mut(asset)?
+            .record_base_withdraw(&note, &dest_hex, amount, usdc)?;
+        self.bridge.base_claims.insert(
+            note.clone(),
+            crate::bridge::BaseClaimEntry {
+                note_id: note.clone(),
+                asset: asset.to_string(),
+                from: from.to_string(),
+                dest: dest_hex,
+                amount,
+                is_usdc: usdc,
+                height,
+                leaf_hex: hex::encode(leaf),
+                is_refund: false,
+                deposit_id: String::new(),
+            },
+        );
+        Ok(note)
+    }
+
+    /// Stage 1 Base Sepolia bridge (v5): watcher-submitted `FalconBaseVault`
+    /// deposit resolution (mint or 3-day-expired `base-wd-v1|` refund leaf).
+    #[allow(clippy::too_many_arguments)]
+    pub fn base_deposit(
+        &mut self,
+        submitter: &str,
+        asset: &str,
+        deposit_id: &str,
+        sender: &str,
+        dest20: &str,
+        credit_to: &str,
+        amount: u64,
+        deposit_timestamp: u64,
+        base_block: u64,
+        tx_hash: &str,
+    ) -> Result<(), String> {
+        let height = self.tip_height.saturating_add(1);
+        if !self.header_mmr_at(height) {
+            return Err(crate::bridge::BASE_BRIDGE_NOT_ACTIVE.into());
+        }
+        let want_watcher = self.effective_base_watcher();
+        if !submitter.eq_ignore_ascii_case(want_watcher) {
+            return Err(format!("base deposit requires watcher account {want_watcher}"));
+        }
+        let now_secs = self
+            .chain
+            .last()
+            .map(|l| {
+                if l.sealed_utc_ms > 0 {
+                    l.sealed_utc_ms / 1000
+                } else {
+                    l.sealed_at_ms / 1000
+                }
+            })
+            .unwrap_or(0);
+        let defi = &self.defi;
+        let balance_of = |acct: &str, a: &str| defi.asset_bal(acct, a);
+        let view = crate::bridge::V3CreditView {
+            balance_of: &balance_of,
+        };
+        let outcome = self.bridge.resolve_base_deposit(
+            asset,
+            deposit_id,
+            sender,
+            dest20,
+            credit_to,
+            amount,
+            deposit_timestamp,
+            base_block,
+            tx_hash,
+            now_secs,
+            height,
+            &view,
+        )?;
+        if let crate::bridge::V3Outcome::Mint {
+            asset,
+            amount,
+            credit_to,
+        } = outcome
+        {
+            self.defi.credit_asset(&credit_to, &asset, amount);
+        }
+        Ok(())
+    }
+
     /// Burn wrapped rail asset and open a withdraw note for external release.
     pub fn rail_withdraw(
         &mut self,
@@ -8927,6 +9092,9 @@ impl Node {
         }
         if self.orderbook_tx_pre_activation(&tx) {
             return Err(ORDERBOOK_NOT_ACTIVE.into());
+        }
+        if self.base_bridge_tx_pre_activation(&tx) {
+            return Err(crate::bridge::BASE_BRIDGE_NOT_ACTIVE.into());
         }
         if self.v3_deposit_pre_activation(&tx) {
             return Err(crate::bridge::V3_DEPOSITS_NOT_ACTIVE.into());
@@ -13569,6 +13737,9 @@ impl Node {
         if self.orderbook_tx_pre_activation(tx) {
             return Err(ORDERBOOK_NOT_ACTIVE.into());
         }
+        if self.base_bridge_tx_pre_activation(tx) {
+            return Err(crate::bridge::BASE_BRIDGE_NOT_ACTIVE.into());
+        }
         self.note_sender_key(tx)?;
         if self.tx_name_enroll(tx) && !tx.public_key.is_empty() {
             self.enroll_name_key(tx)?;
@@ -14164,6 +14335,40 @@ impl Node {
                 sender.external_addrs =
                     external_addrs_after_batch(&sender.external_addrs, &entries)?;
                 self.state.accounts.insert(tx.account.clone(), sender);
+            }
+            TxBody::BaseWithdraw {
+                asset,
+                amount,
+                external_to,
+            } => {
+                let _ = self.base_withdraw(asset, &tx.account, *amount, external_to)?;
+            }
+            TxBody::BaseDeposit {
+                asset,
+                deposit_id,
+                sender,
+                dest20,
+                credit_to,
+                amount,
+                deposit_timestamp,
+                base_block,
+                tx_hash,
+            } => {
+                self.base_deposit(
+                    &tx.account,
+                    asset,
+                    deposit_id,
+                    sender,
+                    dest20,
+                    credit_to,
+                    *amount,
+                    *deposit_timestamp,
+                    *base_block,
+                    tx_hash,
+                )?;
+                if self.rv2_epoch(self.current_epoch()) {
+                    self.watcher_credit(&tx.account, 1, true);
+                }
             }
             TxBody::SetExternalAddrs { chain, address } => {
                 let (chain_key, addr_val) = self.validate_single_external_addr(chain, address)?;

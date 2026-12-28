@@ -2651,6 +2651,47 @@ impl RailState {
         Ok(leaf)
     }
 
+    /// Base Sepolia ETH/USDC: append a `base-wd-v1|` withdraw/refund leaf
+    /// (matching FalconBaseVault.withdrawalLeaf) to claim_leaves / claim_root.
+    pub fn record_base_withdraw(
+        &mut self,
+        note_id: &str,
+        dest_eth: &str,
+        amount: u64,
+        usdc: bool,
+    ) -> Result<[u8; 32], String> {
+        let dest20 = crate::evm_spv::parse_eth_addr(dest_eth)?;
+        let mut note = [0u8; 32];
+        let nb = hex::decode(note_id.trim().trim_start_matches("0x").trim_start_matches("0X"))
+            .map_err(|e| e.to_string())?;
+        if nb.len() != 32 {
+            return Err("note_id must be 32-byte hex".into());
+        }
+        note.copy_from_slice(&nb);
+        let leaf = crate::evm_spv::base_withdraw_leaf(&note, &dest20, amount, usdc);
+        self.claim_leaves.push(hex::encode(leaf));
+        let leaves: Vec<[u8; 32]> = self
+            .claim_leaves
+            .iter()
+            .filter_map(|h| {
+                let b = hex::decode(h).ok()?;
+                if b.len() != 32 {
+                    return None;
+                }
+                let mut a = [0u8; 32];
+                a.copy_from_slice(&b);
+                Some(a)
+            })
+            .collect();
+        if !leaves.is_empty() {
+            let idx = leaves.len() - 1;
+            if let Ok((root, _)) = crate::evm_spv::build_tree(&leaves, idx) {
+                self.claim_root = root;
+            }
+        }
+        Ok(leaf)
+    }
+
     pub fn finalize_claims(&mut self, tip: u64, window: u64) {
         for c in self.bitvm_claims.values_mut() {
             if c.status == ClaimStatus::Pending && tip.saturating_sub(c.open_height) >= window {
@@ -2733,6 +2774,15 @@ pub struct BridgeState {
     /// the commitment is unchanged before the activation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bridge_slim: bool,
+    /// Stage 1 Base Sepolia bridge: withdrawal and refund leaves (`base-wd-v1|`)
+    /// keyed by lowercase 64-char note_id hex. Omitted while empty so pre-v5
+    /// state roots and snapshots stay byte-identical.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_claims: BTreeMap<String, BaseClaimEntry>,
+    /// Stage 1 Base Sepolia bridge: resolved deposit_id (lowercase 64-char hex)
+    /// -> mint or refund. Omitted while empty so pre-v5 state roots stay identical.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_deposits: BTreeMap<String, BaseDepositResolution>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -2775,6 +2825,62 @@ pub enum V3Outcome {
         amount: u64,
         refund_to: String,
         note_id: [u8; 32],
+    },
+}
+
+pub const BASE_BRIDGE_NOT_ACTIVE: &str = "base bridge not active yet";
+pub const BASE_DEPOSIT_ALREADY_RESOLVED: &str = "base deposit already resolved";
+pub const BASE_DEPOSIT_DEST_UNRESOLVED: &str = "base deposit dest unresolved";
+pub const BASE_DEPOSIT_NOT_EXPIRED: &str = "base deposit refund not expired yet";
+
+/// Metadata for a Base Sepolia `base-wd-v1|` withdrawal or refund leaf committed
+/// in Falcon's `claim_root`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaseClaimEntry {
+    /// 64-char lowercase hex (no 0x).
+    pub note_id: String,
+    /// `"ETH"` or `"USDC"`.
+    pub asset: String,
+    /// Falcon account that initiated the withdrawal (empty for deposit refunds).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from: String,
+    /// Base recipient address, 40-char lowercase hex (no 0x).
+    pub dest: String,
+    pub amount: u64,
+    pub is_usdc: bool,
+    /// Falcon ledger height whose `claim_root` first committed this leaf.
+    pub height: u64,
+    /// 64-char lowercase hex of `evm_spv::base_withdraw_leaf`.
+    pub leaf_hex: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_refund: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deposit_id: String,
+}
+
+/// One resolved Base Sepolia deposit (minted to a Falcon account, or refunded
+/// via a `base-wd-v1|` leaf for `sha256("refund|" || deposit_id)`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BaseDepositResolution {
+    Mint {
+        asset: String,
+        amount: u64,
+        credit_to: String,
+        base_block: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tx_hash: String,
+    },
+    Refund {
+        asset: String,
+        amount: u64,
+        /// Original depositor address on Base, 40-char lowercase hex (no 0x).
+        refund_to: String,
+        /// 64-char lowercase hex of `base_refund_note_id`.
+        note_id: String,
+        base_block: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tx_hash: String,
     },
 }
 
@@ -3418,6 +3524,124 @@ impl BridgeState {
         );
         Ok(V3Outcome::Refund {
             asset: rail.to_string(),
+            amount,
+            refund_to: sender_hex,
+            note_id: note,
+        })
+    }
+
+    /// Resolve one Base Sepolia `FalconBaseVault` deposit to a mint or a
+    /// `base-wd-v1|` refund leaf.
+    ///
+    /// - `deposit_id` is 32-byte hex (each id resolves at most once).
+    /// - Inside the 3-day window, `credit_to` must hash to `dest20`; a
+    ///   creditable Falcon name with non-overflowing balance mints, while a
+    ///   non-creditable or overflowing name refunds to `sender`.
+    /// - After `deposit_timestamp + ETH_V3_DEPOSIT_EXPIRY_SECS` (against
+    ///   `now_secs`), an empty `credit_to` (or expired deposit) refunds to
+    ///   `sender` using `sha256("refund|" || deposit_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_base_deposit(
+        &mut self,
+        asset: &str,
+        deposit_id: &str,
+        sender: &str,
+        dest20_hex: &str,
+        credit_to: &str,
+        amount: u64,
+        deposit_timestamp: u64,
+        base_block: u64,
+        tx_hash: &str,
+        now_secs: u64,
+        ledger_height: u64,
+        view: &V3CreditView<'_>,
+    ) -> Result<V3Outcome, String> {
+        if asset != RAIL_ETH && asset != RAIL_USDC {
+            return Err(format!("base deposit unsupported asset {asset}"));
+        }
+        if amount == 0 {
+            return Err("base deposit amount 0".into());
+        }
+        let id = parse_v3_deposit_id(deposit_id)?;
+        let id_hex = v3_deposit_id_hex(&id);
+        if self.base_deposits.contains_key(&id_hex) {
+            return Err(BASE_DEPOSIT_ALREADY_RESOLVED.into());
+        }
+        let sender20 = crate::evm_spv::parse_eth_addr(sender)?;
+        let dest20 = crate::evm_spv::parse_eth_addr(dest20_hex)?;
+        let sender_hex = hex::encode(sender20);
+        let tx_norm = tx_hash.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+        let expired = now_secs > deposit_timestamp.saturating_add(ETH_V3_DEPOSIT_EXPIRY_SECS);
+        let credit_trim = credit_to.trim();
+
+        let minted_to = if !expired {
+            if credit_trim.is_empty() || crate::btc_spv::dest_id20(credit_trim) != dest20 {
+                return Err(BASE_DEPOSIT_DEST_UNRESOLVED.into());
+            }
+            v3_creditable_account(credit_trim)
+                .filter(|name| (view.balance_of)(name, asset).checked_add(amount).is_some())
+        } else {
+            None
+        };
+
+        if let Some(name) = minted_to {
+            {
+                let rail_st = self.rail_mut(asset)?;
+                rail_st.total_minted = rail_st.total_minted.saturating_add(amount);
+            }
+            self.base_deposits.insert(
+                id_hex,
+                BaseDepositResolution::Mint {
+                    asset: asset.to_string(),
+                    amount,
+                    credit_to: name.clone(),
+                    base_block,
+                    tx_hash: tx_norm,
+                },
+            );
+            return Ok(V3Outcome::Mint {
+                asset: asset.to_string(),
+                amount,
+                credit_to: name,
+            });
+        }
+
+        // Refund path: either expired (> 3 days) or non-creditable / overflowing account.
+        let note = crate::evm_spv::base_refund_note_id(&id);
+        let note_hex = hex::encode(note);
+        let usdc = asset == RAIL_USDC;
+        let leaf = {
+            let rail_st = self.rail_mut(asset)?;
+            rail_st.record_base_withdraw(&note_hex, &sender_hex, amount, usdc)?
+        };
+        self.base_claims.insert(
+            note_hex.clone(),
+            BaseClaimEntry {
+                note_id: note_hex.clone(),
+                asset: asset.to_string(),
+                from: String::new(),
+                dest: sender_hex.clone(),
+                amount,
+                is_usdc: usdc,
+                height: ledger_height,
+                leaf_hex: hex::encode(leaf),
+                is_refund: true,
+                deposit_id: id_hex.clone(),
+            },
+        );
+        self.base_deposits.insert(
+            id_hex,
+            BaseDepositResolution::Refund {
+                asset: asset.to_string(),
+                amount,
+                refund_to: sender_hex.clone(),
+                note_id: note_hex,
+                base_block,
+                tx_hash: tx_norm,
+            },
+        );
+        Ok(V3Outcome::Refund {
+            asset: asset.to_string(),
             amount,
             refund_to: sender_hex,
             note_id: note,

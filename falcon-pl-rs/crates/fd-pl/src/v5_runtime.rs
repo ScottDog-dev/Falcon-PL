@@ -199,6 +199,20 @@ pub struct BoundaryRecord {
     pub committee_root: String,
 }
 
+/// Persisted v5 header opening + claim-tree slice lengths for a ledger that
+/// committed one or more Base Sepolia `base-wd-v1|` leaves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaseHeaderOpening {
+    pub height: u64,
+    pub ledger_hash: String,
+    pub inner_hash: String,
+    pub next_committee_root: String,
+    pub claim_root: String,
+    pub header_mmr_root: String,
+    pub eth_leaf_count: usize,
+    pub usdc_leaf_count: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckpointState {
     #[serde(default)]
@@ -207,6 +221,8 @@ pub struct CheckpointState {
     pub boundaries: BTreeMap<u64, BoundaryRecord>,
     #[serde(default)]
     pub checkpoints: BTreeMap<u64, CheckpointRecord>,
+    #[serde(default)]
+    pub base_openings: BTreeMap<u64, BaseHeaderOpening>,
 }
 
 /// Runtime-only v5 state on the node (not consensus).
@@ -488,6 +504,37 @@ impl Node {
         }
         if self.header_mmr.leaves == self.tip_height + 1 {
             self.v5.mmr_incomplete = false;
+        }
+        if !ledger.header_mmr_root.is_empty()
+            && self.bridge.base_claims.values().any(|c| c.height == ledger.height)
+            && !self.v5.state.base_openings.contains_key(&ledger.height)
+        {
+            let eth_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_ETH)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
+            let usdc_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_USDC)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
+            self.v5.state.base_openings.insert(
+                ledger.height,
+                BaseHeaderOpening {
+                    height: ledger.height,
+                    ledger_hash: ledger.ledger_hash.clone(),
+                    inner_hash: ledger.inner_hash.clone(),
+                    next_committee_root: ledger.next_committee_root.clone(),
+                    claim_root: ledger.claim_root.clone(),
+                    header_mmr_root: ledger.header_mmr_root.clone(),
+                    eth_leaf_count: eth_n,
+                    usdc_leaf_count: usdc_n,
+                },
+            );
+            self.save_checkpoint_state();
         }
         self.checkpoint_on_commit(ledger);
     }
@@ -890,6 +937,282 @@ impl Node {
         self.v5.state.checkpoints.get(&epoch)
     }
 
+    /// Build an MMR proof for leaf `index` against `size` leaves, using the
+    /// in-memory MMR store when complete or rebuilding from local history.
+    fn prove_header_mmr_at(&self, index: u64, size: u64) -> Option<crate::header_mmr::Proof> {
+        if let Some(p) = self.header_mmr.prove_at_size(index, size) {
+            return Some(p);
+        }
+        if size == 0 || index >= size {
+            return None;
+        }
+        let journal = self.journal_hashes();
+        let mut entries: Vec<(u64, String)> = Vec::with_capacity(size as usize);
+        for h in 0..size {
+            let hash = if h == 0 {
+                Some(genesis_hash_hex())
+            } else {
+                journal.get(&h).cloned().or_else(|| self.local_ledger_hash(h))
+            }?;
+            entries.push((h, hash));
+        }
+        let mmr = crate::checkpoint::backfill_mmr_from_hashes(&entries).ok()?;
+        mmr.prove_at_size(index, size)
+    }
+
+    /// List recorded Base Sepolia `base-wd-v1|` withdrawal and refund notes,
+    /// optionally filtered by Falcon initiator account.
+    pub fn base_claims_query(&self, account: Option<&str>) -> serde_json::Value {
+        let latest_mmr_size = self
+            .v5
+            .state
+            .checkpoints
+            .values()
+            .next_back()
+            .map(|c| c.checkpoint.mmr_size)
+            .unwrap_or(0);
+        let acct_filter = account.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let mut claims: Vec<serde_json::Value> = self
+            .bridge
+            .base_claims
+            .values()
+            .filter(|c| match acct_filter {
+                Some(a) => c.from.eq_ignore_ascii_case(a),
+                None => true,
+            })
+            .map(|c| {
+                let cp_epoch = self
+                    .v5
+                    .state
+                    .checkpoints
+                    .values()
+                    .find(|cp| cp.checkpoint.mmr_size > c.height)
+                    .map(|cp| cp.checkpoint.epoch);
+                serde_json::json!({
+                    "noteId": hex32(&c.note_id),
+                    "asset": c.asset,
+                    "from": c.from,
+                    "dest": format!("0x{}", c.dest.trim_start_matches("0x")),
+                    "amount": c.amount.to_string(),
+                    "isUsdc": c.is_usdc,
+                    "height": c.height,
+                    "isRefund": c.is_refund,
+                    "depositId": if c.deposit_id.is_empty() { serde_json::Value::Null } else { serde_json::json!(hex32(&c.deposit_id)) },
+                    "ready": cp_epoch.is_some() && latest_mmr_size > c.height,
+                    "checkpointEpoch": cp_epoch,
+                })
+            })
+            .collect();
+        claims.sort_by(|a, b| {
+            let ha = a["height"].as_u64().unwrap_or(0);
+            let hb = b["height"].as_u64().unwrap_or(0);
+            hb.cmp(&ha)
+        });
+        serde_json::json!({
+            "schema": "falcon.base_claims.v1",
+            "tip_height": self.tip_height,
+            "latest_checkpoint_epoch": self.v5.state.checkpoints.keys().next_back().copied(),
+            "claims": claims,
+        })
+    }
+
+    /// Build the exact JSON claim proof bundle expected by
+    /// `FalconBaseVault.claimWithdrawal` and `Falcon-faucet-wallet`'s
+    /// `parseClaimBundle`.
+    pub fn base_withdrawal_proof(
+        &self,
+        note_id: &str,
+        epoch: Option<u64>,
+        cp_index: Option<u64>,
+    ) -> serde_json::Value {
+        let norm_note = note_id
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_ascii_lowercase();
+        let Some(entry) = self.bridge.base_claims.get(&norm_note) else {
+            return serde_json::json!({
+                "found": false,
+                "error": "unknown base withdrawal note_id",
+                "noteId": note_id,
+            });
+        };
+
+        // Pick the requested checkpoint epoch, or the earliest checkpoint whose
+        // header MMR commits `entry.height` (`mmr_size > entry.height`).
+        let cp_rec = match epoch {
+            Some(e) => self.v5.state.checkpoints.get(&e),
+            None => self
+                .v5
+                .state
+                .checkpoints
+                .values()
+                .find(|cp| cp.checkpoint.mmr_size > entry.height),
+        };
+        let Some(cp_rec) = cp_rec else {
+            return serde_json::json!({
+                "found": false,
+                "ready": false,
+                "reason": "awaiting_checkpoint",
+                "noteId": hex32(&entry.note_id),
+                "height": entry.height,
+                "latestEpoch": self.v5.state.checkpoints.keys().next_back().copied(),
+                "error": "no checkpoint covering this withdrawal height yet",
+            });
+        };
+        let cp = &cp_rec.checkpoint;
+        if entry.height >= cp.mmr_size {
+            return serde_json::json!({
+                "found": false,
+                "ready": false,
+                "reason": "height_not_in_checkpoint",
+                "noteId": hex32(&entry.note_id),
+                "height": entry.height,
+                "epoch": cp.epoch,
+                "mmrSize": cp.mmr_size,
+                "error": "checkpoint mmr_size does not include withdrawal height",
+            });
+        }
+
+        // Resolve the v5 header opening for `entry.height`.
+        let opening = if let Some(o) = self.v5.state.base_openings.get(&entry.height) {
+            o.clone()
+        } else if let Some(l) = self.chain.iter().find(|l| l.height == entry.height) {
+            let eth_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_ETH)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
+            let usdc_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_USDC)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
+            BaseHeaderOpening {
+                height: l.height,
+                ledger_hash: l.ledger_hash.clone(),
+                inner_hash: l.inner_hash.clone(),
+                next_committee_root: l.next_committee_root.clone(),
+                claim_root: l.claim_root.clone(),
+                header_mmr_root: l.header_mmr_root.clone(),
+                eth_leaf_count: eth_n,
+                usdc_leaf_count: usdc_n,
+            }
+        } else {
+            return serde_json::json!({
+                "found": false,
+                "error": "header opening unavailable for withdrawal height",
+                "height": entry.height,
+            });
+        };
+
+        // Reconstruct the exact claim leaves at `entry.height`.
+        let mut leaves: Vec<[u8; 32]> = Vec::new();
+        for (asset, cap) in [
+            (crate::bridge::RAIL_ETH, opening.eth_leaf_count),
+            (crate::bridge::RAIL_USDC, opening.usdc_leaf_count),
+        ] {
+            let Some(r) = self.bridge.rails.get(asset) else { continue };
+            for h in r.claim_leaves.iter().take(cap) {
+                if let Ok(a) = parse32(h) {
+                    leaves.push(a);
+                }
+            }
+        }
+        let Ok(want_leaf) = parse32(&entry.leaf_hex) else {
+            return serde_json::json!({ "found": false, "error": "corrupt leaf_hex" });
+        };
+        let Some(claim_idx) = leaves.iter().position(|l| l == &want_leaf) else {
+            return serde_json::json!({
+                "found": false,
+                "error": "withdrawal leaf not found in claim tree slice",
+            });
+        };
+        let Ok((built_root, siblings)) = crate::evm_spv::build_tree(&leaves, claim_idx) else {
+            return serde_json::json!({ "found": false, "error": "failed to build claim tree proof" });
+        };
+        if built_root.to_ascii_lowercase() != opening.claim_root.trim_start_matches("0x").to_ascii_lowercase() {
+            return serde_json::json!({
+                "found": false,
+                "error": "claim_root mismatch for header opening",
+                "builtClaimRoot": hex32(&built_root),
+                "headerClaimRoot": hex32(&opening.claim_root),
+            });
+        }
+
+        // Build and verify the MMR inclusion proof for `entry.height` in `cp.mmr_size`.
+        let Some(mmr_proof) = self.prove_header_mmr_at(entry.height, cp.mmr_size) else {
+            return serde_json::json!({
+                "found": false,
+                "error": "header MMR history unavailable to prove withdrawal height",
+                "height": entry.height,
+                "mmrSize": cp.mmr_size,
+            });
+        };
+        let Ok(lh32) = parse32(&opening.ledger_hash) else {
+            return serde_json::json!({ "found": false, "error": "bad opening ledger_hash" });
+        };
+        let Ok(cp_root32) = parse32(&cp.header_mmr_root) else {
+            return serde_json::json!({ "found": false, "error": "bad checkpoint header_mmr_root" });
+        };
+        if !mmr_proof.verify(entry.height, &lh32, &cp_root32) {
+            return serde_json::json!({
+                "found": false,
+                "error": "generated MMR proof failed self-verification",
+            });
+        }
+
+        let is_right_bytes: Vec<u8> = mmr_proof
+            .is_right
+            .iter()
+            .map(|&r| if r { 1u8 } else { 0u8 })
+            .collect();
+        let is_right_hex = format!("0x{}", hex::encode(&is_right_bytes));
+        let mmr_siblings: Vec<String> = mmr_proof
+            .siblings
+            .iter()
+            .map(|h| format!("0x{}", hex::encode(h)))
+            .collect();
+        let other_peaks: Vec<String> = mmr_proof
+            .other_peaks
+            .iter()
+            .map(|h| format!("0x{}", hex::encode(h)))
+            .collect();
+        let claim_siblings: Vec<String> = siblings.iter().map(|s| hex32(s)).collect();
+
+        serde_json::json!({
+            "found": true,
+            "ready": true,
+            "epoch": cp.epoch,
+            "checkpointHeight": cp.height,
+            "mmrSize": cp.mmr_size,
+            "isRefund": entry.is_refund,
+            "noteId": hex32(&entry.note_id),
+            "dest": format!("0x{}", entry.dest.trim_start_matches("0x")),
+            "amount": entry.amount.to_string(),
+            "isUsdc": entry.is_usdc,
+            "header": {
+                "innerHash": hex32(&opening.inner_hash),
+                "nextCommitteeRoot": hex32(&opening.next_committee_root),
+                "claimRoot": hex32(&opening.claim_root),
+                "headerMmrRoot": hex32(&opening.header_mmr_root),
+            },
+            "mmrProof": {
+                "cpIndex": cp_index.unwrap_or(cp.epoch),
+                "index": entry.height,
+                "siblings": mmr_siblings,
+                "isRight": is_right_hex,
+                "peakIndex": mmr_proof.peak_index,
+                "otherPeaks": other_peaks,
+            },
+            "leafCount": leaves.len(),
+            "claimIndex": claim_idx,
+            "claimSiblings": claim_siblings,
+        })
+    }
+
     pub fn v5_status_json(&self) -> serde_json::Value {
         serde_json::json!({
             "header_mmr_from_height": self.header_mmr_from_height,
@@ -1212,6 +1535,255 @@ mod tests {
         for n in net.nodes.values() {
             assert!(n.v5.state.checkpoints.is_empty());
             assert!(n.v5.outbox.is_empty());
+        }
+    }
+
+    #[test]
+    fn header_mmr_prove_at_earlier_size_matches_historical_roots() {
+        let mut m = Mmr::new(MemStore::default());
+        let mut roots = Vec::new();
+        let mut hashes = Vec::new();
+        for h in 0u64..17 {
+            let mut lh = [0u8; 32];
+            lh[0] = (h as u8).wrapping_mul(17).wrapping_add(3);
+            lh[31] = h as u8;
+            let root = m.append(h, &lh);
+            roots.push(root);
+            hashes.push(lh);
+        }
+        for size in 1u64..=17 {
+            let want_root = roots[(size - 1) as usize];
+            for idx in 0..size {
+                let p = m.prove_at_size(idx, size).expect("prove_at_size");
+                assert!(p.verify(idx, &hashes[idx as usize], &want_root), "idx={idx} size={size}");
+            }
+        }
+        assert!(m.prove_at_size(17, 17).is_none());
+        assert!(m.prove_at_size(0, 0).is_none());
+        assert!(m.prove_at_size(0, 18).is_none());
+    }
+
+    #[test]
+    fn base_bridge_pre_activation_refused_and_state_unchanged() {
+        let mut net = boot(CryptoScheme::HmacDev, 6);
+        for n in net.nodes.values_mut() {
+            n.qc_header_version = 4;
+            n.qc_start_height = 1;
+            n.header_mmr_from_height = 5;
+        }
+        let bridge_before = serde_json::to_vec(&net.nodes["v1"].bridge).unwrap();
+        let n = net.nodes.get_mut("v1").unwrap();
+        let err_w = n.base_withdraw(
+            crate::bridge::RAIL_ETH,
+            "alice",
+            1_000,
+            "0x000000000000000000000000000000000000b0b0",
+        );
+        assert!(err_w.is_err(), "pre-activation BaseWithdraw must fail");
+        let err_d = n.base_deposit(
+            "bob",
+            crate::bridge::RAIL_ETH,
+            &"11".repeat(32),
+            "0x000000000000000000000000000000000000a11e",
+            &hex::encode(crate::btc_spv::dest_id20("alice")),
+            "alice",
+            1_000,
+            1_700_000_000,
+            100,
+            "0x00",
+        );
+        assert!(err_d.is_err(), "pre-activation BaseDeposit must fail");
+        assert_eq!(
+            serde_json::to_vec(&n.bridge).unwrap(),
+            bridge_before,
+            "pre-activation BridgeState JSON must stay bit-for-bit identical"
+        );
+    }
+
+    #[test]
+    fn base_bridge_end_to_end_mint_burn_refund_and_proof_bundle() {
+        let ids: Vec<String> = (1..=6).map(|i| format!("v{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+        let users = vec![
+            ("alice".to_string(), 1_000_000u64),
+            ("bob".to_string(), 1_000_000u64),
+            ("watcher-eth".to_string(), 1_000_000u64),
+        ];
+        let mut net = Network::bootstrap(&refs, 1_000, &users, cfg(CryptoScheme::HmacDev));
+        for n in net.nodes.values_mut() {
+            n.qc_header_version = 4;
+            n.qc_start_height = 1;
+            n.header_mmr_from_height = 2;
+            n.checkpoint_epoch_len = 4;
+            n.base_watcher_account = "bob".into();
+        }
+        // Advance to height 2 (v5 active).
+        step(&mut net, 0);
+        step(&mut net, 1);
+
+        let submit_body = |net: &mut Network, acct: &str, body: crate::TxBody| {
+            let seq = *net.account_seqs.get(acct).unwrap_or(&0);
+            let tx = crate::Tx::sign_body(&net.user_keys, acct, seq, "", 0, 2, 9101, body).unwrap();
+            net.account_seqs.insert(acct.to_string(), seq + 1);
+            for n in net.nodes.values_mut() {
+                if let Some(pk) = net.user_keys.public_hex(acct) {
+                    let _ = n.keys.insert_public(acct, &pk);
+                }
+                n.submit_tx(tx.clone()).unwrap();
+            }
+            net.tick_all(100);
+            net.seal_next_height().expect("seal tx");
+        };
+
+        let alice_dest20 = format!("0x{}", hex::encode(crate::btc_spv::dest_id20("alice")));
+        let sender_hex = "0x00000000000000000000000000000000000a11ce";
+        let bob_eth = "0x0000000000000000000000000000000000000b0b";
+
+        // 1. Mint 1 ETH and 250 USDC to alice via BaseDeposit
+        let now_s = net.nodes["v1"].chain.last().unwrap().sealed_at_ms / 1000;
+        submit_body(
+            &mut net,
+            "bob",
+            crate::TxBody::BaseDeposit {
+                asset: crate::bridge::RAIL_ETH.into(),
+                deposit_id: format!("0x{}", "aa".repeat(32)),
+                sender: sender_hex.into(),
+                dest20: alice_dest20.clone(),
+                credit_to: "alice".into(),
+                amount: 1_000_000_000_000_000_000, // 1 ETH
+                deposit_timestamp: now_s,
+                base_block: 1000,
+                tx_hash: format!("0x{}", "01".repeat(32)),
+            },
+        );
+        submit_body(
+            &mut net,
+            "bob",
+            crate::TxBody::BaseDeposit {
+                asset: crate::bridge::RAIL_USDC.into(),
+                deposit_id: format!("0x{}", "bb".repeat(32)),
+                sender: sender_hex.into(),
+                dest20: alice_dest20.clone(),
+                credit_to: "alice".into(),
+                amount: 250_000_000, // 250 USDC
+                deposit_timestamp: now_s,
+                base_block: 1001,
+                tx_hash: format!("0x{}", "02".repeat(32)),
+            },
+        );
+        assert_eq!(net.nodes["v1"].defi.asset_bal("alice", "ETH"), 1_000_000_000_000_000_000);
+        assert_eq!(net.nodes["v1"].defi.asset_bal("alice", "USDC"), 250_000_000);
+
+        // 2. Burn 0.5 ETH and 100 USDC to Base (height 5 and 6)
+        submit_body(
+            &mut net,
+            "alice",
+            crate::TxBody::BaseWithdraw {
+                asset: crate::bridge::RAIL_ETH.into(),
+                amount: 500_000_000_000_000_000,
+                external_to: bob_eth.into(),
+            },
+        );
+        submit_body(
+            &mut net,
+            "alice",
+            crate::TxBody::BaseWithdraw {
+                asset: crate::bridge::RAIL_USDC.into(),
+                amount: 100_000_000,
+                external_to: bob_eth.into(),
+            },
+        );
+
+        // 3. Non-creditable dest preimage -> refund leaf for sha256("refund|" || deposit_id) at height 7
+        let refund_dep_id = "cc".repeat(32);
+        let bad_dest_name = "invalid!name";
+        let bad_dest20 = format!("0x{}", hex::encode(crate::btc_spv::dest_id20(bad_dest_name)));
+        submit_body(
+            &mut net,
+            "bob",
+            crate::TxBody::BaseDeposit {
+                asset: crate::bridge::RAIL_ETH.into(),
+                deposit_id: format!("0x{refund_dep_id}"),
+                sender: sender_hex.into(),
+                dest20: bad_dest20,
+                credit_to: bad_dest_name.into(),
+                amount: 250_000_000_000_000_000, // 0.25 ETH
+                deposit_timestamp: now_s,
+                base_block: 1002,
+                tx_hash: format!("0x{}", "03".repeat(32)),
+            },
+        );
+        // Also directly test 3-day expiry refund path on BridgeState::resolve_base_deposit
+        {
+            let mut bs = crate::bridge::BridgeState::with_genesis_rails();
+            let bal = |_a: &str, _r: &str| 0u64;
+            let view = crate::bridge::V3CreditView { balance_of: &bal };
+            // Before 3 days with empty credit_to -> rejected
+            assert!(bs.resolve_base_deposit(
+                "ETH", &"dd".repeat(32), sender_hex, &format!("0x{}", "22".repeat(20)),
+                "", 1000, 1_700_000_000, 10, "0x04", 1_700_000_000 + 3 * 86_400, 10, &view
+            ).is_err());
+            // After 3 days with empty credit_to -> refund leaf committed
+            let out = bs.resolve_base_deposit(
+                "ETH", &"dd".repeat(32), sender_hex, &format!("0x{}", "22".repeat(20)),
+                "", 1000, 1_700_000_000, 10, "0x04", 1_700_000_000 + 3 * 86_400 + 1, 10, &view
+            ).unwrap();
+            assert!(matches!(out, crate::bridge::V3Outcome::Refund { .. }));
+        }
+
+        // Advance to height 8 (epoch 2 checkpoint covers heights 0..8) and further to height 10
+        // so we also test proving against an earlier checkpoint after chain growth.
+        while net.nodes["v1"].tip_height < 14 {
+            let h = net.nodes["v1"].tip_height;
+            step(&mut net, h);
+        }
+
+        let n1 = &net.nodes["v1"];
+        assert_eq!(n1.bridge.base_claims.len(), 3, "expected ETH wd + USDC wd + ETH refund");
+        let eth_note = n1.bridge.base_claims.values().find(|c| !c.is_refund && !c.is_usdc).unwrap().note_id.clone();
+        let usdc_note = n1.bridge.base_claims.values().find(|c| !c.is_refund && c.is_usdc).unwrap().note_id.clone();
+        let refund_note = n1.bridge.base_claims.values().find(|c| c.is_refund).unwrap().note_id.clone();
+
+        let eth_proof = n1.base_withdrawal_proof(&eth_note, Some(3), Some(1));
+        let usdc_proof = n1.base_withdrawal_proof(&usdc_note, Some(3), Some(1));
+        let refund_proof = n1.base_withdrawal_proof(&refund_note, Some(3), Some(1));
+        for (label, p) in [("eth", &eth_proof), ("usdc", &usdc_proof), ("refund", &refund_proof)] {
+            assert_eq!(p["found"], true, "{label}: {p}");
+            assert_eq!(p["ready"], true, "{label}: {p}");
+            assert_eq!(p["epoch"], 3, "{label}: {p}");
+            assert_eq!(p["mmrProof"]["cpIndex"], 1, "{label}: {p}");
+        }
+        assert_eq!(eth_proof["amount"], "500000000000000000");
+        assert_eq!(eth_proof["isUsdc"], false);
+        assert_eq!(usdc_proof["amount"], "100000000");
+        assert_eq!(usdc_proof["isUsdc"], true);
+        assert_eq!(refund_proof["isRefund"], true);
+        assert_eq!(refund_proof["amount"], "250000000000000000");
+
+        let claims_list = n1.base_claims_query(Some("alice"));
+        assert_eq!(claims_list["claims"].as_array().unwrap().len(), 2);
+
+        // Optional: emit cross-language test vector for Forge (FalconBaseVault.t.sol)
+        if let Ok(out_path) = std::env::var("FPL_WRITE_BASE_VECTOR") {
+            let cp = n1.checkpoint_record(3).expect("epoch 3 checkpoint");
+            let vector = serde_json::json!({
+                "checkpoint": {
+                    "epoch": cp.checkpoint.epoch,
+                    "height": cp.checkpoint.height,
+                    "mmrSize": cp.checkpoint.mmr_size,
+                    "ledgerHash": cp.checkpoint.ledger_hash,
+                    "headerMmrRoot": cp.checkpoint.header_mmr_root,
+                    "nextCommitteeRoot": cp.checkpoint.next_checkpoint_committee_root,
+                },
+                "ethWithdrawal": eth_proof,
+                "usdcWithdrawal": usdc_proof,
+                "ethRefund": refund_proof,
+                "refundDepositId": format!("0x{refund_dep_id}"),
+            });
+            if let Some(parent) = std::path::Path::new(&out_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&out_path, serde_json::to_string_pretty(&vector).unwrap() + "\n").unwrap();
         }
     }
 }

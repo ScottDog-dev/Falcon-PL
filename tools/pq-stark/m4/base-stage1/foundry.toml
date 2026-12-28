@@ -6,6 +6,6 @@ optimizer = true
 optimizer_runs = 1000
 via_ir = true
 evm_version = "cancun"
-fs_permissions = [{ access = "read", path = "./proofs" }]
+fs_permissions = [{ access = "read", path = "./proofs" }, { access = "read", path = "./test/fixtures" }]
 gas_limit = 9223372036854775807
 memory_limit = 4294967296
