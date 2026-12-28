@@ -385,4 +385,93 @@ contract FalconBaseVaultTest is Test {
         (, , , , , bool resolved) = vault.pegIns(id);
         assertTrue(resolved);
     }
+
+    // ------------------------------------------------------------ Rust -> Solidity cross-language vector
+
+    function _claimFromJson(string memory raw, string memory prefix, uint256 cpIndexOverride) internal {
+        bytes32 noteId = vm.parseJsonBytes32(raw, string.concat(prefix, ".noteId"));
+        address dest = vm.parseJsonAddress(raw, string.concat(prefix, ".dest"));
+        uint256 amount = vm.parseUint(vm.parseJsonString(raw, string.concat(prefix, ".amount")));
+        bool isUsdc = vm.parseJsonBool(raw, string.concat(prefix, ".isUsdc"));
+
+        FalconBaseVault.HeaderOpening memory hdr = FalconBaseVault.HeaderOpening({
+            innerHash: vm.parseJsonBytes32(raw, string.concat(prefix, ".header.innerHash")),
+            nextCommitteeRoot: vm.parseJsonBytes32(raw, string.concat(prefix, ".header.nextCommitteeRoot")),
+            claimRoot: vm.parseJsonBytes32(raw, string.concat(prefix, ".header.claimRoot")),
+            headerMmrRoot: vm.parseJsonBytes32(raw, string.concat(prefix, ".header.headerMmrRoot"))
+        });
+
+        FalconBaseVault.MmrProof memory mp = FalconBaseVault.MmrProof({
+            cpIndex: cpIndexOverride,
+            index: uint64(vm.parseJsonUint(raw, string.concat(prefix, ".mmrProof.index"))),
+            siblings: vm.parseJsonBytes32Array(raw, string.concat(prefix, ".mmrProof.siblings")),
+            isRight: vm.parseJsonBytes(raw, string.concat(prefix, ".mmrProof.isRight")),
+            peakIndex: uint8(vm.parseJsonUint(raw, string.concat(prefix, ".mmrProof.peakIndex"))),
+            otherPeaks: vm.parseJsonBytes32Array(raw, string.concat(prefix, ".mmrProof.otherPeaks"))
+        });
+
+        uint256 leafCount = vm.parseJsonUint(raw, string.concat(prefix, ".leafCount"));
+        uint256 claimIndex = vm.parseJsonUint(raw, string.concat(prefix, ".claimIndex"));
+        bytes32[] memory claimSiblings = vm.parseJsonBytes32Array(raw, string.concat(prefix, ".claimSiblings"));
+
+        vault.claimWithdrawal(noteId, dest, amount, isUsdc, hdr, mp, leafCount, claimIndex, claimSiblings);
+    }
+
+    function test_RustGeneratedProofBundlesClaimEthUsdcAndRefund() public {
+        string memory raw = vm.readFile("test/fixtures/rust_base_claim_vector.json");
+
+        // Fund vault pools with ETH and USDC
+        vm.startPrank(alice);
+        usdc.approve(address(vault), 500_000_000);
+        vault.fundPool{value: 2 ether}(500_000_000);
+        vm.stopPrank();
+
+        // Deploy a CheckpointBridge anchored at epoch = cp.epoch - 1 so submitting cp.epoch lands at cpIndex 1
+        uint64 cpEpoch = uint64(vm.parseJsonUint(raw, ".checkpoint.epoch"));
+        uint64 cpHeight = uint64(vm.parseJsonUint(raw, ".checkpoint.height"));
+        uint64 cpMmrSize = uint64(vm.parseJsonUint(raw, ".checkpoint.mmrSize"));
+        bytes32 cpLedgerHash = vm.parseJsonBytes32(raw, ".checkpoint.ledgerHash");
+        bytes32 cpMmrRoot = vm.parseJsonBytes32(raw, ".checkpoint.headerMmrRoot");
+        bytes32 cpNextComm = vm.parseJsonBytes32(raw, ".checkpoint.nextCommitteeRoot");
+
+        CheckpointBridge rustBridge = new CheckpointBridge(
+            ICheckpointVerifier(address(verifier)),
+            mmr,
+            6 hours,
+            0,
+            1,
+            keccak256("genesis-hash"),
+            keccak256("genesis-mmr"),
+            keccak256("committee"),
+            cpEpoch - 1
+        );
+        vault = new FalconBaseVault(rustBridge, address(usdc));
+
+        vm.startPrank(alice);
+        usdc.approve(address(vault), 500_000_000);
+        vault.fundPool{value: 2 ether}(500_000_000);
+        vm.stopPrank();
+
+        rustBridge.submitCheckpoint(cpEpoch, cpHeight, cpMmrSize, cpLedgerHash, cpMmrRoot, cpNextComm, "");
+        vm.warp(block.timestamp + 6 hours);
+        rustBridge.finalizeCheckpoint(cpEpoch);
+
+        // 1. Claim Rust-generated ETH withdrawal (0.5 ETH -> bob)
+        uint256 bobEthBefore = bob.balance;
+        _claimFromJson(raw, ".ethWithdrawal", 1);
+        assertEq(bob.balance - bobEthBefore, 0.5 ether);
+
+        // 2. Claim Rust-generated USDC withdrawal (100 USDC -> bob)
+        uint256 bobUsdcBefore = usdc.balanceOf(bob);
+        _claimFromJson(raw, ".usdcWithdrawal", 1);
+        assertEq(usdc.balanceOf(bob) - bobUsdcBefore, 100_000_000);
+
+        // 3. Claim Rust-generated ETH refund leaf (0.25 ETH -> alice, odd-leaf 3-leaf claim tree)
+        bytes32 refundDepId = vm.parseJsonBytes32(raw, ".refundDepositId");
+        bytes32 refundNoteId = vm.parseJsonBytes32(raw, ".ethRefund.noteId");
+        assertEq(vault.refundNoteId(refundDepId), refundNoteId, "refundNoteId mismatch between Rust and Solidity");
+        uint256 aliceEthBefore = alice.balance;
+        _claimFromJson(raw, ".ethRefund", 1);
+        assertEq(alice.balance - aliceEthBefore, 0.25 ether);
+    }
 }

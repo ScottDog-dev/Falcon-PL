@@ -751,6 +751,7 @@ impl Node {
             header_mmr_from_height: 0,
             header_mmr: crate::header_mmr::Mmr::new(crate::header_mmr::MemStore::default()),
             checkpoint_epoch_len: 0,
+            base_watcher_account: String::new(),
             v5: Default::default(),
             eth_lc_gloas_from_height,
             eth_v3_from_height,

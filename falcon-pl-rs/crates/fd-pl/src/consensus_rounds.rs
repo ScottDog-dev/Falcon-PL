@@ -3063,6 +3063,7 @@ mod tests {
             vote_rounds_resume_at: 0,
             header_mmr_from_height: 0,
             checkpoint_epoch_len: 0,
+            base_watcher_account: String::new(),
         };
         // Pinned pre-v2.9.48 canonical string.
         use sha2::{Digest, Sha256};

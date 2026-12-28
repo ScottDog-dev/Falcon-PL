@@ -39,6 +39,9 @@ pub struct LcBridgeCfg {
     /// Stage 1 checkpoint epoch length in blocks. 0 / absent = 1200.
     #[serde(default)]
     pub checkpoint_epoch_len: u64,
+    /// Stage 1 Base Sepolia deposit watcher account (empty = "watcher-eth").
+    #[serde(default)]
+    pub base_watcher_account: String,
 }
 
 fn default_qc_header_version() -> u32 {
@@ -93,6 +96,7 @@ pub fn load_bridge_cfg(keys_dir: &Path) -> LcBridgeCfg {
             vote_rounds_resume_at: 0,
             header_mmr_from_height: 0,
             checkpoint_epoch_len: 0,
+            base_watcher_account: String::new(),
         })
 }
 

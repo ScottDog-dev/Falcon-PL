@@ -10922,7 +10922,17 @@ async fn checkpoint_http_serve(shared: Arc<Shared>, listen: String) {
             let head = String::from_utf8_lossy(&buf[..n]);
             let mut parts = head.split_whitespace();
             let method = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+            let raw_target = parts.next().unwrap_or("");
+            let (path, query) = match raw_target.split_once('?') {
+                Some((p, q)) => (p, q),
+                None => (raw_target, ""),
+            };
+            let qparam = |key: &str| -> Option<String> {
+                query.split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    if k == key && !v.is_empty() { Some(v.to_string()) } else { None }
+                })
+            };
             let (code, body) = if method != "GET" {
                 (405, serde_json::json!({"error": "GET only"}))
             } else if path == "/checkpoints/latest" || path == "/checkpoint/latest" {
@@ -10931,6 +10941,22 @@ async fn checkpoint_http_serve(shared: Arc<Shared>, listen: String) {
                 match rest.parse::<u64>() {
                     Ok(e) => (200, shared.node.lock().checkpoint_query(Some(e))),
                     Err(_) => (400, serde_json::json!({"error": "epoch must be an integer"})),
+                }
+            } else if path == "/base-claims" {
+                let acct = qparam("account");
+                (200, shared.node.lock().base_claims_query(acct.as_deref()))
+            } else if let Some(rest) = path.strip_prefix("/base-withdrawal-proof/") {
+                let epoch = qparam("epoch").and_then(|s| s.parse::<u64>().ok());
+                let cp_index = qparam("cp_index").and_then(|s| s.parse::<u64>().ok());
+                (200, shared.node.lock().base_withdrawal_proof(rest, epoch, cp_index))
+            } else if path == "/base-withdrawal-proof" || path == "/withdrawal-proof" {
+                match qparam("note_id") {
+                    Some(nid) => {
+                        let epoch = qparam("epoch").and_then(|s| s.parse::<u64>().ok());
+                        let cp_index = qparam("cp_index").and_then(|s| s.parse::<u64>().ok());
+                        (200, shared.node.lock().base_withdrawal_proof(&nid, epoch, cp_index))
+                    }
+                    None => (400, serde_json::json!({"error": "missing note_id query parameter"})),
                 }
             } else {
                 (404, serde_json::json!({"error": "not found"}))
