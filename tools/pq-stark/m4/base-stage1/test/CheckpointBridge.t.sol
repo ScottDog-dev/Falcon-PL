@@ -173,7 +173,8 @@ contract CheckpointBridgeTest is Test, LoaderW2 {
             1,
             keccak256("genesis-hash"),
             fraudPrevRoot,
-            root0
+            root0,
+            0
         );
     }
 
@@ -271,7 +272,8 @@ contract CheckpointBridgeTest is Test, LoaderW2 {
         // 4. Wrong committee (bridge expects different genesis committee)
         CheckpointBridge wrongComBridge = new CheckpointBridge(
             ICheckpointVerifier(address(adapter)), mmr, 6 hours, 0, 1,
-            keccak256("g"), fraudPrevRoot, keccak256("wrong-committee")
+            keccak256("g"), fraudPrevRoot, keccak256("wrong-committee"),
+            0
         );
         vm.expectRevert("committee");
         wrongComBridge.submitCheckpoint(1, height1, cpMmrSize1, ledgerHash1, cpRoot1, nextRoot1, _proofData1());
@@ -293,7 +295,8 @@ contract CheckpointBridgeTest is Test, LoaderW2 {
         ControlledVerifier cv = new ControlledVerifier();
         bridge = new CheckpointBridge(
             ICheckpointVerifier(address(cv)), mmr, 6 hours, 0, 16,
-            keccak256("genesis-hash"), fraudPrevRoot, root0
+            keccak256("genesis-hash"), fraudPrevRoot, root0,
+            0
         );
         bytes memory pSub = abi.encode("bad-root");
         cv.setSubmit(keccak256(pSub), true);
@@ -334,7 +337,8 @@ contract CheckpointBridgeTest is Test, LoaderW2 {
         ControlledVerifier cv = new ControlledVerifier();
         CheckpointBridge cb = new CheckpointBridge(
             ICheckpointVerifier(address(cv)), mmr, 6 hours, 100, 16,
-            keccak256("g"), fraudPrevRoot, root0
+            keccak256("g"), fraudPrevRoot, root0,
+            0
         );
         bytes memory pSub = abi.encode("ep1");
         cv.setSubmit(keccak256(pSub), true);
@@ -370,7 +374,8 @@ contract CheckpointBridgeTest is Test, LoaderW2 {
         ControlledVerifier cv = new ControlledVerifier();
         bridge = new CheckpointBridge(
             ICheckpointVerifier(address(cv)), mmr, 6 hours, 0, 16,
-            keccak256("genesis-hash"), fraudPrevRoot, root0
+            keccak256("genesis-hash"), fraudPrevRoot, root0,
+            0
         );
         bytes memory pSub = abi.encode("bad-root");
         cv.setSubmit(keccak256(pSub), true);

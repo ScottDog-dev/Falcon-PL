@@ -77,7 +77,8 @@ contract CheckpointBridge {
         uint64 genesisMmrSize,
         bytes32 genesisHash,
         bytes32 genesisMmrRoot,
-        bytes32 genesisCommittee
+        bytes32 genesisCommittee,
+        uint64 initialEpoch
     ) {
         require(address(_verifier) != address(0) && address(_mmr) != address(0), "zero addr");
         require(genesisHash != bytes32(0) && genesisMmrRoot != bytes32(0) && genesisCommittee != bytes32(0), "zero genesis");
@@ -88,7 +89,7 @@ contract CheckpointBridge {
         checkpointCommitteeRoot = genesisCommittee;
         _cps.push(
             Checkpoint({
-                epoch: 0,
+                epoch: initialEpoch,
                 height: genesisHeight,
                 mmrSize: genesisMmrSize,
                 ledgerHash: genesisHash,
@@ -99,7 +100,12 @@ contract CheckpointBridge {
                 frozen: false
             })
         );
-        indexOfEpoch[0] = 1;
+        indexOfEpoch[initialEpoch] = 1;
+    }
+
+    /// Epoch of the genesis checkpoint stored at index 0. The first submitted checkpoint must be this + 1.
+    function genesisEpoch() external view returns (uint64) {
+        return _cps[0].epoch;
     }
 
     function checkpointCount() external view returns (uint256) {
@@ -274,6 +280,24 @@ contract CheckpointBridge {
         c.frozen = true;
         emit CheckpointFrozen(epoch, REASON_INVALID_MMR, msg.sender, pendingOpening.ledgerHash);
         emit MmrFraudProven(epoch, index, prevOpening.ledgerHash, pendingOpening.ledgerHash);
+    }
+
+    /// Read-only form of the proveWithdrawal checks, without the replay check and without marking
+    /// anything. The token vault uses this so a third party calling proveWithdrawal first cannot
+    /// block a legitimate payout; the vault keeps its own paid mapping for replay protection.
+    function verifyWithdrawal(
+        uint256 cpIndex,
+        uint64 index,
+        bytes32 ledgerHash,
+        bytes32[] calldata siblings,
+        bytes calldata isRight,
+        uint8 peakIndex,
+        bytes32[] calldata otherPeaks
+    ) external view returns (bool) {
+        if (cpIndex >= _cps.length) return false;
+        Checkpoint storage c = _cps[cpIndex];
+        if (!c.finalized || c.frozen) return false;
+        return mmr.verify(c.mmrSize, index, ledgerHash, siblings, isRight, peakIndex, otherPeaks, c.headerMmrRoot);
     }
 
     /// Prove a historical Falcon header is in the header MMR committed by a finalized, unfrozen checkpoint.

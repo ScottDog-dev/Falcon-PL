@@ -77,7 +77,8 @@ contract Relayer is Script, LoaderW2 {
         // genesis checkpoint: epoch 0, before the first v5 checkpoint; its committee is the epoch-1 signing committee
         new CheckpointBridge(
             ICheckpointVerifier(address(adapter)), mmr, 6 hours,
-            0, 1, keccak256("genesis-hash"), keccak256("genesis-mmr-root"), g.committeeRoot
+            0, 1, keccak256("genesis-hash"), keccak256("genesis-mmr-root"), g.committeeRoot,
+            0
         );
         vm.stopBroadcast();
     }

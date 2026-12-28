@@ -9,6 +9,7 @@ import {ICheckpointVerifier} from "../src/ICheckpointVerifier.sol";
 import {StarkW2CheckpointAdapter} from "../src/StarkW2CheckpointAdapter.sol";
 import {MmrVerify} from "../src/MmrVerify.sol";
 import {CheckpointBridge} from "../src/CheckpointBridge.sol";
+import {FalconBaseVault} from "../src/FalconBaseVault.sol";
 
 /// Base Sepolia (chain 84532) deploy for the Stage 1 checkpoint bridge.
 /// Reads DEPLOYER_PRIVATE_KEY from the environment. Never hardcode a key.
@@ -48,6 +49,12 @@ contract DeployBaseSepolia is Script {
         require(genesisCommittee != bytes32(0), "set GENESIS_COMMITTEE_ROOT");
         bytes32 genesisHash = vm.envOr("GENESIS_LEDGER_HASH", keccak256("genesis-hash"));
         bytes32 genesisMmr = vm.envOr("GENESIS_MMR_ROOT", keccak256("genesis-mmr-root"));
+        // Epoch stored in the genesis checkpoint (index 0). The first checkpoint the relayer
+        // submits must be FALCON_GENESIS_EPOCH + 1. Live Falcon testnet epochs are height / 1200
+        // (about 1256), so set this to the epoch just before the first one to relay.
+        uint64 genesisEpoch = uint64(vm.envOr("FALCON_GENESIS_EPOCH", uint256(0)));
+        uint64 genesisHeight = uint64(vm.envOr("GENESIS_HEIGHT", uint256(0)));
+        uint64 genesisMmrSize = uint64(vm.envOr("GENESIS_MMR_SIZE", uint256(1)));
 
         vm.startBroadcast(pk);
         address perA = _deployPer(perCoA);
@@ -60,12 +67,20 @@ contract DeployBaseSepolia is Script {
             ICheckpointVerifier(address(adapter)),
             mmr,
             window,
-            0,
-            1,
+            genesisHeight,
+            genesisMmrSize,
             genesisHash,
             genesisMmr,
-            genesisCommittee
+            genesisCommittee,
+            genesisEpoch
         );
+        // Optional token vault (ETH + USDC peg-in, checkpoint-proven peg-out). Deployed only when
+        // BASE_USDC names the USDC token on the target chain, so existing checkpoint-only deploys are unchanged.
+        address baseUsdc = vm.envOr("BASE_USDC", address(0));
+        FalconBaseVault vault;
+        if (baseUsdc != address(0)) {
+            vault = new FalconBaseVault(bridge, baseUsdc);
+        }
         vm.stopBroadcast();
 
         console.log("StarkVerifierW2", address(stark));
@@ -73,6 +88,8 @@ contract DeployBaseSepolia is Script {
         console.log("StarkW2CheckpointAdapter", address(adapter));
         console.log("MmrVerify", address(mmr));
         console.log("CheckpointBridge", address(bridge));
+        console.log("genesisEpoch", genesisEpoch);
+        if (baseUsdc != address(0)) console.log("FalconBaseVault", address(vault));
         console.log("periodicA", perA);
         console.log("periodicB", perB);
     }
