@@ -36,6 +36,12 @@ pub struct LcBridgeCfg {
     /// 0 / absent = unarmed.
     #[serde(default)]
     pub header_mmr_from_height: u64,
+    /// First height indexed as leaf 0 of the header MMR (anchor height).
+    /// 0 / absent = legacy genesis-anchored MMR (leaves 0..tip).
+    /// Set to a future epoch boundary when activating on a snapshot-loaded
+    /// network that lacks height-1 history.
+    #[serde(default)]
+    pub header_mmr_base_height: u64,
     /// Stage 1 checkpoint epoch length in blocks. 0 / absent = 1200.
     #[serde(default)]
     pub checkpoint_epoch_len: u64,
@@ -95,6 +101,7 @@ pub fn load_bridge_cfg(keys_dir: &Path) -> LcBridgeCfg {
             vote_rounds_pause_from: 0,
             vote_rounds_resume_at: 0,
             header_mmr_from_height: 0,
+            header_mmr_base_height: 0,
             checkpoint_epoch_len: 0,
             base_watcher_account: String::new(),
         })
@@ -126,6 +133,7 @@ pub fn bridge_cfg_fingerprint(keys_dir: &Path) -> serde_json::Value {
         "vote_rounds_pause_from": cfg.vote_rounds_pause_from,
         "vote_rounds_resume_at": cfg.vote_rounds_resume_at,
         "header_mmr_from_height": cfg.header_mmr_from_height,
+        "header_mmr_base_height": cfg.header_mmr_base_height,
         "checkpoint_epoch_len": cfg.checkpoint_epoch_len,
         "key_root": cfg.key_root,
     })

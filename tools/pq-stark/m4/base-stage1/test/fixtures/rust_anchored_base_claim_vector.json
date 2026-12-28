@@ -1,0 +1,123 @@
+{
+  "anchorCheckpoint": {
+    "epoch": 3,
+    "headerMmrRoot": "0x312c9f199ad409e617113a22d491850071172deeaa3cd4a6b682d09e2e3c2421",
+    "height": 12,
+    "ledgerHash": "0x23716ddd3a34154ec28f99b60f4b5d96a37678b1db35f11708434316af3503f5",
+    "mmrSize": 1,
+    "nextCommitteeRoot": "0x0daa09a4be9e7779fc9f863e373db0c044bd7e247911368ca41d889f9d5e5ac8"
+  },
+  "checkpoint": {
+    "epoch": 5,
+    "headerMmrRoot": "0x3723494cd87a4b2c03676033e0bf1eacfd14a0281dee2e542fd364052aa8c645",
+    "height": 20,
+    "ledgerHash": "0x0669821b89eb88698c5cce4e69450fbfe82b7202f08f3b8a726381130d5d996a",
+    "mmrSize": 8,
+    "nextCommitteeRoot": "0x0407eafeaf204e8b3d141244d536bb06e673595fe605be8f13f474d62094a7a5"
+  },
+  "ethRefund": {
+    "amount": "250000000000000000",
+    "checkpointHeight": 20,
+    "claimIndex": 1,
+    "claimSiblings": [
+      "0x64ffcc019aa75ed35c222d841d25587e3bbf9a6e18f1803e670df38914a01b15",
+      "0xfcaca839da4e8aaf3a5ea005d6f8785d65ce78afda7dabb234b60b562d2aec2f"
+    ],
+    "dest": "0x00000000000000000000000000000000000a11ce",
+    "epoch": 5,
+    "found": true,
+    "header": {
+      "claimRoot": "0xbff391bc4e398b5d5e48fe9c164e91b051b08bd319bf359e16c1f6c994ec93be",
+      "headerMmrRoot": "0xb6585f6bcff36565c9423e9db0a0b1215f7694946ed3dea64c67fc83b7fd05d1",
+      "innerHash": "0x218ef7c5ab7ba37671f9cee4f78a1c1c9f6cebe37d4e6ea3f110abb298e86897",
+      "nextCommitteeRoot": "0x03ede651521ee1fdff2f949b8e8bf22fd0f5eac72358214e54e13f1da8abf727"
+    },
+    "isRefund": true,
+    "isUsdc": false,
+    "leafCount": 3,
+    "mmrProof": {
+      "cpIndex": 1,
+      "index": 5,
+      "isRight": "0x010001",
+      "otherPeaks": [],
+      "peakIndex": 0,
+      "siblings": [
+        "0xcd4887700edb6492fd81e98f75f94536c664d00b6b84534c6c20eb5335977e1e",
+        "0x1cda38b740c493546ed234e287033f8702cc62ff2bc8e8e787c59fd505fea145",
+        "0x1266a2106c90ed6269956a22e45731e85af6474ecf722c5bb7742d7560a2cd78"
+      ]
+    },
+    "mmrSize": 8,
+    "noteId": "0xe210691a6a5a45a8b5a8b60b81054253b29e3838ba314cdaae320c6ac84e0ad9",
+    "ready": true
+  },
+  "ethWithdrawal": {
+    "amount": "500000000000000000",
+    "checkpointHeight": 20,
+    "claimIndex": 0,
+    "claimSiblings": [],
+    "dest": "0x0000000000000000000000000000000000000b0b",
+    "epoch": 5,
+    "found": true,
+    "header": {
+      "claimRoot": "0x64ffcc019aa75ed35c222d841d25587e3bbf9a6e18f1803e670df38914a01b15",
+      "headerMmrRoot": "0xb2b3aa7a12c053787a3615f77acf83ed3e542305f006b2bba194adbd773c5ae9",
+      "innerHash": "0xd6bdad70852a2b40ddf8ca60dae35368b283300ce0b48fe357a1afb703e424e0",
+      "nextCommitteeRoot": "0x1a5472a7c346b87384ad8cd22a8b6a0f2531267e45b48edfaf66e8a24a8ea740"
+    },
+    "isRefund": false,
+    "isUsdc": false,
+    "leafCount": 1,
+    "mmrProof": {
+      "cpIndex": 1,
+      "index": 3,
+      "isRight": "0x010100",
+      "otherPeaks": [],
+      "peakIndex": 0,
+      "siblings": [
+        "0xaf88adc371de58b395a9bd39ccc417ecc492ce2c1ccf58f5fd24575b0cc3e4f4",
+        "0x952707c514806a24499b0ab71ca89dac2dc441333a80bbfafdeadd60d7ed6bda",
+        "0x68fc848a30e7e39605b7342bdd5d76d802c06532848b2d3c4aded0f41dc3f163"
+      ]
+    },
+    "mmrSize": 8,
+    "noteId": "0xce30d8c6c72ab25c6d2d38a115342c820659712e1b2d249c065c7199237fa9c0",
+    "ready": true
+  },
+  "refundDepositId": "0x1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c",
+  "usdcWithdrawal": {
+    "amount": "100000000",
+    "checkpointHeight": 20,
+    "claimIndex": 1,
+    "claimSiblings": [
+      "0x64ffcc019aa75ed35c222d841d25587e3bbf9a6e18f1803e670df38914a01b15"
+    ],
+    "dest": "0x0000000000000000000000000000000000000b0b",
+    "epoch": 5,
+    "found": true,
+    "header": {
+      "claimRoot": "0x7576cbade1cbfe2bfb92b00ff63c367affd5f0f428e3c0ace259c0cbfe2d1f5e",
+      "headerMmrRoot": "0xe5d5e1d9d960ea6b41b8730d0540c5757b701b35c573db36e08592d96c76b75a",
+      "innerHash": "0x7490fcd772974b1a523539adfd327c2ec17b83a5dd2a7f18310db3b5b663fbb5",
+      "nextCommitteeRoot": "0x0931d6063679ddfd691809c6e398bd024ace49ac8776e31ba7845939c24368f1"
+    },
+    "isRefund": false,
+    "isUsdc": true,
+    "leafCount": 2,
+    "mmrProof": {
+      "cpIndex": 1,
+      "index": 4,
+      "isRight": "0x000001",
+      "otherPeaks": [],
+      "peakIndex": 0,
+      "siblings": [
+        "0x6fcad48eb9b7a9e0a78e239fecb649da8559e14911b0f218c110e4b8c765013b",
+        "0x1cda38b740c493546ed234e287033f8702cc62ff2bc8e8e787c59fd505fea145",
+        "0x1266a2106c90ed6269956a22e45731e85af6474ecf722c5bb7742d7560a2cd78"
+      ]
+    },
+    "mmrSize": 8,
+    "noteId": "0x01b496f9e6adf99dda4586471853e8c2592cd08b52a1e97def759ba76d1609df",
+    "ready": true
+  }
+}

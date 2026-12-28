@@ -254,20 +254,50 @@ impl Node {
     // header MMR persistence
     // ------------------------------------------------------------------
 
+    /// Leaf index in the header MMR for a committed height, or `None` if
+    /// `header_mmr_base_height > 0` and `height` is before the anchor.
+    pub fn header_mmr_leaf_index(&self, height: u64) -> Option<u64> {
+        if self.header_mmr_base_height == 0 {
+            Some(height)
+        } else if height >= self.header_mmr_base_height {
+            Some(height - self.header_mmr_base_height)
+        } else {
+            None
+        }
+    }
+
+    /// Expected leaf count in `self.header_mmr` after committing `tip_height`,
+    /// or `None` when `header_mmr_base_height > 0` and `tip_height` is before it.
+    pub fn header_mmr_expected_leaves(&self, tip_height: u64) -> Option<u64> {
+        self.header_mmr_leaf_index(tip_height).map(|idx| idx + 1)
+    }
+
     pub fn header_mmr_snapshot(&self) -> Option<HeaderMmrSnap> {
+        let want = self.header_mmr_expected_leaves(self.tip_height)?;
         let m = &self.header_mmr;
-        if m.leaves != self.tip_height + 1 {
+        if m.leaves != want {
             return None;
         }
         Some(HeaderMmrSnap {
+            base_height: self.header_mmr_base_height,
             leaves: m.leaves,
             peaks: m.peaks.clone(),
             peak_hashes: m.peak_hashes.iter().map(hex::encode).collect(),
         })
     }
 
-    fn mmr_from_snap(s: &HeaderMmrSnap, tip: u64) -> Option<Mmr<MemStore>> {
-        if s.leaves != tip + 1 || s.peaks.len() != s.peak_hashes.len() {
+    fn mmr_from_snap(s: &HeaderMmrSnap, tip: u64, base: u64) -> Option<Mmr<MemStore>> {
+        if s.base_height != base {
+            return None;
+        }
+        let want = if base == 0 {
+            tip + 1
+        } else if tip >= base {
+            tip - base + 1
+        } else {
+            return None;
+        };
+        if s.leaves != want || s.peaks.len() != s.peak_hashes.len() {
             return None;
         }
         if s.peaks.len() != s.leaves.count_ones() as usize {
@@ -289,6 +319,7 @@ impl Node {
     pub fn restore_header_mmr_from_snapshot(&mut self, s: Option<&HeaderMmrSnap>) {
         self.header_mmr = Mmr::new(MemStore::default());
         self.v5.mmr_source = "empty".into();
+        self.v5.snap_loaded = s.cloned();
         if self.tip_height == 0 && self.tip_hash == genesis_hash_hex() {
             if let Ok(g) = parse32(&genesis_hash_hex()) {
                 self.header_mmr.append(0, &g);
@@ -297,7 +328,7 @@ impl Node {
             return;
         }
         if let Some(s) = s {
-            if let Some(m) = Self::mmr_from_snap(s, self.tip_height) {
+            if let Some(m) = Self::mmr_from_snap(s, self.tip_height, s.base_height) {
                 self.header_mmr = m;
                 self.v5.mmr_source = "snapshot".into();
             }
@@ -354,10 +385,15 @@ impl Node {
     /// Rebuild the MMR over leaves 0..tip from local history. Returns false if
     /// any height is unavailable locally.
     fn rebuild_header_mmr_local(&mut self) -> bool {
+        let base = self.header_mmr_base_height;
         let tip = self.tip_height;
+        if base > 0 && tip < base {
+            return false;
+        }
+        let count = tip - base + 1;
         let journal = self.journal_hashes();
-        let mut entries: Vec<(u64, String)> = Vec::with_capacity(tip as usize + 1);
-        for h in 0..=tip {
+        let mut entries: Vec<(u64, String)> = Vec::with_capacity(count as usize);
+        for h in base..=tip {
             let hash = if h == 0 {
                 Some(genesis_hash_hex())
             } else {
@@ -369,7 +405,7 @@ impl Node {
             if parse32(&hash).is_err() {
                 return false;
             }
-            entries.push((h, hash));
+            entries.push((h - base, hash));
         }
         // Continuity: the last hash must be the tip.
         if entries.last().map(|e| e.1.trim_start_matches("0x").to_ascii_lowercase())
@@ -386,7 +422,7 @@ impl Node {
         }
     }
 
-    /// Startup: make sure the header MMR covers leaves 0..tip. Order:
+    /// Startup: make sure the header MMR covers leaves `base..=tip`. Order:
     /// snapshot peaks → `header_mmr_peaks.json` sidecar → local rebuild
     /// (journal / RAM chain / archive body index) → peer backfill (later).
     pub fn ensure_header_mmr(&mut self, sidecar_dirs: &[PathBuf]) {
@@ -395,7 +431,38 @@ impl Node {
                 self.v5.dir = Some(d.clone());
             }
         }
-        let want = self.tip_height + 1;
+        let base = self.header_mmr_base_height;
+        if base > 0 && self.tip_height < base {
+            // Pre-anchor compatibility mode: keep the 1-leaf genesis MMR so
+            // pre-anchor v5 blocks match peers during rolling upgrades without
+            // running futile height-1 peer backfill.
+            if self.header_mmr.leaves != 1 {
+                self.header_mmr = Mmr::new(MemStore::default());
+                if let Ok(g) = parse32(&genesis_hash_hex()) {
+                    self.header_mmr.append(0, &g);
+                }
+            }
+            self.v5.mmr_incomplete = false;
+            self.v5.mmr_source = "pre-anchor-genesis".into();
+            tracing::info!(
+                "header MMR waiting for anchor height {}: tip={} (pre-anchor genesis root={})",
+                base,
+                self.tip_height,
+                hex::encode(self.header_mmr.root())
+            );
+            self.load_checkpoint_state();
+            self.checkpoint_bootstrap_boundaries();
+            return;
+        }
+        // Discard a snapshot restore if its base_height does not match the active config.
+        if self.v5.mmr_source == "snapshot" {
+            let snap_base = self.v5.snap_loaded.as_ref().map(|s| s.base_height).unwrap_or(0);
+            if snap_base != base {
+                self.header_mmr = Mmr::new(MemStore::default());
+                self.v5.mmr_source = "empty".into();
+            }
+        }
+        let want = self.header_mmr_expected_leaves(self.tip_height).unwrap_or(0);
         if self.header_mmr.leaves != want {
             'restore: {
                 for d in sidecar_dirs {
@@ -406,7 +473,7 @@ impl Node {
                             let tip_hash = v.get("tip_hash").and_then(|x| x.as_str()).unwrap_or("");
                             if tip == Some(self.tip_height) && tip_hash == self.tip_hash {
                                 if let Ok(s) = serde_json::from_value::<HeaderMmrSnap>(v) {
-                                    if let Some(m) = Self::mmr_from_snap(&s, self.tip_height) {
+                                    if let Some(m) = Self::mmr_from_snap(&s, self.tip_height, base) {
                                         self.header_mmr = m;
                                         self.v5.mmr_source = "sidecar".into();
                                         break 'restore;
@@ -423,15 +490,17 @@ impl Node {
         }
         self.v5.mmr_incomplete = self.header_mmr.leaves != want;
         if self.v5.mmr_incomplete {
-            self.v5.backfill_cursor = self.header_mmr.leaves;
+            self.v5.backfill_cursor = base + self.header_mmr.leaves;
             tracing::warn!(
-                "header MMR incomplete after load: leaves={} want={} (peer backfill will run before v5 sealing)",
+                "header MMR incomplete after load: base={} leaves={} want={} (peer backfill will run)",
+                base,
                 self.header_mmr.leaves,
                 want
             );
         } else {
             tracing::info!(
-                "header MMR ready: leaves={} root={} source={}",
+                "header MMR ready: base={} leaves={} root={} source={}",
+                base,
                 self.header_mmr.leaves,
                 hex::encode(self.header_mmr.root()),
                 self.v5.mmr_source
@@ -444,21 +513,31 @@ impl Node {
     }
 
     fn rewrite_journal_if_complete(&mut self) {
-        if self.header_mmr.leaves != self.tip_height + 1 {
+        let Some(want) = self.header_mmr_expected_leaves(self.tip_height) else {
+            return;
+        };
+        if self.header_mmr.leaves != want {
             return;
         }
         let Some(p) = self.v5_sidecar("header_hashes.journal") else {
             return;
         };
+        let start = if self.header_mmr_base_height > 0 {
+            self.header_mmr_base_height
+        } else {
+            1
+        };
         let existing = self.journal_hashes();
-        let complete = (1..=self.tip_height).all(|h| existing.contains_key(&h));
-        if complete && self.tip_height > 0 || (complete && existing.is_empty() && self.tip_height == 0) {
+        let complete = (start..=self.tip_height).all(|h| existing.contains_key(&h));
+        if (complete && self.tip_height >= start)
+            || (self.header_mmr_base_height == 0 && existing.is_empty() && self.tip_height == 0)
+        {
             self.v5.journal_next = self.tip_height + 1;
             return;
         }
         // Rebuild the journal from local sources (only if complete).
         let mut out = String::new();
-        for h in 1..=self.tip_height {
+        for h in start..=self.tip_height {
             let hash = existing.get(&h).cloned().or_else(|| self.local_ledger_hash(h));
             let Some(hash) = hash else {
                 self.v5.journal_next = 0;
@@ -481,6 +560,7 @@ impl Node {
         let v = serde_json::json!({
             "tip_height": self.tip_height,
             "tip_hash": self.tip_hash,
+            "base_height": s.base_height,
             "leaves": s.leaves,
             "peaks": s.peaks,
             "peak_hashes": s.peak_hashes,
@@ -490,10 +570,16 @@ impl Node {
 
     /// Called right after a ledger is appended to the MMR.
     pub fn v5_after_commit(&mut self, ledger: &Ledger) {
-        if self.v5.mmr_incomplete && self.header_mmr.leaves == ledger.height {
-            // Still missing history: do not append out of sequence.
-        }
-        if let Some(p) = self.v5_sidecar("header_hashes.journal") {
+        let base = self.header_mmr_base_height;
+        if base > 0 && ledger.height == base {
+            if let Some(p) = self.v5_sidecar("header_hashes.journal") {
+                let line = format!("{} {}\n", ledger.height, ledger.ledger_hash);
+                if write_atomic(&p, line.as_bytes()).is_ok() {
+                    self.v5.journal_next = ledger.height + 1;
+                }
+            }
+            self.write_mmr_sidecar();
+        } else if let Some(p) = self.v5_sidecar("header_hashes.journal") {
             if self.v5.journal_next == ledger.height {
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
@@ -502,8 +588,10 @@ impl Node {
                 }
             }
         }
-        if self.header_mmr.leaves == self.tip_height + 1 {
-            self.v5.mmr_incomplete = false;
+        if let Some(want) = self.header_mmr_expected_leaves(self.tip_height) {
+            if self.header_mmr.leaves == want {
+                self.v5.mmr_incomplete = false;
+            }
         }
         if !ledger.header_mmr_root.is_empty()
             && self.bridge.base_claims.values().any(|c| c.height == ledger.height)
@@ -539,13 +627,17 @@ impl Node {
         self.checkpoint_on_commit(ledger);
     }
 
-    /// Peer backfill of header hashes for heights `leaves..tip` when local
+    /// Peer backfill of header hashes for heights `base + leaves..=tip` when local
     /// history was incomplete. Fed from directed `LedgersBatch` replies.
     pub fn header_mmr_backfill_request(&mut self, now_ms: u64) -> Option<WireMsg> {
         if !self.v5.mmr_incomplete {
             return None;
         }
-        if self.header_mmr.leaves >= self.tip_height + 1 {
+        let Some(want) = self.header_mmr_expected_leaves(self.tip_height) else {
+            self.v5.mmr_incomplete = false;
+            return None;
+        };
+        if self.header_mmr.leaves >= want {
             self.v5.mmr_incomplete = false;
             return None;
         }
@@ -553,8 +645,13 @@ impl Node {
             return None;
         }
         self.v5.backfill_last_ms = now_ms;
+        let from_height = if self.header_mmr_base_height > 0 {
+            self.header_mmr_base_height + self.header_mmr.leaves
+        } else {
+            self.header_mmr.leaves.max(1)
+        };
         Some(WireMsg::NeedLedgers {
-            from_height: self.header_mmr.leaves.max(1),
+            from_height,
             max_count: 64,
         })
     }
@@ -563,11 +660,16 @@ impl Node {
         if !self.v5.mmr_incomplete {
             return;
         }
+        let Some(want) = self.header_mmr_expected_leaves(self.tip_height) else {
+            self.v5.mmr_incomplete = false;
+            return;
+        };
+        let base = self.header_mmr_base_height;
         let mut by_h: BTreeMap<u64, &Ledger> = BTreeMap::new();
         for l in ledgers {
             by_h.insert(l.height, l);
         }
-        if self.header_mmr.leaves == 0 {
+        if base == 0 && self.header_mmr.leaves == 0 {
             if let Ok(g) = parse32(&genesis_hash_hex()) {
                 self.header_mmr.append(0, &g);
             }
@@ -575,7 +677,8 @@ impl Node {
         let journal = self.v5_sidecar("header_hashes.journal");
         let mut appended = Vec::new();
         loop {
-            let next = self.header_mmr.leaves;
+            let leaf_idx = self.header_mmr.leaves;
+            let next = base + leaf_idx;
             if next > self.tip_height {
                 break;
             }
@@ -595,12 +698,12 @@ impl Node {
             let Ok(h32) = parse32(&l.ledger_hash) else {
                 break;
             };
-            self.header_mmr.append(next, &h32);
+            self.header_mmr.append(leaf_idx, &h32);
             appended.push((next, l.ledger_hash.clone()));
         }
         if let (Some(p), false) = (journal, appended.is_empty()) {
             use std::io::Write;
-            if self.v5.journal_next == 0 || appended[0].0 == self.v5.journal_next || self.v5.journal_next == appended[0].0 {
+            if self.v5.journal_next == 0 || appended[0].0 == self.v5.journal_next {
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
                     for (h, x) in &appended {
                         let _ = write!(f, "{h} {x}\n");
@@ -609,7 +712,7 @@ impl Node {
                 }
             }
         }
-        if self.header_mmr.leaves == self.tip_height + 1 {
+        if self.header_mmr.leaves == want {
             self.v5.mmr_incomplete = false;
             self.v5.mmr_source = "peer-backfill".into();
             tracing::info!(
@@ -756,12 +859,21 @@ impl Node {
         let v5_here = self.header_mmr_at(ledger.height) && !ledger.header_mmr_root.is_empty();
         if v5_here && !self.v5.state.checkpoints.contains_key(&k) {
             if let (Some(signer), Some(next)) = (signer, next) {
+                let base = self.header_mmr_base_height;
+                let (cp_mmr_size, cp_mmr_root) = if base > 0 && ledger.height == base {
+                    // Anchor boundary: the fresh 1-leaf MMR holds leaf 0 = (0, ledger.ledger_hash).
+                    (1u64, hex32(&hex::encode(self.header_mmr.root())))
+                } else if base > 0 && ledger.height > base {
+                    (ledger.height - base, hex32(&ledger.header_mmr_root))
+                } else {
+                    (ledger.height, hex32(&ledger.header_mmr_root))
+                };
                 let cp = DailyCheckpoint {
                     epoch: k,
                     height: ledger.height,
-                    mmr_size: ledger.height,
+                    mmr_size: cp_mmr_size,
                     ledger_hash: hex32(&ledger.ledger_hash),
-                    header_mmr_root: hex32(&ledger.header_mmr_root),
+                    header_mmr_root: cp_mmr_root,
                     next_checkpoint_committee_root: hex32(&next.committee_root),
                 };
                 if let Ok(digest) = cp.digest_hex() {
@@ -946,15 +1058,17 @@ impl Node {
         if size == 0 || index >= size {
             return None;
         }
+        let base = self.header_mmr_base_height;
         let journal = self.journal_hashes();
         let mut entries: Vec<(u64, String)> = Vec::with_capacity(size as usize);
-        for h in 0..size {
+        for i in 0..size {
+            let h = base + i;
             let hash = if h == 0 {
                 Some(genesis_hash_hex())
             } else {
                 journal.get(&h).cloned().or_else(|| self.local_ledger_hash(h))
             }?;
-            entries.push((h, hash));
+            entries.push((i, hash));
         }
         let mmr = crate::checkpoint::backfill_mmr_from_hashes(&entries).ok()?;
         mmr.prove_at_size(index, size)
@@ -981,13 +1095,16 @@ impl Node {
                 None => true,
             })
             .map(|c| {
-                let cp_epoch = self
-                    .v5
-                    .state
-                    .checkpoints
-                    .values()
-                    .find(|cp| cp.checkpoint.mmr_size > c.height)
-                    .map(|cp| cp.checkpoint.epoch);
+                let leaf_idx = self.header_mmr_leaf_index(c.height);
+                let cp_epoch = leaf_idx.and_then(|idx| {
+                    self.v5
+                        .state
+                        .checkpoints
+                        .values()
+                        .find(|cp| cp.checkpoint.height > c.height && cp.checkpoint.mmr_size > idx)
+                        .map(|cp| cp.checkpoint.epoch)
+                });
+                let ready = leaf_idx.is_some_and(|idx| cp_epoch.is_some() && latest_mmr_size > idx);
                 serde_json::json!({
                     "noteId": hex32(&c.note_id),
                     "asset": c.asset,
@@ -998,7 +1115,7 @@ impl Node {
                     "height": c.height,
                     "isRefund": c.is_refund,
                     "depositId": if c.deposit_id.is_empty() { serde_json::Value::Null } else { serde_json::json!(hex32(&c.deposit_id)) },
-                    "ready": cp_epoch.is_some() && latest_mmr_size > c.height,
+                    "ready": ready,
                     "checkpointEpoch": cp_epoch,
                 })
             })
@@ -1038,8 +1155,20 @@ impl Node {
             });
         };
 
+        let Some(leaf_idx) = self.header_mmr_leaf_index(entry.height) else {
+            return serde_json::json!({
+                "found": false,
+                "ready": false,
+                "reason": "before_mmr_base_height",
+                "noteId": hex32(&entry.note_id),
+                "height": entry.height,
+                "baseHeight": self.header_mmr_base_height,
+                "error": "withdrawal height precedes header_mmr_base_height",
+            });
+        };
+
         // Pick the requested checkpoint epoch, or the earliest checkpoint whose
-        // header MMR commits `entry.height` (`mmr_size > entry.height`).
+        // header MMR commits `entry.height` (`height > entry.height && mmr_size > leaf_idx`).
         let cp_rec = match epoch {
             Some(e) => self.v5.state.checkpoints.get(&e),
             None => self
@@ -1047,7 +1176,7 @@ impl Node {
                 .state
                 .checkpoints
                 .values()
-                .find(|cp| cp.checkpoint.mmr_size > entry.height),
+                .find(|cp| cp.checkpoint.height > entry.height && cp.checkpoint.mmr_size > leaf_idx),
         };
         let Some(cp_rec) = cp_rec else {
             return serde_json::json!({
@@ -1061,13 +1190,14 @@ impl Node {
             });
         };
         let cp = &cp_rec.checkpoint;
-        if entry.height >= cp.mmr_size {
+        if cp.height <= entry.height || leaf_idx >= cp.mmr_size {
             return serde_json::json!({
                 "found": false,
                 "ready": false,
                 "reason": "height_not_in_checkpoint",
                 "noteId": hex32(&entry.note_id),
                 "height": entry.height,
+                "leafIndex": leaf_idx,
                 "epoch": cp.epoch,
                 "mmrSize": cp.mmr_size,
                 "error": "checkpoint mmr_size does not include withdrawal height",
@@ -1142,12 +1272,13 @@ impl Node {
             });
         }
 
-        // Build and verify the MMR inclusion proof for `entry.height` in `cp.mmr_size`.
-        let Some(mmr_proof) = self.prove_header_mmr_at(entry.height, cp.mmr_size) else {
+        // Build and verify the MMR inclusion proof for `leaf_idx` in `cp.mmr_size`.
+        let Some(mmr_proof) = self.prove_header_mmr_at(leaf_idx, cp.mmr_size) else {
             return serde_json::json!({
                 "found": false,
                 "error": "header MMR history unavailable to prove withdrawal height",
                 "height": entry.height,
+                "leafIndex": leaf_idx,
                 "mmrSize": cp.mmr_size,
             });
         };
@@ -1157,7 +1288,7 @@ impl Node {
         let Ok(cp_root32) = parse32(&cp.header_mmr_root) else {
             return serde_json::json!({ "found": false, "error": "bad checkpoint header_mmr_root" });
         };
-        if !mmr_proof.verify(entry.height, &lh32, &cp_root32) {
+        if !mmr_proof.verify(leaf_idx, &lh32, &cp_root32) {
             return serde_json::json!({
                 "found": false,
                 "error": "generated MMR proof failed self-verification",
@@ -1201,7 +1332,7 @@ impl Node {
             },
             "mmrProof": {
                 "cpIndex": cp_index.unwrap_or(cp.epoch),
-                "index": entry.height,
+                "index": leaf_idx,
                 "siblings": mmr_siblings,
                 "isRight": is_right_hex,
                 "peakIndex": mmr_proof.peak_index,
@@ -1216,6 +1347,7 @@ impl Node {
     pub fn v5_status_json(&self) -> serde_json::Value {
         serde_json::json!({
             "header_mmr_from_height": self.header_mmr_from_height,
+            "header_mmr_base_height": self.header_mmr_base_height,
             "checkpoint_epoch_len": self.checkpoint_epoch_len(),
             "header_mmr_leaves": self.header_mmr.leaves,
             "header_mmr_root": hex::encode(self.header_mmr.root()),
@@ -1785,5 +1917,382 @@ mod tests {
             }
             std::fs::write(&out_path, serde_json::to_string_pretty(&vector).unwrap() + "\n").unwrap();
         }
+    }
+
+    #[test]
+    fn header_mmr_base_height_loads_from_bridge_json_and_detects_drift() {
+        let dir = std::env::temp_dir().join(format!("fpl-v5-base-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lc = dir.join("lc");
+        std::fs::create_dir_all(&lc).unwrap();
+
+        std::fs::write(
+            lc.join("bridge.json"),
+            r#"{"network_id":9101,"qc_header_version":4,"qc_start_height":1,"header_mmr_from_height":1514400,"header_mmr_base_height":1519200,"checkpoint_epoch_len":1200}"#,
+        )
+        .unwrap();
+        let mut net = boot(CryptoScheme::HmacDev, 4);
+        let n = net.nodes.get_mut("v1").unwrap();
+        n.keys_dir = Some(dir.clone());
+        n.apply_qc_bridge_cfg();
+        assert_eq!(n.header_mmr_from_height, 1_514_400);
+        assert_eq!(n.header_mmr_base_height, 1_519_200);
+        let st = n.bridge_cfg_status().unwrap();
+        assert_eq!(st["loaded_header_mmr_base_height"], 1_519_200);
+        assert_eq!(st["v5"]["header_mmr_base_height"], 1_519_200);
+
+        // Drift detection when bridge.json changes on disk.
+        std::fs::write(
+            lc.join("bridge.json"),
+            r#"{"network_id":9101,"qc_header_version":4,"qc_start_height":1,"header_mmr_from_height":1514400,"header_mmr_base_height":1520400,"checkpoint_epoch_len":1200}"#,
+        )
+        .unwrap();
+        let st2 = n.bridge_cfg_status().unwrap();
+        let reasons: Vec<String> = st2["drift_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect();
+        assert!(
+            reasons.iter().any(|r| r == "file_header_mmr_base_height_differs_from_loaded"),
+            "{reasons:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_loaded_nodes_anchored_mmr_seals_real_checkpoints_and_base_proofs() {
+        let dir = std::env::temp_dir().join(format!("fpl-v5-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ids: Vec<String> = (1..=6).map(|i| format!("v{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+        let users = vec![
+            ("alice".to_string(), 1_000_000u64),
+            ("bob".to_string(), 1_000_000u64),
+            ("watcher-eth".to_string(), 1_000_000u64),
+        ];
+        let mut net = Network::bootstrap(&refs, 1_000, &users, cfg(CryptoScheme::Falcon512));
+        for n in net.nodes.values_mut() {
+            n.qc_header_version = 4;
+            n.qc_start_height = 1;
+            n.header_mmr_from_height = 4;
+            n.checkpoint_epoch_len = 4;
+            n.base_watcher_account = "bob".into();
+        }
+        // Advance to height 6 (past v5 activation at 4).
+        for i in 0..6u64 {
+            step(&mut net, i);
+        }
+
+        // Simulate a snapshot-loaded testnet restart where NO node has height-1 history:
+        // strip header_mmr from snapshot, wipe chain & seen_at_height, and reload all 6 nodes
+        // with header_mmr_base_height = 8 (future epoch-2 boundary).
+        let snap_path = dir.join("snap-h6.json");
+        net.nodes["v1"].save_snapshot(&snap_path).unwrap();
+        let mut snap_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
+        snap_json.as_object_mut().unwrap().remove("header_mmr");
+        snap_json.as_object_mut().unwrap().insert("chain".into(), serde_json::json!([]));
+        std::fs::write(&snap_path, serde_json::to_vec(&snap_json).unwrap()).unwrap();
+
+        for id in &ids {
+            let keys = net.nodes[id].keys.clone();
+            let node_dir = dir.join(id);
+            std::fs::create_dir_all(&node_dir).unwrap();
+            let mut reloaded = Node::load_snapshot(&snap_path, keys).unwrap();
+            reloaded.id = id.clone();
+            reloaded.started_ms = 0; // test harness has no peer tip ads
+            reloaded.chain.clear();
+            reloaded.seen_at_height.clear();
+            reloaded.qc_header_version = 4;
+            reloaded.qc_start_height = 1;
+            reloaded.header_mmr_from_height = 4;
+            reloaded.header_mmr_base_height = 12;
+            reloaded.checkpoint_epoch_len = 4;
+            reloaded.base_watcher_account = "bob".into();
+            reloaded.ensure_header_mmr(&[node_dir]);
+            assert!(!reloaded.v5.mmr_incomplete, "{id}: pre-anchor should not stall on height-1 backfill");
+            assert_eq!(reloaded.header_mmr.leaves, 1, "{id}: pre-anchor must keep 1-leaf genesis root");
+            assert_eq!(
+                hex::encode(reloaded.header_mmr.root()),
+                "e1e2a76af7da803fb2d90c33f5e0d1034492236ce81272e95675259fbf2a350b",
+                "{id}: pre-anchor root must match v2.11.28 genesis-only root for rolling upgrade safety"
+            );
+            net.nodes.insert(id.clone(), reloaded);
+        }
+
+        // Heights 7..=11 (pre-anchor, crossing boundary 8): seal cleanly with genesis-only root.
+        for h in 6..11u64 {
+            step(&mut net, h);
+        }
+        assert_eq!(net.nodes["v1"].tip_height, 11);
+        assert_eq!(net.nodes["v1"].header_mmr.leaves, 1);
+
+        // Height 12 (anchor boundary, epoch 3): resets header_mmr to 1-leaf anchor (0, ledger_12).
+        step(&mut net, 11);
+        assert_eq!(net.nodes["v1"].tip_height, 12);
+        let h12_hash = net.nodes["v1"].tip_hash.clone();
+        let expected_anchor_root = {
+            let mut m = Mmr::new(MemStore::default());
+            m.append(0, &parse32(&h12_hash).unwrap());
+            hex::encode(m.root())
+        };
+        for id in &ids {
+            let n = &net.nodes[id];
+            assert_eq!(n.header_mmr.leaves, 1, "{id}: anchor leaf count");
+            assert_eq!(hex::encode(n.header_mmr.root()), expected_anchor_root, "{id}: anchor root");
+            assert!(!n.v5.mmr_incomplete, "{id}: anchored MMR must be complete");
+        }
+        // Propagate epoch 3 checkpoint signatures.
+        let mut msgs = Vec::new();
+        for n in net.nodes.values_mut() {
+            msgs.extend(n.take_checkpoint_outbox());
+        }
+        for m in msgs {
+            if let WireMsg::CheckpointSig { epoch, digest, validator_id, signature } = m {
+                for n in net.nodes.values_mut() {
+                    let _ = n.ingest_checkpoint_sig(epoch, &digest, &validator_id, &signature);
+                }
+            }
+        }
+        let cp_anchor = net.nodes["v1"].checkpoint_record(3).expect("epoch 3 anchor checkpoint").clone();
+        assert_eq!(cp_anchor.checkpoint.mmr_size, 1);
+        assert_eq!(cp_anchor.checkpoint.header_mmr_root, format!("0x{expected_anchor_root}"));
+
+        let submit_body = |net: &mut Network, acct: &str, body: crate::TxBody| {
+            let seq = *net.account_seqs.get(acct).unwrap_or(&0);
+            let tx = crate::Tx::sign_body(&net.user_keys, acct, seq, "", 0, 2, 9101, body).unwrap();
+            net.account_seqs.insert(acct.to_string(), seq + 1);
+            for n in net.nodes.values_mut() {
+                if let Some(pk) = net.user_keys.public_hex(acct) {
+                    let _ = n.keys.insert_public(acct, &pk);
+                }
+                n.submit_tx(tx.clone()).unwrap();
+            }
+            net.tick_all(100);
+            net.seal_next_height().expect("seal tx");
+        };
+
+        let alice_dest20 = format!("0x{}", hex::encode(crate::btc_spv::dest_id20("alice")));
+        let sender_hex = "0x00000000000000000000000000000000000a11ce";
+        let bob_eth = "0x0000000000000000000000000000000000000b0b";
+        let now_s = net.nodes["v1"].chain.last().unwrap().sealed_at_ms / 1000;
+
+        // Heights 9, 10: mint ETH + USDC to alice.
+        submit_body(
+            &mut net,
+            "bob",
+            crate::TxBody::BaseDeposit {
+                asset: crate::bridge::RAIL_ETH.into(),
+                deposit_id: format!("0x{}", "1a".repeat(32)),
+                sender: sender_hex.into(),
+                dest20: alice_dest20.clone(),
+                credit_to: "alice".into(),
+                amount: 1_000_000_000_000_000_000,
+                deposit_timestamp: now_s,
+                base_block: 2000,
+                tx_hash: format!("0x{}", "11".repeat(32)),
+            },
+        );
+        submit_body(
+            &mut net,
+            "bob",
+            crate::TxBody::BaseDeposit {
+                asset: crate::bridge::RAIL_USDC.into(),
+                deposit_id: format!("0x{}", "1b".repeat(32)),
+                sender: sender_hex.into(),
+                dest20: alice_dest20.clone(),
+                credit_to: "alice".into(),
+                amount: 250_000_000,
+                deposit_timestamp: now_s,
+                base_block: 2001,
+                tx_hash: format!("0x{}", "12".repeat(32)),
+            },
+        );
+
+        // Heights 11, 12, 13: ETH withdrawal, USDC withdrawal, ETH refund.
+        submit_body(
+            &mut net,
+            "alice",
+            crate::TxBody::BaseWithdraw {
+                asset: crate::bridge::RAIL_ETH.into(),
+                amount: 500_000_000_000_000_000,
+                external_to: bob_eth.into(),
+            },
+        );
+        submit_body(
+            &mut net,
+            "alice",
+            crate::TxBody::BaseWithdraw {
+                asset: crate::bridge::RAIL_USDC.into(),
+                amount: 100_000_000,
+                external_to: bob_eth.into(),
+            },
+        );
+        let refund_dep_id = "1c".repeat(32);
+        let bad_dest_name = "invalid!name";
+        let bad_dest20 = format!("0x{}", hex::encode(crate::btc_spv::dest_id20(bad_dest_name)));
+        submit_body(
+            &mut net,
+            "bob",
+            crate::TxBody::BaseDeposit {
+                asset: crate::bridge::RAIL_ETH.into(),
+                deposit_id: format!("0x{refund_dep_id}"),
+                sender: sender_hex.into(),
+                dest20: bad_dest20,
+                credit_to: bad_dest_name.into(),
+                amount: 250_000_000_000_000_000,
+                deposit_timestamp: now_s,
+                base_block: 2002,
+                tx_hash: format!("0x{}", "13".repeat(32)),
+            },
+        );
+
+        // Advance to height 20 (epoch 5 checkpoint covers heights 12..=19 -> 8 leaves).
+        while net.nodes["v1"].tip_height < 20 {
+            let h = net.nodes["v1"].tip_height;
+            step(&mut net, h);
+        }
+        // Propagate checkpoint signatures.
+        let mut sig_msgs = Vec::new();
+        for n in net.nodes.values_mut() {
+            sig_msgs.extend(n.take_checkpoint_outbox());
+        }
+        for m in sig_msgs {
+            if let WireMsg::CheckpointSig { epoch, digest, validator_id, signature } = m {
+                for n in net.nodes.values_mut() {
+                    let _ = n.ingest_checkpoint_sig(epoch, &digest, &validator_id, &signature);
+                }
+            }
+        }
+
+        // All 6 nodes must agree on the exact same real MMR root and 9 leaves (heights 12..=20).
+        let ref_root = hex::encode(net.nodes["v1"].header_mmr.root());
+        assert_ne!(ref_root, "e1e2a76af7da803fb2d90c33f5e0d1034492236ce81272e95675259fbf2a350b");
+        for id in &ids {
+            let n = &net.nodes[id];
+            assert_eq!(n.header_mmr.leaves, 9, "{id}: expected 9 leaves for 12..=20");
+            assert_eq!(hex::encode(n.header_mmr.root()), ref_root, "{id}: MMR root consensus");
+        }
+
+        let n1 = &net.nodes["v1"];
+        let cp4 = n1.checkpoint_record(4).expect("epoch 4 checkpoint");
+        assert_eq!(cp4.checkpoint.height, 16);
+        assert_eq!(cp4.checkpoint.mmr_size, 4, "epoch 4 covers heights 12..=15");
+        assert!(cp4.threshold_met(), "epoch 4 threshold");
+
+        let cp5 = n1.checkpoint_record(5).expect("epoch 5 checkpoint");
+        assert_eq!(cp5.checkpoint.height, 20);
+        assert_eq!(cp5.checkpoint.mmr_size, 8, "epoch 5 covers heights 12..=19");
+        assert!(cp5.threshold_met(), "epoch 5 threshold");
+
+        let eth_note = n1.bridge.base_claims.values().find(|c| !c.is_refund && !c.is_usdc).unwrap().note_id.clone();
+        let usdc_note = n1.bridge.base_claims.values().find(|c| !c.is_refund && c.is_usdc).unwrap().note_id.clone();
+        let refund_note = n1.bridge.base_claims.values().find(|c| c.is_refund).unwrap().note_id.clone();
+
+        let eth_proof = n1.base_withdrawal_proof(&eth_note, Some(5), Some(1));
+        let usdc_proof = n1.base_withdrawal_proof(&usdc_note, Some(5), Some(1));
+        let refund_proof = n1.base_withdrawal_proof(&refund_note, Some(5), Some(1));
+        for (label, p) in [("eth", &eth_proof), ("usdc", &usdc_proof), ("refund", &refund_proof)] {
+            assert_eq!(p["found"], true, "{label}: {p}");
+            assert_eq!(p["ready"], true, "{label}: {p}");
+            assert_eq!(p["epoch"], 5, "{label}: {p}");
+            assert_eq!(p["mmrSize"], 8, "{label}: {p}");
+        }
+        assert_eq!(eth_proof["mmrProof"]["index"], 3, "height 15 - base 12 = leaf 3");
+        assert_eq!(usdc_proof["mmrProof"]["index"], 4, "height 16 - base 12 = leaf 4");
+        assert_eq!(refund_proof["mmrProof"]["index"], 5, "height 17 - base 12 = leaf 5");
+
+        // Post-anchor restart safety: save snapshot at height 20, reload with empty chain,
+        // restore from snapshot + journal sidecar, and verify proof generation still succeeds.
+        let snap20 = dir.join("snap-h20.json");
+        n1.save_snapshot(&snap20).unwrap();
+        let mut restarted = Node::load_snapshot(&snap20, n1.keys.clone()).unwrap();
+        restarted.chain.clear();
+        restarted.seen_at_height.clear();
+        restarted.qc_header_version = 4;
+        restarted.qc_start_height = 1;
+        restarted.header_mmr_from_height = 4;
+        restarted.header_mmr_base_height = 12;
+        restarted.checkpoint_epoch_len = 4;
+        restarted.ensure_header_mmr(&[dir.join("v1")]);
+        assert!(!restarted.v5.mmr_incomplete);
+        assert_eq!(restarted.header_mmr.leaves, 9);
+        assert_eq!(hex::encode(restarted.header_mmr.root()), ref_root);
+        let eth_proof_after_restart = restarted.base_withdrawal_proof(&eth_note, Some(5), Some(1));
+        assert_eq!(eth_proof_after_restart["found"], true);
+        assert_eq!(eth_proof_after_restart["mmrProof"]["index"], 3);
+
+        // Post-anchor peer backfill: reload without sidecars/snapshot peaks and verify
+        // backfill starts at base height 12 (NOT height 1) and completes from peer ledgers.
+        let mut snap20_no_mmr: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snap20).unwrap()).unwrap();
+        snap20_no_mmr.as_object_mut().unwrap().remove("header_mmr");
+        snap20_no_mmr.as_object_mut().unwrap().insert("chain".into(), serde_json::json!([]));
+        let snap20_bare = dir.join("snap-h20-bare.json");
+        std::fs::write(&snap20_bare, serde_json::to_vec(&snap20_no_mmr).unwrap()).unwrap();
+        let fresh_dir = dir.join("fresh-joiner");
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        let mut joiner = Node::load_snapshot(&snap20_bare, n1.keys.clone()).unwrap();
+        joiner.chain.clear();
+        joiner.seen_at_height.clear();
+        joiner.qc_header_version = 4;
+        joiner.qc_start_height = 1;
+        joiner.header_mmr_from_height = 4;
+        joiner.header_mmr_base_height = 12;
+        joiner.checkpoint_epoch_len = 4;
+        joiner.ensure_header_mmr(&[fresh_dir]);
+        assert!(joiner.v5.mmr_incomplete);
+        let req = joiner.header_mmr_backfill_request(10_000).expect("backfill request");
+        match req {
+            WireMsg::NeedLedgers { from_height, .. } => {
+                assert_eq!(from_height, 12, "anchored backfill must start at base_height 12, not 1");
+            }
+            other => panic!("unexpected backfill msg: {other:?}"),
+        }
+        let post_anchor_ledgers: Vec<crate::Ledger> = n1
+            .chain
+            .iter()
+            .filter(|l| l.height >= 12)
+            .cloned()
+            .collect();
+        joiner.header_mmr_backfill_feed(&post_anchor_ledgers);
+        assert!(!joiner.v5.mmr_incomplete, "anchored peer backfill must complete without height-1 history");
+        assert_eq!(joiner.header_mmr.leaves, 9);
+        assert_eq!(hex::encode(joiner.header_mmr.root()), ref_root);
+
+        if let Ok(out_path) = std::env::var("FPL_WRITE_ANCHORED_BASE_VECTOR") {
+            let vector = serde_json::json!({
+                "anchorCheckpoint": {
+                    "epoch": cp_anchor.checkpoint.epoch,
+                    "height": cp_anchor.checkpoint.height,
+                    "mmrSize": cp_anchor.checkpoint.mmr_size,
+                    "ledgerHash": cp_anchor.checkpoint.ledger_hash,
+                    "headerMmrRoot": cp_anchor.checkpoint.header_mmr_root,
+                    "nextCommitteeRoot": cp_anchor.checkpoint.next_checkpoint_committee_root,
+                },
+                "checkpoint": {
+                    "epoch": cp5.checkpoint.epoch,
+                    "height": cp5.checkpoint.height,
+                    "mmrSize": cp5.checkpoint.mmr_size,
+                    "ledgerHash": cp5.checkpoint.ledger_hash,
+                    "headerMmrRoot": cp5.checkpoint.header_mmr_root,
+                    "nextCommitteeRoot": cp5.checkpoint.next_checkpoint_committee_root,
+                },
+                "ethWithdrawal": eth_proof,
+                "usdcWithdrawal": usdc_proof,
+                "ethRefund": refund_proof,
+                "refundDepositId": format!("0x{refund_dep_id}"),
+            });
+            if let Some(parent) = std::path::Path::new(&out_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&out_path, serde_json::to_string_pretty(&vector).unwrap() + "\n").unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

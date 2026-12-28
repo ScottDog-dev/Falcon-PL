@@ -4222,7 +4222,10 @@ pub struct Node {
     pub qc_start_height: u64,
     /// Stage 1 Base bridge: first height sealing header_mmr_root (v5 outer seal). 0 = unarmed.
     pub header_mmr_from_height: u64,
-    /// In-memory header MMR covering leaves 0..tip_height (size == tip_height + 1 after genesis).
+    /// First height indexed as leaf 0 of the header MMR (0 = legacy from genesis height 0).
+    /// Set to a future epoch boundary on snapshot-loaded networks without height-1 history.
+    pub header_mmr_base_height: u64,
+    /// In-memory header MMR covering leaves base..tip_height.
     pub header_mmr: crate::header_mmr::Mmr<crate::header_mmr::MemStore>,
     /// FM-37: checkpoint epoch length in blocks (0 = default 1200). Runtime.
     pub checkpoint_epoch_len: u64,
@@ -4585,6 +4588,7 @@ impl Node {
             qc_header_version: 3,
             qc_start_height: 0,
             header_mmr_from_height: 0,
+            header_mmr_base_height: 0,
             header_mmr,
             checkpoint_epoch_len: 0,
             base_watcher_account: String::new(),
@@ -4647,6 +4651,7 @@ impl Node {
         self.qc_start_height = cfg.qc_start_height;
         // FM-37: absent = 0 = v5 unarmed.
         self.header_mmr_from_height = cfg.header_mmr_from_height;
+        self.header_mmr_base_height = cfg.header_mmr_base_height;
         self.checkpoint_epoch_len = cfg.checkpoint_epoch_len;
         self.base_watcher_account = cfg.base_watcher_account;
         self.bridge_cfg_startup = Some(fp);
@@ -4687,6 +4692,9 @@ impl Node {
         if get_u(&f, "header_mmr_from_height").unwrap_or(0) != self.header_mmr_from_height {
             reasons.push("file_header_mmr_from_height_differs_from_loaded");
         }
+        if get_u(&f, "header_mmr_base_height").unwrap_or(0) != self.header_mmr_base_height {
+            reasons.push("file_header_mmr_base_height_differs_from_loaded");
+        }
         let file_vr = get_u(&f, "vote_rounds_from_height").unwrap_or(0);
         if file_vr != 0 && file_vr != self.cfg.vote_rounds_from_height {
             reasons.push("vote_rounds_differs_from_running");
@@ -4704,6 +4712,7 @@ impl Node {
             o.insert("loaded_qc_header_version".into(), self.qc_header_version.into());
             o.insert("loaded_qc_start_height".into(), self.qc_start_height.into());
             o.insert("loaded_header_mmr_from_height".into(), self.header_mmr_from_height.into());
+            o.insert("loaded_header_mmr_base_height".into(), self.header_mmr_base_height.into());
             o.insert("checkpoint_epoch_len".into(), self.checkpoint_epoch_len().into());
             o.insert("v5".into(), self.v5_status_json());
             o.insert("node_network_id".into(), self.cfg.network_id.into());
@@ -15098,6 +15107,15 @@ impl Node {
         let next_root = parse32(&next_committee_root)?;
         let claim = parse32(&claim_root_hex)?;
         let (header_mmr_root, ledger_hash) = if self.header_mmr_at(height) {
+            if self.header_mmr_base_height > 0 && height > self.header_mmr_base_height {
+                let want = height - self.header_mmr_base_height;
+                if self.header_mmr.leaves != want {
+                    return Err(format!(
+                        "v5 header_mmr incomplete at height {height}: leaves={} want={want}",
+                        self.header_mmr.leaves
+                    ));
+                }
+            }
             let mmr_root = self.header_mmr.root();
             (
                 hex::encode(mmr_root),
@@ -16325,6 +16343,15 @@ impl Node {
             if ledger.header_mmr_root.is_empty() {
                 return Err("v5 height missing header_mmr_root".into());
             }
+            if self.header_mmr_base_height > 0 && ledger.height > self.header_mmr_base_height {
+                let want = ledger.height - self.header_mmr_base_height;
+                if self.header_mmr.leaves != want {
+                    return Err(format!(
+                        "v5 header_mmr incomplete at height {}: leaves={} want={want}",
+                        ledger.height, self.header_mmr.leaves
+                    ));
+                }
+            }
             let want_mmr = hex::encode(self.header_mmr.root());
             if ledger.header_mmr_root != want_mmr {
                 return Err("v5 header_mmr_root mismatch".into());
@@ -16575,9 +16602,18 @@ impl Node {
         self.tip_hash = ledger.ledger_hash.clone();
         self.tip_roots = Some((ledger.height, ledger.ledger_hash.clone(), root, claim_root_hex));
         self.chain.push(ledger.clone());
-        if self.header_mmr.leaves == ledger.height {
+        if self.header_mmr_base_height > 0 && ledger.height == self.header_mmr_base_height {
+            self.header_mmr = crate::header_mmr::Mmr::new(crate::header_mmr::MemStore::default());
             if let Ok(h32) = parse32(&ledger.ledger_hash) {
-                self.header_mmr.append(ledger.height, &h32);
+                self.header_mmr.append(0, &h32);
+            }
+            self.v5.mmr_incomplete = false;
+            self.v5.mmr_source = "anchored".into();
+        } else if let Some(leaf_idx) = self.header_mmr_leaf_index(ledger.height) {
+            if self.header_mmr.leaves == leaf_idx {
+                if let Ok(h32) = parse32(&ledger.ledger_hash) {
+                    self.header_mmr.append(leaf_idx, &h32);
+                }
             }
         }
         self.v5_after_commit(ledger);
