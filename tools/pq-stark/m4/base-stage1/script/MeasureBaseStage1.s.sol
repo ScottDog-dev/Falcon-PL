@@ -71,7 +71,8 @@ contract MeasureBaseStage1 is Script, LoaderW2 {
             16,
             keccak256("genesis-hash"),
             fPrev.root,
-            root0
+            root0,
+            0
         );
 
         for (uint256 i = 0; i < 6; i++) {
@@ -127,7 +128,8 @@ contract MeasureBaseStage1 is Script, LoaderW2 {
             16,
             keccak256("genesis-hash"),
             fPrev.root,
-            root0
+            root0,
+            0
         );
         bridgeFraud.submitCheckpoint(1, height1, 24, ledgerHash1, fBad.root, nextRoot, proofData1);
         bridgeFraud.challengeInvalidMmr(

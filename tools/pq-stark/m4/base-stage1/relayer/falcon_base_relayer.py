@@ -259,7 +259,9 @@ def unregistered_keys(args, cp: dict) -> list[str]:
 
 
 def finalize_ready(args, latest: dict) -> bool:
-    if latest["epoch"] == 0 or latest["finalized"] or latest["frozen"]:
+    # Index 0 is the genesis checkpoint (already finalized). Its epoch is initialEpoch, which is
+    # not necessarily 0 on live Falcon testnet, so key off the index rather than the epoch.
+    if latest["index"] == 0 or latest["finalized"] or latest["frozen"]:
         return False
     return chain_time(args.rpc) >= latest["submitted_at"] + window(args.rpc, args.bridge)
 
