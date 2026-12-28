@@ -37,7 +37,7 @@ pub trait Store {
     fn bytes(&self) -> u64;
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MemStore { pub v: Vec<H> }
 impl Store for MemStore {
     fn push(&mut self, h: H) { self.v.push(h); }
@@ -72,7 +72,7 @@ impl Store for FileStore {
     fn bytes(&self) -> u64 { self.n * 32 }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Mmr<S: Store> {
     pub store: S,
     pub leaves: u64,

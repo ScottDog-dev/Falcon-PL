@@ -64,3 +64,22 @@ forge test
 ```
 
 Needs `forge-std` on `lib/` (not committed).
+
+## FM-37 live relayer
+
+`relayer/falcon_base_relayer.py` relays finalized Falcon epoch checkpoints to `CheckpointBridge`.
+
+```bash
+python3 relayer/falcon_base_relayer.py \
+  --node http://127.0.0.1:19481 \
+  --rpc "$BASE_SEPOLIA_RPC" \
+  --bridge 0x... --stark 0x... --batch 0x... --adapter 0x... \
+  --m3 /path/fpl-stark-m3 --wire2 /path/fpl-stark-wire2 \
+  --dry-run --once
+```
+
+- `--node` is either the node's read-only checkpoint HTTP listener (`--checkpoint-http`, `/checkpoints/latest` and `/checkpoint/<epoch>`) or its p2p address, which answers the `{"type":"checkpoint_req","epoch":N}` RPC line.
+- `--dry-run` simulates and broadcasts nothing. `--once` does one pass; without it the relayer loops every `--interval` seconds.
+- The signing key is read from `RELAYER_PRIVATE_KEY` (override the name with `--key-env`) and is never printed.
+- The STARK prover proves committee slots 1, 2, 4 and 5, so the relayer needs signatures from those four members. If one of them has not signed, it stops with a clear error.
+- Nothing here deploys contracts. A live Base Sepolia run needs Scott's approval.

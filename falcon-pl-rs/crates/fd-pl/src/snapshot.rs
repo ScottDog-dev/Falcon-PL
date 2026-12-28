@@ -28,6 +28,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+/// Persisted header-MMR peaks. Enough to keep appending and to compute the
+/// root; the full node store is only needed for inclusion proofs, which the
+/// node itself does not serve.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeaderMmrSnap {
+    pub leaves: u64,
+    pub peaks: Vec<u64>,
+    pub peak_hashes: Vec<String>,
+}
+
 /// Snapshot file schema. Bumped when fields are added that change load semantics.
 /// v1 = tip state only (chain wiped on load). v2 = tip state + chain tail.
 pub const SNAPSHOT_VERSION: u32 = 2;
@@ -94,6 +104,10 @@ pub struct NodeSnapshot {
     /// v2.10.0 round-scoped votes for the **open** height (h > tip) only:
     /// the restarted seat keeps its own lock and the round's dead-proof, so
     /// it never signs a second hash in one (height, round). Empty on legacy.
+    /// FM-37: header MMR peaks at `tip_height` (leaves == tip_height + 1).
+    /// Absent on snapshots written before FM-37; load then rebuilds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_mmr: Option<HeaderMmrSnap>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub round_votes: BTreeMap<u64, BTreeMap<u64, BTreeMap<String, (String, String)>>>,
 }
@@ -422,6 +436,7 @@ impl Node {
             pending_slashes: self.pending_slashes.clone(),
             ok_by_height_voter: self.ok_by_height_voter.clone(),
             ok_sigs: self.ok_sigs.clone(),
+            header_mmr: self.header_mmr_snapshot(),
             round_votes: self
                 .round_votes
                 .iter()
@@ -735,6 +750,8 @@ impl Node {
             qc_start_height: 0,
             header_mmr_from_height: 0,
             header_mmr: crate::header_mmr::Mmr::new(crate::header_mmr::MemStore::default()),
+            checkpoint_epoch_len: 0,
+            v5: Default::default(),
             eth_lc_gloas_from_height,
             eth_v3_from_height,
             bitvm2_m1_from_height,
@@ -818,6 +835,7 @@ impl Node {
             n.soft_ok.insert(n.tip_hash.clone());
             n.hard_ok.insert(n.tip_hash.clone());
         }
+        n.restore_header_mmr_from_snapshot(snap.header_mmr.as_ref());
         let _ = AccountMeta::default(); // silence unused in some builds
         let _ = AccountState::default();
         Ok(n)
