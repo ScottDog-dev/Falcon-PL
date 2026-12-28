@@ -33,6 +33,8 @@ use std::path::Path;
 /// node itself does not serve.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeaderMmrSnap {
+    #[serde(default)]
+    pub base_height: u64,
     pub leaves: u64,
     pub peaks: Vec<u64>,
     pub peak_hashes: Vec<String>,
@@ -749,6 +751,7 @@ impl Node {
             qc_header_version: 3,
             qc_start_height: 0,
             header_mmr_from_height: 0,
+            header_mmr_base_height: 0,
             header_mmr: crate::header_mmr::Mmr::new(crate::header_mmr::MemStore::default()),
             checkpoint_epoch_len: 0,
             base_watcher_account: String::new(),

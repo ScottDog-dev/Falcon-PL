@@ -1378,6 +1378,11 @@ struct Args {
     /// Precedence: env > CLI > keys/lc/bridge.json > 0.
     #[arg(long, default_value_t = 0)]
     header_mmr_from_height: u64,
+    /// First height indexed as leaf 0 of the header MMR. 0 = unset →
+    /// bridge.json / 0 (legacy from genesis). Env: FALCON_PL_HEADER_MMR_BASE_HEIGHT.
+    /// Precedence: env > CLI > keys/lc/bridge.json > 0.
+    #[arg(long, default_value_t = 0)]
+    header_mmr_base_height: u64,
     /// FM-37: checkpoint epoch length in blocks. 0 = unset → bridge.json / 1200.
     /// Env: FALCON_PL_CHECKPOINT_EPOCH_LEN.
     #[arg(long, default_value_t = 0)]
@@ -3564,14 +3569,20 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
         } else if args.header_mmr_from_height > 0 {
             node.header_mmr_from_height = args.header_mmr_from_height;
         }
+        if let Some(v) = env_u("FALCON_PL_HEADER_MMR_BASE_HEIGHT") {
+            node.header_mmr_base_height = v;
+        } else if args.header_mmr_base_height > 0 {
+            node.header_mmr_base_height = args.header_mmr_base_height;
+        }
         if let Some(v) = env_u("FALCON_PL_CHECKPOINT_EPOCH_LEN") {
             node.checkpoint_epoch_len = v;
         } else if args.checkpoint_epoch_len > 0 {
             node.checkpoint_epoch_len = args.checkpoint_epoch_len;
         }
         info!(
-            "v5: header_mmr_from_height={} checkpoint_epoch_len={}",
+            "v5: header_mmr_from_height={} header_mmr_base_height={} checkpoint_epoch_len={}",
             node.header_mmr_from_height,
+            node.header_mmr_base_height,
             node.checkpoint_epoch_len()
         );
         let mut dirs: Vec<PathBuf> = vec![data_dir.clone()];

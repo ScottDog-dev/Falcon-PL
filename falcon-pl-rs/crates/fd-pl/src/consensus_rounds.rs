@@ -3062,6 +3062,7 @@ mod tests {
             vote_rounds_pause_from: 0,
             vote_rounds_resume_at: 0,
             header_mmr_from_height: 0,
+            header_mmr_base_height: 0,
             checkpoint_epoch_len: 0,
             base_watcher_account: String::new(),
         };

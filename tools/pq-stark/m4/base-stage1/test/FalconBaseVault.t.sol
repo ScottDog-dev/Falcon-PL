@@ -474,4 +474,65 @@ contract FalconBaseVaultTest is Test {
         _claimFromJson(raw, ".ethRefund", 1);
         assertEq(alice.balance - aliceEthBefore, 0.25 ether);
     }
+
+    /// Cross-language regression test for snapshot-loaded nodes using `header_mmr_base_height > 0`:
+    /// verifies that a CheckpointBridge anchored at the base epoch (`mmrSize = 1`, leaf 0 = anchor block)
+    /// accepts the subsequent anchored checkpoint (`mmrSize = height - base_height`) and pays out
+    /// ETH withdrawal, USDC withdrawal, and ETH refund proofs whose MMR leaf index is `height - base_height`.
+    function test_RustGeneratedAnchoredSnapshotProofBundlesClaimEthUsdcAndRefund() public {
+        string memory raw = vm.readFile("test/fixtures/rust_anchored_base_claim_vector.json");
+
+        uint64 genHeight = uint64(vm.parseJsonUint(raw, ".anchorCheckpoint.height"));
+        uint64 genMmrSize = uint64(vm.parseJsonUint(raw, ".anchorCheckpoint.mmrSize"));
+        bytes32 genLedgerHash = vm.parseJsonBytes32(raw, ".anchorCheckpoint.ledgerHash");
+        bytes32 genMmrRoot = vm.parseJsonBytes32(raw, ".anchorCheckpoint.headerMmrRoot");
+        bytes32 genComm = vm.parseJsonBytes32(raw, ".anchorCheckpoint.nextCommitteeRoot");
+
+        uint64 cpEpoch = uint64(vm.parseJsonUint(raw, ".checkpoint.epoch"));
+        uint64 cpHeight = uint64(vm.parseJsonUint(raw, ".checkpoint.height"));
+        uint64 cpMmrSize = uint64(vm.parseJsonUint(raw, ".checkpoint.mmrSize"));
+        bytes32 cpLedgerHash = vm.parseJsonBytes32(raw, ".checkpoint.ledgerHash");
+        bytes32 cpMmrRoot = vm.parseJsonBytes32(raw, ".checkpoint.headerMmrRoot");
+        bytes32 cpNextComm = vm.parseJsonBytes32(raw, ".checkpoint.nextCommitteeRoot");
+
+        assertEq(genMmrSize, 1, "anchor genesis mmrSize must be 1");
+        assertGt(cpMmrSize, genMmrSize, "anchored checkpoint mmrSize must grow");
+
+        CheckpointBridge anchoredBridge = new CheckpointBridge(
+            ICheckpointVerifier(address(verifier)),
+            mmr,
+            6 hours,
+            genHeight,
+            genMmrSize,
+            genLedgerHash,
+            genMmrRoot,
+            genComm,
+            cpEpoch - 1
+        );
+        vault = new FalconBaseVault(anchoredBridge, address(usdc));
+
+        vm.startPrank(alice);
+        usdc.approve(address(vault), 500_000_000);
+        vault.fundPool{value: 2 ether}(500_000_000);
+        vm.stopPrank();
+
+        anchoredBridge.submitCheckpoint(cpEpoch, cpHeight, cpMmrSize, cpLedgerHash, cpMmrRoot, cpNextComm, "");
+        vm.warp(block.timestamp + 6 hours);
+        anchoredBridge.finalizeCheckpoint(cpEpoch);
+
+        uint256 bobEthBefore = bob.balance;
+        _claimFromJson(raw, ".ethWithdrawal", 1);
+        assertEq(bob.balance - bobEthBefore, 0.5 ether);
+
+        uint256 bobUsdcBefore = usdc.balanceOf(bob);
+        _claimFromJson(raw, ".usdcWithdrawal", 1);
+        assertEq(usdc.balanceOf(bob) - bobUsdcBefore, 100_000_000);
+
+        bytes32 refundDepId = vm.parseJsonBytes32(raw, ".refundDepositId");
+        bytes32 refundNoteId = vm.parseJsonBytes32(raw, ".ethRefund.noteId");
+        assertEq(vault.refundNoteId(refundDepId), refundNoteId, "refundNoteId mismatch");
+        uint256 aliceEthBefore = alice.balance;
+        _claimFromJson(raw, ".ethRefund", 1);
+        assertEq(alice.balance - aliceEthBefore, 0.25 ether);
+    }
 }
