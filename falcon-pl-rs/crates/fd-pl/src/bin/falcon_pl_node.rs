@@ -1373,6 +1373,20 @@ struct Args {
     /// 371037..375000). Env: FALCON_PL_VOTE_ROUNDS_PAUSE.
     #[arg(long, default_value = "")]
     vote_rounds_pause: String,
+    /// FM-37: first height sealing header_mmr_root (v5). 0 = unset →
+    /// bridge.json / 0 (unarmed). Env: FALCON_PL_HEADER_MMR_FROM_HEIGHT.
+    /// Precedence: env > CLI > keys/lc/bridge.json > 0.
+    #[arg(long, default_value_t = 0)]
+    header_mmr_from_height: u64,
+    /// FM-37: checkpoint epoch length in blocks. 0 = unset → bridge.json / 1200.
+    /// Env: FALCON_PL_CHECKPOINT_EPOCH_LEN.
+    #[arg(long, default_value_t = 0)]
+    checkpoint_epoch_len: u64,
+    /// FM-37: optional read-only HTTP listener for checkpoints
+    /// (`/checkpoints/latest`, `/checkpoint/<epoch>`). Empty = off.
+    /// Env: FALCON_PL_CHECKPOINT_HTTP.
+    #[arg(long, default_value = "")]
+    checkpoint_http: String,
     /// Liveness watchdog: log an ERROR alert when txs/pending exist but the
     /// tip has not advanced for this many seconds (idle chain never alerts).
     /// 0 = off. Env: FALCON_PL_LIVENESS_ALERT_SECS.
@@ -3541,6 +3555,29 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
             }
         })
     };
+    // FM-37: v5 overrides (env > CLI > bridge.json, already applied) and
+    // restart-safe header MMR restore / rebuild.
+    {
+        let env_u = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(v) = env_u("FALCON_PL_HEADER_MMR_FROM_HEIGHT") {
+            node.header_mmr_from_height = v;
+        } else if args.header_mmr_from_height > 0 {
+            node.header_mmr_from_height = args.header_mmr_from_height;
+        }
+        if let Some(v) = env_u("FALCON_PL_CHECKPOINT_EPOCH_LEN") {
+            node.checkpoint_epoch_len = v;
+        } else if args.checkpoint_epoch_len > 0 {
+            node.checkpoint_epoch_len = args.checkpoint_epoch_len;
+        }
+        info!(
+            "v5: header_mmr_from_height={} checkpoint_epoch_len={}",
+            node.header_mmr_from_height,
+            node.checkpoint_epoch_len()
+        );
+        let mut dirs: Vec<PathBuf> = vec![data_dir.clone()];
+        node.ensure_header_mmr(&dirs);
+        dirs.clear();
+    }
     let disk_guard = fd_pl::disk::DiskGuard::from_env();
     startup_disk_cleanup(&args.id, &data_dir, &args.snapshot_out, &disk_guard);
 
@@ -3767,6 +3804,50 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
                 }
             }
         });
+    }
+
+    // FM-37: checkpoint signature gossip, re-announce, and header-MMR peer
+    // backfill. Idle (one lock + empty checks) unless v5 is armed.
+    {
+        let shared_c = shared.clone();
+        let fanout_c = fanout.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut n_ticks: u64 = 0;
+            loop {
+                tick.tick().await;
+                n_ticks += 1;
+                let msgs = {
+                    let mut n = shared_c.node.lock();
+                    let mut m = n.take_checkpoint_outbox();
+                    if n_ticks % 15 == 0 {
+                        m.extend(n.checkpoint_reannounce());
+                    }
+                    if let Some(req) = n.header_mmr_backfill_request(unix_ms()) {
+                        m.push(req);
+                    }
+                    m
+                };
+                for m in msgs {
+                    shared_c.fan_msg(&fanout_c, &m);
+                }
+            }
+        });
+    }
+
+    // FM-37: optional read-only checkpoint HTTP endpoint.
+    {
+        let listen = if !args.checkpoint_http.trim().is_empty() {
+            args.checkpoint_http.trim().to_string()
+        } else {
+            std::env::var("FALCON_PL_CHECKPOINT_HTTP").unwrap_or_default().trim().to_string()
+        };
+        if !listen.is_empty() {
+            let shared_c = shared.clone();
+            tokio::spawn(async move {
+                checkpoint_http_serve(shared_c, listen).await;
+            });
+        }
     }
 
     // Periodic snapshot (private fleet durability / OOM restart recovery).
@@ -6938,6 +7019,9 @@ fn process_msg(
             ledgers,
         } => {
             let n_batch = ledgers.len();
+            if shared.node.lock().v5.mmr_incomplete {
+                shared.node.lock().header_mmr_backfill_feed(&ledgers);
+            }
             if n_batch == 0 {
                 return None;
             }
@@ -7960,6 +8044,22 @@ fn process_msg(
         WireMsg::HealthReq { warnings } => Some(WireMsg::Health {
             body: health_body(shared, fanout, warnings),
         }),
+        WireMsg::CheckpointReq { epoch } => Some(WireMsg::Checkpoint {
+            body: shared.node.lock().checkpoint_query(epoch),
+        }),
+        WireMsg::CheckpointSig {
+            epoch,
+            digest,
+            validator_id,
+            signature,
+        } => {
+            shared
+                .node
+                .lock()
+                .ingest_checkpoint_sig(epoch, &digest, &validator_id, &signature);
+            None
+        }
+        WireMsg::Checkpoint { .. } => None,
         WireMsg::SealNow => {
             let mut n = shared.node.lock();
             let me = n.id.clone();
@@ -10793,5 +10893,56 @@ mod snapshot_timer_tests {
             "next run waits for the schedule (burst would fire immediately): {:?}",
             t.elapsed()
         );
+    }
+}
+
+/// FM-37: minimal read-only HTTP for the Base relayer.
+/// `GET /checkpoints/latest` and `GET /checkpoint/<epoch>`.
+async fn checkpoint_http_serve(shared: Arc<Shared>, listen: String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = match tokio::net::TcpListener::bind(&listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            warn!("checkpoint http bind {listen}: {e}");
+            return;
+        }
+    };
+    info!("checkpoint http listening on {listen}");
+    loop {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            continue;
+        };
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => return,
+            };
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let mut parts = head.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+            let (code, body) = if method != "GET" {
+                (405, serde_json::json!({"error": "GET only"}))
+            } else if path == "/checkpoints/latest" || path == "/checkpoint/latest" {
+                (200, shared.node.lock().checkpoint_query(None))
+            } else if let Some(rest) = path.strip_prefix("/checkpoint/") {
+                match rest.parse::<u64>() {
+                    Ok(e) => (200, shared.node.lock().checkpoint_query(Some(e))),
+                    Err(_) => (400, serde_json::json!({"error": "epoch must be an integer"})),
+                }
+            } else {
+                (404, serde_json::json!({"error": "not found"}))
+            };
+            let body = body.to_string();
+            let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Method Not Allowed" };
+            let resp = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
     }
 }

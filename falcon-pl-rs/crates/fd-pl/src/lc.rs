@@ -32,6 +32,13 @@ pub struct LcBridgeCfg {
     pub vote_rounds_pause_from: u64,
     #[serde(default)]
     pub vote_rounds_resume_at: u64,
+    /// Stage 1 Base bridge: first height sealing `header_mmr_root` (v5).
+    /// 0 / absent = unarmed.
+    #[serde(default)]
+    pub header_mmr_from_height: u64,
+    /// Stage 1 checkpoint epoch length in blocks. 0 / absent = 1200.
+    #[serde(default)]
+    pub checkpoint_epoch_len: u64,
 }
 
 fn default_qc_header_version() -> u32 {
@@ -84,6 +91,8 @@ pub fn load_bridge_cfg(keys_dir: &Path) -> LcBridgeCfg {
             vote_rounds_from_height: 0,
             vote_rounds_pause_from: 0,
             vote_rounds_resume_at: 0,
+            header_mmr_from_height: 0,
+            checkpoint_epoch_len: 0,
         })
 }
 
@@ -112,6 +121,8 @@ pub fn bridge_cfg_fingerprint(keys_dir: &Path) -> serde_json::Value {
         "vote_rounds_from_height": cfg.vote_rounds_from_height,
         "vote_rounds_pause_from": cfg.vote_rounds_pause_from,
         "vote_rounds_resume_at": cfg.vote_rounds_resume_at,
+        "header_mmr_from_height": cfg.header_mmr_from_height,
+        "checkpoint_epoch_len": cfg.checkpoint_epoch_len,
         "key_root": cfg.key_root,
     })
 }

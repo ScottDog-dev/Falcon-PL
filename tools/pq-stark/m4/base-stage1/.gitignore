@@ -3,3 +3,6 @@
 /out/
 /cache/
 /broadcast/
+/relayer-work/
+/proofs/relayer_epoch*.json
+__pycache__/

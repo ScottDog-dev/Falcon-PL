@@ -352,6 +352,7 @@ pub mod lc;
 pub mod falcon_qc;
 pub mod qc_header;
 pub mod header_mmr;
+pub mod v5_runtime;
 pub mod checkpoint;
 pub mod utc_header;
 pub mod health;
@@ -4195,6 +4196,10 @@ pub struct Node {
     pub header_mmr_from_height: u64,
     /// In-memory header MMR covering leaves 0..tip_height (size == tip_height + 1 after genesis).
     pub header_mmr: crate::header_mmr::Mmr<crate::header_mmr::MemStore>,
+    /// FM-37: checkpoint epoch length in blocks (0 = default 1200). Runtime.
+    pub checkpoint_epoch_len: u64,
+    /// FM-37: runtime-only v5 / checkpoint state.
+    pub v5: crate::v5_runtime::V5Runtime,
     /// v2.9.60: first ledger height that applies Gloas ETH LC rules. From
     /// [`network_eth_lc_gloas_from_height`]; runtime only (not snapshotted).
     pub eth_lc_gloas_from_height: u64,
@@ -4551,6 +4556,8 @@ impl Node {
             qc_start_height: 0,
             header_mmr_from_height: 0,
             header_mmr,
+            checkpoint_epoch_len: 0,
+            v5: Default::default(),
             eth_lc_gloas_from_height,
             eth_v3_from_height,
             bitvm2_m1_from_height,
@@ -4607,6 +4614,9 @@ impl Node {
             self.qc_header_version = cfg.qc_header_version;
         }
         self.qc_start_height = cfg.qc_start_height;
+        // FM-37: absent = 0 = v5 unarmed.
+        self.header_mmr_from_height = cfg.header_mmr_from_height;
+        self.checkpoint_epoch_len = cfg.checkpoint_epoch_len;
         self.bridge_cfg_startup = Some(fp);
     }
 
@@ -4642,6 +4652,9 @@ impl Node {
         if get_u(&f, "network_id") != Some(self.cfg.network_id as u64) {
             reasons.push("network_id_differs_from_node");
         }
+        if get_u(&f, "header_mmr_from_height").unwrap_or(0) != self.header_mmr_from_height {
+            reasons.push("file_header_mmr_from_height_differs_from_loaded");
+        }
         let file_vr = get_u(&f, "vote_rounds_from_height").unwrap_or(0);
         if file_vr != 0 && file_vr != self.cfg.vote_rounds_from_height {
             reasons.push("vote_rounds_differs_from_running");
@@ -4658,6 +4671,9 @@ impl Node {
         if let Some(o) = f.as_object_mut() {
             o.insert("loaded_qc_header_version".into(), self.qc_header_version.into());
             o.insert("loaded_qc_start_height".into(), self.qc_start_height.into());
+            o.insert("loaded_header_mmr_from_height".into(), self.header_mmr_from_height.into());
+            o.insert("checkpoint_epoch_len".into(), self.checkpoint_epoch_len().into());
+            o.insert("v5".into(), self.v5_status_json());
             o.insert("node_network_id".into(), self.cfg.network_id.into());
             o.insert(
                 "running_vote_rounds_from_height".into(),
@@ -6887,6 +6903,7 @@ impl Node {
         self.follow_self_pass_round = 0;
         self.tip_height = 0;
         self.tip_hash = sha256_hex(b"pl-genesis-v1");
+        self.reset_header_mmr_to_genesis();
         // Critical: rewind wall clock to genesis so sealed_at_ms advance during
         // replay re-runs epoch settle / unbond maturity identically to the
         // original pack path. Leaving now_ms in the future skips those steps
@@ -16358,6 +16375,7 @@ impl Node {
                 self.header_mmr.append(ledger.height, &h32);
             }
         }
+        self.v5_after_commit(ledger);
         if let Some(store) = &self.body_store {
             let _ = store.put(ledger);
         }
@@ -17873,6 +17891,22 @@ pub enum WireMsg {
     },
     Health {
         body: serde_json::Value,
+    },
+    /// FM-37: read-only Stage 1 checkpoint query. `epoch` omitted = latest.
+    CheckpointReq {
+        #[serde(default)]
+        epoch: Option<u64>,
+    },
+    Checkpoint {
+        body: serde_json::Value,
+    },
+    /// FM-37: gossiped Falcon-512 checkpoint-committee signature over the
+    /// checkpoint statement. Ignored unless checkpoints are active.
+    CheckpointSig {
+        epoch: u64,
+        digest: String,
+        validator_id: String,
+        signature: String,
     },
     SealNow,
     /// Operator solo recovery: pack + immediate commit (admin sock only).
