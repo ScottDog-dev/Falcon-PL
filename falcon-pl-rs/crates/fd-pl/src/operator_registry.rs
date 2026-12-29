@@ -177,7 +177,28 @@ pub struct OperatorRecord {
     pub capacity_sats: u64,
     #[serde(default)]
     pub capacity_height: u64,
+    /// Post-quantum Falcon-512 public key (hex) for operator admission/gossip authentication.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub falcon_pk_hex: String,
+    /// Previous BTC x-only key kept during the rotation grace window so in-flight graphs settle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub previous_btc_xonly_hex: String,
+    /// Epoch at which the operator last rotated keys (0 = never rotated).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub key_rotated_at_epoch: u64,
+    /// Number of completed key rotations.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_count: u64,
 }
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Minimum epochs between consecutive operator key rotations.
+pub const KEY_ROTATION_COOLDOWN_EPOCHS: u64 = 1;
+/// Epochs after a rotation during which the previous BTC key still settles in-flight graphs.
+pub const KEY_ROTATION_GRACE_EPOCHS: u64 = 2;
 
 /// One operator's presigned peg-out graph for one deposit, bound on the
 /// ledger by the operator's own account. Graph txids are fixed at presign
@@ -390,6 +411,10 @@ impl OperatorRegistry {
                 gossip_url: gossip_url.trim().to_string(),
                 capacity_sats,
                 capacity_height: height,
+                falcon_pk_hex: String::new(),
+                previous_btc_xonly_hex: String::new(),
+                key_rotated_at_epoch: 0,
+                rotation_count: 0,
             },
         );
         Ok(())
@@ -552,6 +577,84 @@ impl OperatorRegistry {
             .values()
             .find(|r| r.account != except && !r.reward_spk_hex.is_empty() && r.reward_spk_hex == h)
             .map(|r| r.account.clone())
+    }
+
+    /// Rotate an operator's long-lived BTC graph key, optional Falcon-512 PQ identity key,
+    /// and optional Disprove reward scriptPubKey. Keeps the previous BTC key active during
+    /// `KEY_ROTATION_GRACE_EPOCHS` so in-flight BitVM2 graphs can finish cleanly.
+    pub fn rotate_keys(
+        &mut self,
+        account: &str,
+        new_btc_xonly: &str,
+        new_falcon_pk_hex: &str,
+        new_reward_spk_hex: &str,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        let new_btc = new_btc_xonly.trim().to_ascii_lowercase();
+        let raw = hex::decode(&new_btc).map_err(|_| "rotate: bad new_btc_xonly hex".to_string())?;
+        if raw.len() != 32 {
+            return Err("rotate: new_btc_xonly must be 32 bytes".into());
+        }
+        let new_fpk = new_falcon_pk_hex.trim().to_ascii_lowercase();
+        if !new_fpk.is_empty() {
+            let fraw = hex::decode(&new_fpk).map_err(|_| "rotate: bad new_falcon_pk_hex".to_string())?;
+            if fraw.len() < 32 {
+                return Err("rotate: new_falcon_pk_hex too short".into());
+            }
+        }
+        let new_rspk = new_reward_spk_hex.trim().to_ascii_lowercase();
+        if !new_rspk.is_empty() {
+            hex::decode(&new_rspk).map_err(|_| "rotate: bad new_reward_spk_hex".to_string())?;
+        }
+        // Prevent hijacking another operator's current or grace-window key
+        for (acc, other) in &self.operators {
+            if acc != account
+                && (other.btc_xonly_hex == new_btc || other.previous_btc_xonly_hex == new_btc)
+            {
+                return Err("rotate: new_btc_xonly already registered to another operator".into());
+            }
+        }
+        let rec = self
+            .operators
+            .get_mut(account)
+            .ok_or_else(|| "rotate: unknown operator".to_string())?;
+        if !matches!(rec.status, OperatorStatus::Active) {
+            return Err("rotate: operator is not active".into());
+        }
+        if rec.btc_xonly_hex == new_btc {
+            return Err("rotate: new_btc_xonly must differ from current key".into());
+        }
+        if rec.rotation_count > 0
+            && current_epoch < rec.key_rotated_at_epoch.saturating_add(KEY_ROTATION_COOLDOWN_EPOCHS)
+        {
+            return Err("rotate: key rotation cooldown active".into());
+        }
+        rec.previous_btc_xonly_hex = rec.btc_xonly_hex.clone();
+        rec.btc_xonly_hex = new_btc;
+        if !new_fpk.is_empty() {
+            rec.falcon_pk_hex = new_fpk;
+        }
+        if !new_rspk.is_empty() {
+            rec.reward_spk_hex = new_rspk;
+        }
+        rec.key_rotated_at_epoch = current_epoch;
+        rec.rotation_count = rec.rotation_count.saturating_add(1);
+        Ok(())
+    }
+
+    /// True if `btc_xonly` is the operator's current key or its previous key still
+    /// within the `KEY_ROTATION_GRACE_EPOCHS` settlement window.
+    pub fn accepts_btc_key(&self, account: &str, btc_xonly: &str, current_epoch: u64) -> bool {
+        let want = btc_xonly.trim().to_ascii_lowercase();
+        let Some(rec) = self.operators.get(account) else {
+            return false;
+        };
+        if rec.btc_xonly_hex == want {
+            return true;
+        }
+        !rec.previous_btc_xonly_hex.is_empty()
+            && rec.previous_btc_xonly_hex == want
+            && current_epoch <= rec.key_rotated_at_epoch.saturating_add(KEY_ROTATION_GRACE_EPOCHS)
     }
 
     pub fn by_account(&self, account: &str) -> Option<&OperatorRecord> {

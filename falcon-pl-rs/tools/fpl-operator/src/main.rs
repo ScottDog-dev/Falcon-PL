@@ -18,6 +18,7 @@
 mod deposits;
 mod ledger;
 mod gossip;
+mod hygiene;
 mod payout;
 mod prover;
 

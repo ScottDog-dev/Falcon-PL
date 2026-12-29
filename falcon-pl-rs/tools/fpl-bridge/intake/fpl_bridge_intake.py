@@ -134,6 +134,21 @@ def save(r):
     os.replace(tmp, path(r["id"]))
 
 
+def deposit_address_already_used(address: str, depositor_pubkey: str = "", reqs=None) -> bool:
+    """Return True if this BTC4 deposit address or depositor pubkey was already used.
+
+    Single-use deposit addresses prevent long-exposure key reuse and UTXO confusion.
+    """
+    norm_addr = (address or "").strip().lower()
+    norm_pk = (depositor_pubkey or "").strip().lower()
+    for r in (all_reqs() if reqs is None else reqs):
+        if norm_addr and (r.get("address") or "").strip().lower() == norm_addr:
+            return True
+        if norm_pk and (r.get("depositor_pubkey") or "").strip().lower() == norm_pk:
+            return True
+    return False
+
+
 def all_reqs():
     return [load(f[:-5]) for f in sorted(os.listdir(STATE)) if re.fullmatch(r"[0-9a-f]{16}\.json", f)]
 
@@ -1169,7 +1184,10 @@ class H(BaseHTTPRequestHandler):
             out = run([EX + "/fpl_depositor_ext", "address", "--network", NET, "--depositor-pubkey", pk])
             if out.returncode:
                 return self.send(400, {"error": "bad pubkey"})
-            r = {"id": secrets.token_hex(8), "account": acct, "depositor_pubkey": pk, "address": out.stdout.strip(),
+            dep_addr = out.stdout.strip()
+            if deposit_address_already_used(dep_addr, pk):
+                return self.send(409, {"error": "deposit address reuse blocked: generate a fresh single-use depositor key"})
+            r = {"id": secrets.token_hex(8), "account": acct, "depositor_pubkey": pk, "address": dep_addr,
                  "state": "awaiting_funding", "created": int(time.time())}
             save(r); log("new req", r["id"], acct)
             v = public_view(r); v["send_sats_min"] = MIN_SATS + PEG_IN_FEE; v["send_sats_max"] = MAX_SATS + PEG_IN_FEE

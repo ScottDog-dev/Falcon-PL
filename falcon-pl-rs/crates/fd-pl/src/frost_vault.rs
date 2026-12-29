@@ -8,6 +8,15 @@
 //! Shamir `combine_secret` is sweep-only for the existing P2WPKH. New pool
 //! spends are P2TR key-path signed with this module.
 
+/// Frozen Testnet3 Shamir/FROST custody was permanently retired on 16 Oct 2026.
+pub const TESTNET3_SHAMIR_FROST_RETIRED: bool = true;
+
+/// Guard called by CLI and runtime entry points so frozen Testnet3 Shamir/FROST
+/// custody cannot be re-enabled by accident.
+pub fn assert_testnet3_custody_retired() -> Result<(), String> {
+    Err("frozen Testnet3 Shamir/FROST custody is permanently retired and cannot be re-enabled".into())
+}
+
 use crate::btc_tx::{
     assemble_segwit_tx, bip341_keypath_sighash, p2tr_spk, TxIn, TxOut, SIGHASH_DEFAULT,
 };

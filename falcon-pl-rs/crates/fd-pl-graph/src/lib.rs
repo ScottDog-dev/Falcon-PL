@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod ceremony;
 pub mod graph;
+pub mod migration;
+pub mod output_scheme;
 
 /// Provably-unspendable BIP341 NUMS internal key (from BIP341 "H").
 pub const NUMS_HEX: &str = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";

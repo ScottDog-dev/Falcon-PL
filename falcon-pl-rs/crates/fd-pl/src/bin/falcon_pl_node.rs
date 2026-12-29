@@ -3486,20 +3486,14 @@ async fn node_main(tokio_workers: usize) -> Result<()> {
     node.cfg.sanitize();
     node.prune_chain();
     node.prune_old_bodies();
-    // Public vault identity only (no shares). Shares stay in per-seat 600 files.
+    // Frozen Testnet3 Shamir/FROST custody is permanently retired (16 Oct 2026):
+    // never load legacy vault-frost-pub.json or vault-pub.json into live node state.
     {
         let keys = PathBuf::from(&args.keys_dir);
-        let frost = keys.join("vault-frost-pub.json");
-        let legacy = keys.join("vault-pub.json");
-        let loaded = if frost.exists() {
-            fd_pl::frost_vault::load_vault_pub(&keys).ok()
-        } else if legacy.exists() {
-            std::fs::read_to_string(&legacy)
-                .ok()
-                .and_then(|s| serde_json::from_str::<fd_pl::vault::VaultPub>(&s).ok())
-        } else {
-            None
-        };
+        if keys.join("vault-frost-pub.json").exists() || keys.join("vault-pub.json").exists() {
+            warn!("ignoring retired Testnet3 Shamir/FROST vault pubkey files in {}", keys.display());
+        }
+        let loaded: Option<fd_pl::vault::VaultPub> = None;
         if let Some(p) = loaded {
             if let Ok(r) = node.bridge.rail_mut(fd_pl::bridge::RAIL_BTC) {
                 r.local_vault_pub = Some(p.clone());

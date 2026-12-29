@@ -180,6 +180,7 @@ fn bridge_e2e_register_attest_finalize_disprove_slash_settle() {
     )
     .unwrap();
     let attest = Bitvm2AttestV2 {
+            proof_system: String::new(),
         note_id: note.clone(),
         claim_txid_hex: "cc".repeat(32),
         checkpoint_height: ckpt_h,
@@ -549,6 +550,7 @@ fn m1_attest_with_snarkjs_proof_and_imported_vk() {
     let public_be: Vec<Vec<u8>> = public_hex.iter().map(|h| hex::decode(h).unwrap()).collect();
     let digest = hex::encode(fd_pl_bitvm2::statement_digest(&hex::decode(&proof_hex).unwrap(), &public_be));
     let attest = |proof_hex: String| Bitvm2AttestV2 {
+            proof_system: String::new(),
         note_id: note.clone(),
         claim_txid_hex: "cc".repeat(32),
         checkpoint_height: 127,

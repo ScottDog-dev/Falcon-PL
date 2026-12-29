@@ -1386,6 +1386,15 @@ pub enum TxBody {
     /// BRIDGE: begin unbonding; bond stays slashable for the cooldown and is
     /// returned at the first epoch settle after it.
     OperatorUnbond,
+    /// Rotate an active operator's long-lived BTC graph key, optional PQ Falcon-512 key,
+    /// and optional Disprove reward scriptPubKey (with grace window for in-flight graphs).
+    OperatorRotateKeys {
+        new_btc_xonly: String,
+        #[serde(default)]
+        new_falcon_pk_hex: String,
+        #[serde(default)]
+        new_reward_spk_hex: String,
+    },
     /// BRIDGE: bind this operator's presigned graph for a deposit (immutable).
     OperatorGraphBind {
         /// peg-in confirm txid (graph `peg_in_confirm_txid`)
@@ -8699,6 +8708,10 @@ impl Node {
     }
 
     /// M1 attestation (see [`crate::bridge::RailState::attest_bitvm2_claim_v2`]).
+    pub fn btc_pq_attest_at(&self, h: u64) -> bool {
+        h >= crate::params_v2::btc_pq_attest_from_height(self.cfg.network_id)
+    }
+
     pub fn rail_bitvm2_attest_v2(
         &mut self,
         attest: &crate::bridge::Bitvm2AttestV2,
@@ -8709,10 +8722,11 @@ impl Node {
             return Err("Bitvm2AttestV2 before the M1 height".into());
         }
         let vk = self.bitvm2_vk.clone();
+        let pq_active = self.btc_pq_attest_at(h);
         let rail = self.bitvm2_rail_for_note(&attest.note_id);
         self.bridge
             .rail_mut(rail)?
-            .attest_bitvm2_claim_v2(attest, operator, &vk, h)
+            .attest_bitvm2_claim_v2_ex(attest, operator, &vk, h, pq_active)
     }
 
     /// Groth16 Disprove for a challenged BitVM2 claim. Returns true if proof is invalid.
@@ -9127,6 +9141,7 @@ impl Node {
             TxBody::OperatorRegister { .. }
                 | TxBody::OperatorHeartbeat { .. }
                 | TxBody::OperatorUnbond
+            | TxBody::OperatorRotateKeys { .. }
                 | TxBody::OperatorGraphBind { .. }
                 | TxBody::OperatorSlash { .. }
                 | TxBody::Btc4PegIn { .. }
@@ -14204,6 +14219,7 @@ impl Node {
             TxBody::OperatorRegister { .. }
             | TxBody::OperatorHeartbeat { .. }
             | TxBody::OperatorUnbond
+            | TxBody::OperatorRotateKeys { .. }
             | TxBody::OperatorGraphBind { .. }
             | TxBody::OperatorSlash { .. }
             | TxBody::Btc4PegIn { .. } => self.apply_operator_tx(tx)?,
@@ -18588,6 +18604,8 @@ mod bitvm2_m1_node_tests;
 mod bridge_operators_tests;
 #[cfg(test)]
 mod btc4_bridge_tests;
+#[cfg(test)]
+mod btc_pq_e2e_tests;
 #[cfg(test)]
 mod ring_restore_gate_tests;
 #[cfg(test)]

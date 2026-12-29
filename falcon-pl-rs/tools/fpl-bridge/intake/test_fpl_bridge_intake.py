@@ -126,3 +126,40 @@ class ReservedKickoffs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DepositAddressReuseTests(unittest.TestCase):
+    def test_blocks_btc4_deposit_address_reuse(self):
+        existing = [
+            {
+                "id": "1111111111111111",
+                "account": "fpl1alice",
+                "depositor_pubkey": "02" + "aa" * 32,
+                "address": "tb1qexampledepositaddress00000000000000001",
+                "state": "minted",
+            }
+        ]
+        # Exact same address -> blocked
+        self.assertTrue(
+            intake.deposit_address_already_used(
+                "tb1qexampledepositaddress00000000000000001", "02" + "bb" * 32, existing
+            )
+        )
+        # Uppercase Bech32 variant -> blocked
+        self.assertTrue(
+            intake.deposit_address_already_used(
+                "TB1QEXAMPLEDEPOSITADDRESS00000000000000001", "02" + "bb" * 32, existing
+            )
+        )
+        # Same depositor pubkey -> blocked
+        self.assertTrue(
+            intake.deposit_address_already_used(
+                "tb1qfreshaddress00000000000000000000000002", "02" + "aa" * 32, existing
+            )
+        )
+        # Fresh address + fresh pubkey -> allowed
+        self.assertFalse(
+            intake.deposit_address_already_used(
+                "tb1qfreshaddress00000000000000000000000002", "02" + "cc" * 32, existing
+            )
+        )

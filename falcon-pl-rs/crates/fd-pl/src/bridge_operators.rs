@@ -96,6 +96,19 @@ impl Node {
                     .set_capacity(&tx.account, *capacity_sats, h)
                     .map_err(|e| e.to_string())?;
             }
+            TxBody::OperatorRotateKeys {
+                new_btc_xonly,
+                new_falcon_pk_hex,
+                new_reward_spk_hex,
+            } => {
+                self.bridge.operators.rotate_keys(
+                    &tx.account,
+                    new_btc_xonly,
+                    new_falcon_pk_hex,
+                    new_reward_spk_hex,
+                    epoch,
+                )?;
+            }
             TxBody::OperatorUnbond => {
                 self.bridge
                     .operators
