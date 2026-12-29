@@ -2,11 +2,11 @@
 # Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 """FM-37 live Stage 1 relayer: Falcon checkpoint -> STARK proof -> CheckpointBridge.
 
-Each pass:
-  1. reads the bridge's latest checkpoint (epoch, finalized flag, submitted time)
-  2. finalizes it once the challenge window has passed
-  3. fetches the next epoch from a Falcon node (HTTP /checkpoint/<e> or the
-     read-only `checkpoint_req` RPC line) and checks the 4-of-6 signatures
+Each pass (pipelined):
+  1. reads bridge state (frozen flag, latest submitted checkpoint, oldest pending checkpoint)
+  2. finalizes any ready pending checkpoints via finalizeReady once their challenge window closes
+  3. without waiting for pending checkpoints to finalize, fetches the next epoch (latest + 1)
+     from a Falcon node (HTTP /checkpoint/<e> or `checkpoint_req` RPC) and checks 4-of-6 signatures
   4. writes the prover directory (header.json, committee/, sigs-*)
   5. runs fpl-stark-m3 (inner) and fpl-stark-wire2 (outer)
   6. registers new committee keys, then stageInner / stageAndVerify / submitCheckpoint
@@ -125,17 +125,32 @@ def falcon_pk_to_h_bytes(pk_hex: str) -> str:
 
 # ---------------------------------------------------------------- bridge reads
 
-def bridge_latest(rpc: str, bridge: str):
-    n = to_int(cast("call", bridge, "checkpointCount()(uint256)", rpc=rpc))
-    raw = cast("call", bridge, "checkpoint(uint256)((uint64,uint64,uint64,bytes32,bytes32,bytes32,uint64,bool,bool))", str(n - 1), rpc=rpc)
+def read_checkpoint(rpc: str, bridge: str, idx: int) -> dict:
+    raw = cast("call", bridge, "checkpoint(uint256)((uint64,uint64,uint64,bytes32,bytes32,bytes32,uint64,bool,bool))", str(idx), rpc=rpc)
     parts = [x.strip().split()[0] for x in raw.strip("()").split(",")]
     return {
-        "index": n - 1,
+        "index": idx,
         "epoch": int(parts[0]),
         "height": int(parts[1]),
         "submitted_at": int(parts[6]),
         "finalized": parts[7] == "true",
         "frozen": parts[8] == "true",
+    }
+
+
+def bridge_state(rpc: str, bridge: str) -> dict:
+    n = to_int(cast("call", bridge, "checkpointCount()(uint256)", rpc=rpc))
+    latest = read_checkpoint(rpc, bridge, n - 1)
+    frozen = cast("call", bridge, "frozen()(bool)", rpc=rpc).strip().lower() == "true"
+    fin_idx = to_int(cast("call", bridge, "latestFinalizedIndex()(uint256)", rpc=rpc))
+    next_pending = read_checkpoint(rpc, bridge, fin_idx + 1) if fin_idx + 1 < n else None
+    return {
+        "count": n,
+        "latest": latest,
+        "frozen": frozen or latest["frozen"],
+        "latest_finalized_index": fin_idx,
+        "pending_count": (n - 1) - fin_idx,
+        "next_pending": next_pending,
     }
 
 
@@ -267,25 +282,36 @@ def finalize_ready(args, latest: dict) -> bool:
 
 
 def one_pass(args, state: dict) -> bool:
-    """Returns True if something was done."""
-    latest = bridge_latest(args.rpc, args.bridge)
-    log(f"bridge latest epoch={latest['epoch']} finalized={latest['finalized']} frozen={latest['frozen']}")
-    if latest["frozen"]:
-        log("latest checkpoint is frozen; stopping for operator review")
+    """Returns True if something was done (finalized or submitted)."""
+    bs = bridge_state(args.rpc, args.bridge)
+    latest = bs["latest"]
+    next_pending = bs["next_pending"]
+    log(
+        f"bridge latest epoch={latest['epoch']} finalized={latest['finalized']} "
+        f"pending={bs['pending_count']} frozen={bs['frozen']}"
+    )
+    if bs["frozen"]:
+        log("bridge is frozen; stopping for operator review")
         return False
-    if not latest["finalized"]:
-        if finalize_ready(args, latest):
-            log(f"finalizing epoch {latest['epoch']}")
-            state.setdefault("txs", []).extend(forge_phase(args, "finalize", {"EPOCH": latest["epoch"]}))
-            return True
-        left = latest["submitted_at"] + window(args.rpc, args.bridge) - chain_time(args.rpc)
-        log(f"epoch {latest['epoch']} pending; challenge window closes in {max(left, 0)}s")
-        return False
+
+    did_work = False
+    if next_pending is not None:
+        win = window(args.rpc, args.bridge)
+        now_chain = chain_time(args.rpc)
+        if now_chain >= next_pending["submitted_at"] + win:
+            log(f"finalizing ready pending checkpoint(s) starting at epoch {next_pending['epoch']}")
+            state.setdefault("txs", []).extend(forge_phase(args, "finalize_ready", {"MAX_FINALIZE": 32}))
+            did_work = True
+        else:
+            left = next_pending["submitted_at"] + win - now_chain
+            log(f"oldest pending epoch {next_pending['epoch']} challenge window closes in {max(left, 0)}s")
+
+    # Pipelined submission: do not wait for earlier pending checkpoints to finalize.
     nxt = latest["epoch"] + 1
     cp = fetch_checkpoint(args.node, nxt)
     if not cp.get("found"):
         log(f"epoch {nxt} not available on the Falcon node yet (latest there: {cp.get('latest_epoch')})")
-        return False
+        return did_work
     if int(cp["epoch"]) != nxt:
         raise RuntimeError(f"node returned epoch {cp['epoch']} for requested {nxt}")
     if not cp.get("threshold_met"):
@@ -341,8 +367,9 @@ def main() -> int:
     state: dict = {"dry_run": args.dry_run, "txs": []}
     rc = 0
     while True:
+        did_work = False
         try:
-            one_pass(args, state)
+            did_work = one_pass(args, state)
         except Exception as e:  # keep the loop alive; report
             log(f"error: {e}")
             rc = 1
@@ -350,6 +377,10 @@ def main() -> int:
                 break
         if args.once:
             break
+        if did_work:
+            # Catch up back-to-back without sleeping when more epochs or finalizations are ready.
+            time.sleep(2)
+            continue
         time.sleep(max(args.interval, 5))
     if args.summary:
         Path(args.summary).write_text(json.dumps(state, indent=1))

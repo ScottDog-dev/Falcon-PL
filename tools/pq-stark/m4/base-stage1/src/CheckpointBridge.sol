@@ -1,18 +1,24 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-All-Rights-Reserved
 pragma solidity ^0.8.25;
 
 import {ICheckpointVerifier} from "./ICheckpointVerifier.sol";
 import {MmrVerify} from "./MmrVerify.sol";
 
-/// Stage 1 Falcon -> Base daily checkpoint bridge.
-/// - Accepts daily checkpoints verified through ICheckpointVerifier (Stage 1: StarkW2CheckpointAdapter
+/// Stage 1 Falcon -> Base optimistic checkpoint bridge (pipelined).
+/// - Accepts sequential epoch checkpoints verified through ICheckpointVerifier (Stage 1: StarkW2CheckpointAdapter
 ///   wrapping the real 2-tx Falcon STARK verifier; Stage 2: swap ONLY the ICheckpointVerifier contract
 ///   to the recursive Plonky3 verifier without changing CheckpointBridge storage or proveWithdrawal).
-/// - Enforces a 6-hour challenge window with TWO real, zero-trust cryptographic challenge paths:
-///     1. challengeEquivocation: proves the active checkpoint committee signed a conflicting header/checkpoint.
-///     2. challengeInvalidMmr: proves via two valid SHA-256 MMR inclusion proofs that the pending checkpoint's
-///        headerMmrRoot rewrote a historical leaf committed by the last finalized checkpoint's headerMmrRoot.
-/// - Unlocks historical withdrawals via MmrVerify once a checkpoint is finalized and not frozen.
+/// - Pipelining: epoch e+1 may be submitted while epoch e is still in its challenge window, chained to
+///   epoch e's proven nextCommitteeRoot. Finalization remains strictly in epoch order after each checkpoint's
+///   challenge window closes, so throughput matches Falcon (~1 epoch/hour) while keeping the full 6-hour
+///   challenge window on every checkpoint.
+/// - Enforces two real, zero-trust cryptographic challenge paths:
+///     1. challengeEquivocation: proves the checkpoint's signing committee (prev.nextCommitteeRoot) signed
+///        a conflicting header/checkpoint.
+///     2. challengeInvalidMmr: proves via two valid SHA-256 MMR inclusion proofs that a pending checkpoint's
+///        headerMmrRoot rewrote a historical leaf committed by its predecessor's headerMmrRoot.
+///   Any proven fraud freezes the bridge globally, blocking all further submissions and finalizations.
+/// - Unlocks historical withdrawals via MmrVerify against any finalized, unfrozen checkpoint covering the height.
 contract CheckpointBridge {
     uint8 public constant REASON_EQUIVOCATION = 1;
     uint8 public constant REASON_INVALID_MMR = 2;
@@ -42,6 +48,8 @@ contract CheckpointBridge {
     }
 
     bytes32 public checkpointCommitteeRoot;
+    bool public frozen;
+    uint256 public latestFinalizedIndex;
     Checkpoint[] internal _cps; // index 0 = genesis checkpoint (finalized)
     mapping(uint64 => uint256) public indexOfEpoch; // epoch -> index + 1
     mapping(bytes32 => bool) public withdrawn;
@@ -101,6 +109,7 @@ contract CheckpointBridge {
             })
         );
         indexOfEpoch[initialEpoch] = 1;
+        latestFinalizedIndex = 0;
     }
 
     /// Epoch of the genesis checkpoint stored at index 0. The first submitted checkpoint must be this + 1.
@@ -116,11 +125,20 @@ contract CheckpointBridge {
         return _cps[i];
     }
 
+    function pendingCount() external view returns (uint256) {
+        return _cps.length - 1 - latestFinalizedIndex;
+    }
+
+    /// Next pending epoch waiting to finalize, or 0 if no checkpoints are pending.
+    function nextFinalizableEpoch() external view returns (uint64) {
+        if (latestFinalizedIndex + 1 >= _cps.length) return 0;
+        return _cps[latestFinalizedIndex + 1].epoch;
+    }
+
     function latestFinalized() public view returns (Checkpoint memory) {
-        for (uint256 i = _cps.length; i > 0; i--) {
-            if (_cps[i - 1].finalized && !_cps[i - 1].frozen) return _cps[i - 1];
-        }
-        revert("none");
+        Checkpoint memory c = _cps[latestFinalizedIndex];
+        require(c.finalized && !c.frozen, "none");
+        return c;
     }
 
     function digestOf(Checkpoint memory c) public pure returns (bytes32) {
@@ -137,7 +155,9 @@ contract CheckpointBridge {
         );
     }
 
-    /// Submit a daily checkpoint backed by a real ICheckpointVerifier proof.
+    /// Submit a checkpoint backed by a real ICheckpointVerifier proof.
+    /// May be pipelined while the previous checkpoint is still in its challenge window; the proof must
+    /// verify against the previous checkpoint's proven nextCommitteeRoot.
     function submitCheckpoint(
         uint64 epoch,
         uint64 height,
@@ -147,10 +167,10 @@ contract CheckpointBridge {
         bytes32 nextCommitteeRoot,
         bytes calldata proofData
     ) external {
+        require(!frozen, "frozen");
         require(indexOfEpoch[epoch] == 0, "epoch exists");
         Checkpoint storage last = _cps[_cps.length - 1];
         require(!last.frozen, "frozen");
-        require(last.finalized, "previous pending");
         require(epoch == last.epoch + 1, "epoch order");
         require(height > last.height, "height order");
         require(mmrSize > last.mmrSize, "mmr size order");
@@ -163,7 +183,7 @@ contract CheckpointBridge {
             ledgerHash,
             headerMmrRoot,
             nextCommitteeRoot,
-            checkpointCommitteeRoot,
+            last.nextCommitteeRoot,
             proofData
         );
         require(ok, "proof failed");
@@ -193,24 +213,49 @@ contract CheckpointBridge {
         );
     }
 
-    function finalizeCheckpoint(uint64 epoch) external {
-        uint256 idx = indexOfEpoch[epoch];
-        require(idx != 0, "unknown");
-        Checkpoint storage c = _cps[idx - 1];
-        require(!c.finalized && !c.frozen, "state");
-        require(block.timestamp >= uint256(c.submittedAt) + challengeWindow, "window open");
-
+    function _finalizeAt(uint256 arrayIdx) internal {
+        Checkpoint storage c = _cps[arrayIdx];
         c.finalized = true;
+        latestFinalizedIndex = arrayIdx;
         bytes32 old = checkpointCommitteeRoot;
         if (c.nextCommitteeRoot != old) {
             checkpointCommitteeRoot = c.nextCommitteeRoot;
             emit CheckpointCommitteeRotated(old, c.nextCommitteeRoot);
         }
-        emit CheckpointFinalized(epoch, c.height, c.headerMmrRoot);
+        emit CheckpointFinalized(c.epoch, c.height, c.headerMmrRoot);
     }
 
-    /// Challenge 1 (Equivocation): proves via ICheckpointVerifier that the active checkpoint committee
-    /// validly signed a conflicting header/checkpoint during this epoch.
+    function finalizeCheckpoint(uint64 epoch) external {
+        uint256 idx = indexOfEpoch[epoch];
+        require(idx >= 2, "unknown");
+        Checkpoint storage c = _cps[idx - 1];
+        require(!c.finalized && !c.frozen, "state");
+        require(!frozen, "frozen");
+        Checkpoint storage prev = _cps[idx - 2];
+        require(prev.finalized && !prev.frozen, "previous pending");
+        require(block.timestamp >= uint256(c.submittedAt) + challengeWindow, "window open");
+
+        _finalizeAt(idx - 1);
+    }
+
+    /// Finalize up to maxCount consecutive pending checkpoints whose challenge window has elapsed.
+    /// Pass maxCount == 0 to finalize all currently ready pending checkpoints.
+    function finalizeReady(uint256 maxCount) external returns (uint256 count) {
+        require(!frozen, "frozen");
+        uint256 limit = maxCount == 0 ? type(uint256).max : maxCount;
+        while (count < limit && latestFinalizedIndex + 1 < _cps.length) {
+            uint256 nextIdx = latestFinalizedIndex + 1;
+            Checkpoint storage c = _cps[nextIdx];
+            if (c.frozen || block.timestamp < uint256(c.submittedAt) + challengeWindow) {
+                break;
+            }
+            _finalizeAt(nextIdx);
+            count++;
+        }
+    }
+
+    /// Challenge 1 (Equivocation): proves via ICheckpointVerifier that the checkpoint's signing committee
+    /// (prev.nextCommitteeRoot) validly signed a conflicting header/checkpoint during this epoch.
     function challengeEquivocation(uint64 epoch, bytes calldata conflictingProofData) external {
         uint256 idx = indexOfEpoch[epoch];
         require(idx >= 2, "unknown");
@@ -219,8 +264,9 @@ contract CheckpointBridge {
         require(!c.finalized && !c.frozen, "not challengeable");
         require(block.timestamp < uint256(c.submittedAt) + challengeWindow, "window closed");
 
+        bytes32 signingCommittee = prev.nextCommitteeRoot;
         (bool ok, uint64 conflictHeight, bytes32 conflictHash) =
-            verifier.verifyEquivocation(checkpointCommitteeRoot, conflictingProofData);
+            verifier.verifyEquivocation(signingCommittee, conflictingProofData);
         require(ok, "conflict not proven");
         require(conflictHeight > prev.height, "stale height");
         // The STARK statement hash is the checkpoint digest (falcon-checkpoint:v1 over epoch, height, mmrSize,
@@ -228,12 +274,13 @@ contract CheckpointBridge {
         require(conflictHash != bytes32(0) && conflictHash != digestOf(c), "not conflicting");
 
         c.frozen = true;
+        frozen = true;
         emit CheckpointFrozen(epoch, REASON_EQUIVOCATION, msg.sender, conflictHash);
-        emit SlashableEquivocation(epoch, checkpointCommitteeRoot, c.height, c.ledgerHash, conflictHeight, conflictHash);
+        emit SlashableEquivocation(epoch, signingCommittee, c.height, c.ledgerHash, conflictHeight, conflictHash);
     }
 
     /// Challenge 2 (Invalid MMR / History Rewrite): zero-trust cryptographic fraud proof.
-    /// Proves that some historical leaf index < prev.mmrSize opens to one ledgerHash in the last finalized
+    /// Proves that some historical leaf index < prev.mmrSize opens to one ledgerHash in the predecessor
     /// checkpoint's headerMmrRoot and to a DIFFERENT ledgerHash in the pending checkpoint's headerMmrRoot.
     function challengeInvalidMmr(
         uint64 epoch,
@@ -278,6 +325,7 @@ contract CheckpointBridge {
         );
 
         c.frozen = true;
+        frozen = true;
         emit CheckpointFrozen(epoch, REASON_INVALID_MMR, msg.sender, pendingOpening.ledgerHash);
         emit MmrFraudProven(epoch, index, prevOpening.ledgerHash, pendingOpening.ledgerHash);
     }

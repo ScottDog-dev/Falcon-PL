@@ -1344,6 +1344,42 @@ impl Node {
         })
     }
 
+
+    /// Read-only lookup of a 20-byte Base deposit dest20 (sha256(lowercase account)[:20])
+    /// against live on-chain Falcon ledger accounts so the Base auto-mint watcher can credit
+    /// any active user account (not just genesis or name-reservations.json).
+    pub fn resolve_dest20(&self, dest20_hex: &str) -> serde_json::Value {
+        let norm = dest20_hex
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_ascii_lowercase();
+        if norm.len() != 40 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return serde_json::json!({
+                "found": false,
+                "error": "dest20 must be 40 hex chars",
+            });
+        }
+        let Ok(raw) = hex::decode(&norm) else {
+            return serde_json::json!({"found": false, "error": "invalid hex"});
+        };
+        let mut want = [0u8; 20];
+        want.copy_from_slice(&raw);
+        for name in self.state.accounts.keys() {
+            if crate::btc_spv::dest_id20(name) == want {
+                return serde_json::json!({
+                    "found": true,
+                    "account": name,
+                    "dest20": format!("0x{norm}"),
+                });
+            }
+        }
+        serde_json::json!({
+            "found": false,
+            "dest20": format!("0x{norm}"),
+        })
+    }
+
     pub fn v5_status_json(&self) -> serde_json::Value {
         serde_json::json!({
             "header_mmr_from_height": self.header_mmr_from_height,
@@ -2294,5 +2330,23 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_dest20_finds_active_non_genesis_accounts() {
+        let mut net = boot(CryptoScheme::HmacDev, 4);
+        let node = net.nodes.get_mut("v1").unwrap();
+        node.state.accounts.insert("scottdog".to_string(), crate::AccountState::default());
+        let d20 = hex::encode(crate::btc_spv::dest_id20("scottdog"));
+
+        let hit = node.resolve_dest20(&format!("0x{}", d20.to_uppercase()));
+        assert_eq!(hit["found"], serde_json::json!(true));
+        assert_eq!(hit["account"], serde_json::json!("scottdog"));
+
+        let miss = node.resolve_dest20("0x0000000000000000000000000000000000000000");
+        assert_eq!(miss["found"], serde_json::json!(false));
+
+        let bad = node.resolve_dest20("not-hex");
+        assert_eq!(bad["found"], serde_json::json!(false));
     }
 }

@@ -535,4 +535,69 @@ contract FalconBaseVaultTest is Test {
         _claimFromJson(raw, ".ethRefund", 1);
         assertEq(alice.balance - aliceEthBefore, 0.25 ether);
     }
+
+    function test_WithdrawAgainstLaterFinalizedPipelinedCheckpoint() public {
+        vm.prank(alice);
+        vault.depositEth{value: 2 ether}(DEST20);
+
+        bytes32 note = keccak256("wd-later-cp");
+        bytes32 leaf = vault.withdrawalLeaf(note, bob, 0.5 ether, false);
+
+        // Build a 4-leaf domain-separated SHA-256 MMR (matching MmrVerify.sol):
+        // leaf 0 = genesis, leaf 1 = our withdrawal header, leaves 2..3 = later epoch headers.
+        header = FalconBaseVault.HeaderOpening({
+            innerHash: keccak256("inner-later"),
+            nextCommitteeRoot: keccak256("next-later"),
+            claimRoot: leaf,
+            headerMmrRoot: keccak256("prev-mmr-later")
+        });
+        bytes32 wdLedgerHash = vault.v5LedgerHash(header);
+        bytes32 l0 = sha256(abi.encodePacked(bytes1(0x00), uint64(0), keccak256("leaf0")));
+        bytes32 l1 = sha256(abi.encodePacked(bytes1(0x00), uint64(1), wdLedgerHash));
+        bytes32 l2 = sha256(abi.encodePacked(bytes1(0x00), uint64(2), keccak256("leaf2")));
+        bytes32 l3 = sha256(abi.encodePacked(bytes1(0x00), uint64(3), keccak256("leaf3")));
+
+        // Epoch 1 (mmrSize = 2): single peak = node(l0, l1)
+        bytes32 peak01 = sha256(abi.encodePacked(bytes1(0x01), l0, l1));
+        bytes32 cp1MmrRoot = sha256(abi.encodePacked(bytes1(0x02), peak01, sha256(abi.encodePacked(bytes1(0x02), uint64(2)))));
+        // Epoch 2 (mmrSize = 4): single peak = node(peak01, node(l2, l3))
+        bytes32 peak23 = sha256(abi.encodePacked(bytes1(0x01), l2, l3));
+        bytes32 peak03 = sha256(abi.encodePacked(bytes1(0x01), peak01, peak23));
+        bytes32 cp2MmrRoot = sha256(abi.encodePacked(bytes1(0x02), peak03, sha256(abi.encodePacked(bytes1(0x02), uint64(4)))));
+
+        // Pipeline BOTH epoch 1 and epoch 2 while both are pending!
+        bridge.submitCheckpoint(
+            GENESIS_EPOCH + 1, 200, 2, wdLedgerHash, cp1MmrRoot, keccak256("com-1"), abi.encode("p1")
+        );
+        bridge.submitCheckpoint(
+            GENESIS_EPOCH + 2, 300, 4, keccak256("leaf3"), cp2MmrRoot, keccak256("com-2"), abi.encode("p2")
+        );
+        assertEq(bridge.pendingCount(), 2);
+
+        // MMR proof for leaf index 1 against checkpoint 2 (cpIndex = 2, mmrSize = 4)
+        bytes32[] memory sibs = new bytes32[](2);
+        sibs[0] = l0;
+        sibs[1] = peak23;
+        bytes memory isRight = hex"0100"; // level 0: l1 is right of l0; level 1: peak01 is left of peak23
+        FalconBaseVault.MmrProof memory mpLater = FalconBaseVault.MmrProof({
+            cpIndex: 2,
+            index: 1,
+            siblings: sibs,
+            isRight: isRight,
+            peakIndex: 0,
+            otherPeaks: new bytes32[](0)
+        });
+
+        // Reverts while checkpoint 2 is still pending
+        vm.expectRevert(bytes("not finalized"));
+        vault.claimWithdrawal(note, bob, 0.5 ether, false, header, mpLater, 1, 0, new bytes32[](0));
+
+        // Finalize both pipelined checkpoints in one call, then claim against checkpoint 2!
+        vm.warp(block.timestamp + 6 hours);
+        assertEq(bridge.finalizeReady(0), 2);
+
+        vault.claimWithdrawal(note, bob, 0.5 ether, false, header, mpLater, 1, 0, new bytes32[](0));
+        assertEq(bob.balance, 0.5 ether);
+        assertTrue(vault.paid(note));
+    }
 }

@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
+# Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
 """Base Sepolia (chain 84532) FalconBaseVault Deposit watcher -> Falcon BaseDeposit.
 
 Scans FalconBaseVault Deposit(bytes32,address,bytes20,address,uint256,uint64)
 logs on Base Sepolia (never touches Ethereum Sepolia v3 settlement) and submits
 TxBody::BaseDeposit via `falcon-pl-ctl submit-base-deposit`.
 
+- Resolves dest20 -> Falcon account from:
+    1. genesis accounts
+    2. run/name-reservations.json (list of {"name": ...} objects, list of strings, or dict)
+    3. run/eth-mint-jobs.json (accounts / prior wallet jobs, if present)
+    4. local Falcon node read-only HTTP GET /resolve-dest20/<hex> (any active on-chain account)
 - Known dest20 inside the 3-day expiry window -> submitted with `--credit-to`.
+- Unresolved dest20 inside the 3-day window -> persisted in state["pending"] and retried
+  on every poll loop (never dropped when last_block advances).
 - Deposit older than 3 days (259,200s) -> submitted with empty `--credit-to`
   so Falcon commits a `base-wd-v1|` refund leaf for `sha256("refund|" || depositId)`.
 - PoolFunded events are ignored (never minted).
@@ -25,6 +33,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -36,11 +45,13 @@ DEPOSIT_EXPIRY_SECS = 3 * 86_400
 ROOT = Path(os.environ.get("PL_ROOT", str(Path.home() / "falcon-pl-public-testnet-2300")))
 CTL = Path(os.environ.get("FPL_CTL", str(ROOT / "bin/falcon-pl-ctl")))
 RPC = os.environ.get("FPL_RPC", "127.0.0.1:19301")
+CHECKPOINT_HTTP = os.environ.get("FPL_CHECKPOINT_HTTP", "http://127.0.0.1:19490")
 KEYS = os.environ.get("FPL_KEYS", str(ROOT / "keys"))
 WATCHER = os.environ.get("FPL_BASE_WATCHER_ACCOUNT", "watcher-eth").strip() or "watcher-eth"
 SCHEME = os.environ.get("FPL_SCHEME", "falcon-512")
 NETWORK_ID = os.environ.get("FPL_NETWORK_ID", "2300")
 NAME_STORE = Path(os.environ.get("FALCON_PL_NAME_STORE", str(ROOT / "run/name-reservations.json")))
+ETH_MINT_JOBS = Path(os.environ.get("MINT_JOBS", str(ROOT / "run/eth-mint-jobs.json")))
 STATE_FILE = Path(os.environ.get("BASE_MINT_STATE", str(ROOT / "run/base-mint-state.json")))
 POLL_SEC = int(os.environ.get("BASE_POLL_SEC", "8"))
 LOG_CHUNK = int(os.environ.get("BASE_LOG_CHUNK", "2000"))
@@ -66,24 +77,83 @@ def rpc_call(url: str, method: str, params: list) -> object:
     return data["result"]
 
 
-def load_name_map(extra_accounts: list[str] | None = None) -> dict[str, str]:
+def _add_name(mapping: dict[str, str], raw_name: object) -> None:
+    if not isinstance(raw_name, str):
+        return
+    name = raw_name.strip().lower()
+    if ACCT_RE.match(name):
+        mapping[dest20_hex(name)] = name
+
+
+def load_name_map(
+    extra_accounts: list[str] | None = None,
+    name_store: Path | None = None,
+    eth_jobs_path: Path | None = None,
+) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for acct in GENESIS_ACCOUNTS:
-        mapping[dest20_hex(acct)] = acct
+        _add_name(mapping, acct)
     if extra_accounts:
         for acct in extra_accounts:
-            if ACCT_RE.match(acct.strip()):
-                mapping[dest20_hex(acct)] = acct.strip()
-    if NAME_STORE.exists():
+            _add_name(mapping, acct)
+
+    ns = name_store if name_store is not None else NAME_STORE
+    if ns.exists():
         try:
-            raw = json.loads(NAME_STORE.read_text(encoding="utf-8"))
-            names = raw.keys() if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-            for n in names:
-                if isinstance(n, str) and ACCT_RE.match(n.strip()):
-                    mapping[dest20_hex(n)] = n.strip()
+            raw = json.loads(ns.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in raw.keys():
+                    _add_name(mapping, k)
+            elif isinstance(raw, list):
+                for entry in raw:
+                    if isinstance(entry, str):
+                        _add_name(mapping, entry)
+                    elif isinstance(entry, dict):
+                        _add_name(mapping, entry.get("name"))
         except Exception:
             pass
+
+    ej = eth_jobs_path if eth_jobs_path is not None else ETH_MINT_JOBS
+    if ej.exists():
+        try:
+            raw = json.loads(ej.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for acct in (raw.get("accounts") or {}).values():
+                    _add_name(mapping, acct)
+                for job in (raw.get("jobs") or {}).values():
+                    if isinstance(job, dict):
+                        _add_name(mapping, job.get("account"))
+        except Exception:
+            pass
+
     return mapping
+
+
+def resolve_dest20_via_node(dest20_raw: str, checkpoint_http: str) -> str:
+    if not checkpoint_http:
+        return ""
+    url = checkpoint_http.rstrip("/") + f"/resolve-dest20/{dest20_raw.lower().removeprefix('0x')}"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("found"):
+            acct = str(data.get("account") or "").strip().lower()
+            if ACCT_RE.match(acct) and dest20_hex(acct) == dest20_raw.lower().removeprefix("0x"):
+                return acct
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return ""
+    return ""
+
+
+def resolve_credit_to(dest20_raw: str, names: dict[str, str], checkpoint_http: str) -> str:
+    key = dest20_raw.lower().removeprefix("0x")
+    hit = names.get(key, "")
+    if hit:
+        return hit
+    node_hit = resolve_dest20_via_node(key, checkpoint_http)
+    if node_hit:
+        names[key] = node_hit
+    return node_hit
 
 
 def parse_deposit_log(lg: dict, usdc_addr: str) -> dict | None:
@@ -155,10 +225,15 @@ def submit_base_deposit(dep: dict, credit_to: str, dry_run: bool = False) -> tup
 def load_state() -> dict:
     if STATE_FILE.exists():
         try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                st.setdefault("last_block", 0)
+                st.setdefault("done", {})
+                st.setdefault("pending", {})
+                return st
         except Exception:
             pass
-    return {"last_block": 0, "done": {}}
+    return {"last_block": 0, "done": {}, "pending": {}}
 
 
 def save_state(st: dict) -> None:
@@ -174,11 +249,54 @@ def verify_chain_id(rpc_url: str) -> None:
         raise RuntimeError(f"Refusing chain_id={cid}: expected Base Sepolia ({BASE_SEPOLIA_CHAIN_ID})")
 
 
+def process_deposit(
+    dep: dict,
+    st: dict,
+    names: dict[str, str],
+    now: int,
+    checkpoint_http: str,
+    dry_run: bool = False,
+) -> bool:
+    """Attempt to resolve and submit one deposit. Returns True if state changed."""
+    dep_id = dep["deposit_id"]
+    if dep_id in st["done"]:
+        st["pending"].pop(dep_id, None)
+        return False
+
+    credit_to = resolve_credit_to(dep["dest20_raw"], names, checkpoint_http)
+    if not credit_to and now <= dep["timestamp"] + DEPOSIT_EXPIRY_SECS:
+        if dep_id not in st["pending"]:
+            print(
+                f"[base-mint] id={dep_id[:12]} asset={dep['asset']} amt={dep['amount']} "
+                f"dest20={dep['dest20']} queued pending (unknown account; retries until resolved or 3d refund)",
+                flush=True,
+            )
+            st["pending"][dep_id] = dep
+            return True
+        return False
+
+    ok, msg = submit_base_deposit(dep, credit_to, dry_run=dry_run)
+    print(
+        f"[base-mint] id={dep_id[:12]} asset={dep['asset']} amt={dep['amount']} "
+        f"to={credit_to or 'REFUND'} ok={ok} {msg}",
+        flush=True,
+    )
+    if ok and not dry_run:
+        st["done"][dep_id] = {"asset": dep["asset"], "amount": dep["amount"], "credit_to": credit_to}
+        st["pending"].pop(dep_id, None)
+        return True
+    if not ok and not dry_run and dep_id not in st["pending"]:
+        st["pending"][dep_id] = dep
+        return True
+    return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Base Sepolia FalconBaseVault deposit watcher")
     ap.add_argument("--rpc", default=os.environ.get("BASE_SEPOLIA_RPC", "https://sepolia.base.org"))
     ap.add_argument("--vault", default=os.environ.get("BASE_VAULT_ADDR", ""))
     ap.add_argument("--usdc", default=os.environ.get("BASE_USDC_ADDR", ""))
+    ap.add_argument("--checkpoint-http", default=CHECKPOINT_HTTP, help="Local Falcon node HTTP base for /resolve-dest20")
     ap.add_argument("--daemon", action="store_true")
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--txid", default="")
@@ -210,7 +328,7 @@ def main() -> int:
             if not dep:
                 continue
             matched += 1
-            credit_to = names.get(dep["dest20_raw"], "")
+            credit_to = resolve_credit_to(dep["dest20_raw"], names, args.checkpoint_http)
             if not credit_to and now <= dep["timestamp"] + DEPOSIT_EXPIRY_SECS:
                 print(f"Deposit {dep['deposit_id']}: dest20 {dep['dest20']} unknown and not expired", file=sys.stderr)
                 continue
@@ -233,6 +351,15 @@ def main() -> int:
             start = max(1, safe - LOG_CHUNK)
         names = load_name_map(extra)
         now = int(time.time())
+
+        # Retry any previously unresolved or failed deposits first
+        dirty = False
+        for dep in list((st.get("pending") or {}).values()):
+            if process_deposit(dep, st, names, now, args.checkpoint_http, dry_run=args.dry_run):
+                dirty = True
+        if dirty and not args.dry_run:
+            save_state(st)
+
         while start <= safe:
             end = min(safe, start + LOG_CHUNK - 1)
             logs = rpc_call(
@@ -242,15 +369,9 @@ def main() -> int:
             )
             for lg in (logs or []):
                 dep = parse_deposit_log(lg, args.usdc)
-                if not dep or dep["deposit_id"] in st["done"]:
+                if not dep:
                     continue
-                credit_to = names.get(dep["dest20_raw"], "")
-                if not credit_to and now <= dep["timestamp"] + DEPOSIT_EXPIRY_SECS:
-                    continue
-                ok, msg = submit_base_deposit(dep, credit_to, dry_run=args.dry_run)
-                print(f"[base-mint] id={dep['deposit_id'][:12]} asset={dep['asset']} amt={dep['amount']} to={credit_to or 'REFUND'} ok={ok} {msg}", flush=True)
-                if ok and not args.dry_run:
-                    st["done"][dep["deposit_id"]] = {"asset": dep["asset"], "amount": dep["amount"], "credit_to": credit_to}
+                process_deposit(dep, st, names, now, args.checkpoint_http, dry_run=args.dry_run)
             st["last_block"] = end
             if not args.dry_run:
                 save_state(st)
