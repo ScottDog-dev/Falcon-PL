@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-All-Rights-Reserved
 pragma solidity ^0.8.25;
 
 import {Script, console} from "forge-std/Script.sol";
@@ -9,16 +9,18 @@ import {CheckpointBridge} from "../src/CheckpointBridge.sol";
 import {LoaderW2} from "../test/LoaderW2.sol";
 
 /// FM-37 live relayer phases, driven by relayer/falcon_base_relayer.py.
-/// PHASE = register | epoch | finalize.
+/// PHASE = register | epoch | finalize | finalize_ready.
 /// Env: PROOF (proof JSON path under proofs/), ADAPTER, STARK, BATCH, BRIDGE,
-/// KEYS (comma-separated Falcon public keys hex for register),
-/// EPOCH, HEIGHT, MMR_SIZE, LEDGER_HASH, MMR_ROOT, NEXT_ROOT, INNER, SEAL_NEXT, CLAIM.
+/// KEYS (semicolon-separated Falcon public keys hex for register),
+/// EPOCH, HEIGHT, MMR_SIZE, LEDGER_HASH, MMR_ROOT, NEXT_ROOT, INNER, SEAL_NEXT, CLAIM,
+/// MAX_FINALIZE (optional cap for finalize_ready; default 32).
 contract LiveRelayer is Script, LoaderW2 {
     function run() external {
         string memory phase = vm.envString("PHASE");
         if (keccak256(bytes(phase)) == keccak256("register")) return _register();
         if (keccak256(bytes(phase)) == keccak256("epoch")) return _epoch();
         if (keccak256(bytes(phase)) == keccak256("finalize")) return _finalize();
+        if (keccak256(bytes(phase)) == keccak256("finalize_ready")) return _finalizeReady();
         revert("phase");
     }
 
@@ -72,6 +74,14 @@ contract LiveRelayer is Script, LoaderW2 {
         CheckpointBridge bridge = CheckpointBridge(vm.envAddress("BRIDGE"));
         vm.startBroadcast();
         bridge.finalizeCheckpoint(uint64(vm.envUint("EPOCH")));
+        vm.stopBroadcast();
+    }
+
+    function _finalizeReady() internal {
+        CheckpointBridge bridge = CheckpointBridge(vm.envAddress("BRIDGE"));
+        uint256 maxFinalize = vm.envOr("MAX_FINALIZE", uint256(32));
+        vm.startBroadcast();
+        bridge.finalizeReady(maxFinalize);
         vm.stopBroadcast();
     }
 }

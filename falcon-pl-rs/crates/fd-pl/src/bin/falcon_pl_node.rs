@@ -10953,6 +10953,8 @@ async fn checkpoint_http_serve(shared: Arc<Shared>, listen: String) {
                     Ok(e) => (200, shared.node.lock().checkpoint_query(Some(e))),
                     Err(_) => (400, serde_json::json!({"error": "epoch must be an integer"})),
                 }
+            } else if let Some(rest) = path.strip_prefix("/resolve-dest20/") {
+                (200, shared.node.lock().resolve_dest20(rest))
             } else if path == "/base-claims" {
                 let acct = qparam("account");
                 (200, shared.node.lock().base_claims_query(acct.as_deref()))

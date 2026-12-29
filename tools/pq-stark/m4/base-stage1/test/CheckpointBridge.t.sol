@@ -38,6 +38,42 @@ contract ControlledVerifier is ICheckpointVerifier {
     }
 }
 
+
+/// Verifier helper that enforces expectedCommitteeRoot matching for both submitCheckpoint and verifyEquivocation,
+/// used to verify committee handoff across pipelined pending checkpoints.
+contract CommitteeAwareVerifier is ICheckpointVerifier {
+    mapping(bytes32 => bytes32) public submitCommittee;
+    mapping(bytes32 => bytes32) public equivCommittee;
+    mapping(bytes32 => uint64) public equivHeight;
+    mapping(bytes32 => bytes32) public equivHash;
+
+    function allowSubmitFor(bytes32 id, bytes32 committee) external {
+        submitCommittee[id] = committee;
+    }
+
+    function allowEquivFor(bytes32 id, bytes32 committee, uint64 h, bytes32 lh) external {
+        equivCommittee[id] = committee;
+        equivHeight[id] = h;
+        equivHash[id] = lh;
+    }
+
+    function verifyCheckpoint(
+        uint64, uint64, uint64, bytes32, bytes32, bytes32, bytes32 expectedCommitteeRoot, bytes calldata proofData
+    ) external view override returns (bool) {
+        bytes32 req = submitCommittee[keccak256(proofData)];
+        return req != bytes32(0) && req == expectedCommitteeRoot;
+    }
+
+    function verifyEquivocation(
+        bytes32 expectedCommitteeRoot, bytes calldata proofData
+    ) external view override returns (bool ok, uint64 height, bytes32 ledgerHash) {
+        bytes32 id = keccak256(proofData);
+        bytes32 req = equivCommittee[id];
+        if (req == bytes32(0) || req != expectedCommitteeRoot) return (false, 0, bytes32(0));
+        return (true, equivHeight[id], equivHash[id]);
+    }
+}
+
 contract CheckpointBridgeTest is Test, LoaderW2 {
     StarkVerifierW2 internal stark;
     StarkW2Batch internal batcher;
@@ -435,5 +471,162 @@ contract CheckpointBridgeTest is Test, LoaderW2 {
         vm.warp(block.timestamp + 6 hours);
         vm.expectRevert("state");
         bridge.finalizeCheckpoint(1);
+    }
+
+    // ------------------------------------------------------------ pipelined checkpoints
+
+    function test_Pipeline_SubmitMultiplePendingAndFinalizeInOrder() public {
+        CommitteeAwareVerifier cav = new CommitteeAwareVerifier();
+        bytes32 com0 = keccak256("com-0");
+        bytes32 com1r = keccak256("com-1");
+        bytes32 com2r = keccak256("com-2");
+        bytes32 com3r = keccak256("com-3");
+
+        CheckpointBridge cb = new CheckpointBridge(
+            ICheckpointVerifier(address(cav)), mmr, 6 hours,
+            1000, 10, keccak256("g"), keccak256("g-mmr"), com0, 1264
+        );
+
+        bytes memory p1 = abi.encode("ep-1265");
+        bytes memory p2 = abi.encode("ep-1266");
+        bytes memory p2WrongCom = abi.encode("ep-1266-wrong-com");
+        bytes memory p3 = abi.encode("ep-1267");
+        cav.allowSubmitFor(keccak256(p1), com0);
+        cav.allowSubmitFor(keccak256(p2), com1r);
+        cav.allowSubmitFor(keccak256(p2WrongCom), com0); // stale genesis committee
+        cav.allowSubmitFor(keccak256(p3), com2r);
+
+        // Submit epoch 1265 (signed by com0, rotates to com1r)
+        cb.submitCheckpoint(1265, 2200, 1210, keccak256("h1"), keccak256("m1"), com1r, p1);
+        assertEq(cb.pendingCount(), 1);
+        assertEq(cb.nextFinalizableEpoch(), 1265);
+
+        // Out-of-order epoch rejected
+        vm.expectRevert("epoch order");
+        cb.submitCheckpoint(1267, 4600, 3610, keccak256("h3"), keccak256("m3"), com3r, p3);
+
+        // Duplicate epoch rejected
+        vm.expectRevert("epoch exists");
+        cb.submitCheckpoint(1265, 2200, 1210, keccak256("h1"), keccak256("m1"), com1r, p1);
+
+        // Epoch 1266 signed by stale genesis committee (instead of pending epoch 1265's nextCommitteeRoot) rejected
+        vm.expectRevert("proof failed");
+        cb.submitCheckpoint(1266, 3400, 2410, keccak256("h2"), keccak256("m2"), com2r, p2WrongCom);
+
+        // Pipeline epoch 1266 and 1267 while epoch 1265 is still pending!
+        vm.warp(block.timestamp + 1 hours);
+        cb.submitCheckpoint(1266, 3400, 2410, keccak256("h2"), keccak256("m2"), com2r, p2);
+        vm.warp(block.timestamp + 1 hours);
+        cb.submitCheckpoint(1267, 4600, 3610, keccak256("h3"), keccak256("m3"), com3r, p3);
+
+        assertEq(cb.checkpointCount(), 4);
+        assertEq(cb.pendingCount(), 3);
+        assertEq(cb.latestFinalizedIndex(), 0);
+        assertEq(cb.checkpointCommitteeRoot(), com0);
+
+        // After 6h from epoch 1265 submission, 1265 is ready but 1266 is still inside its window
+        vm.warp(block.timestamp + 4 hours);
+        // Out-of-order finalize of 1266 reverts ("previous pending")
+        vm.expectRevert("previous pending");
+        cb.finalizeCheckpoint(1266);
+
+        // finalizeReady finalizes only 1265 (1266 window still open)
+        assertEq(cb.finalizeReady(0), 1);
+        assertEq(cb.latestFinalizedIndex(), 1);
+        assertEq(cb.checkpointCommitteeRoot(), com1r);
+        assertEq(cb.pendingCount(), 2);
+        assertEq(cb.nextFinalizableEpoch(), 1266);
+
+        // Warp past 1266 and 1267 windows; finalizeReady finalizes both in order
+        vm.warp(block.timestamp + 2 hours);
+        assertEq(cb.finalizeReady(0), 2);
+        assertEq(cb.latestFinalizedIndex(), 3);
+        assertEq(cb.checkpointCommitteeRoot(), com3r);
+        assertEq(cb.pendingCount(), 0);
+        assertEq(cb.nextFinalizableEpoch(), 0);
+        assertEq(cb.latestFinalized().epoch, 1267);
+    }
+
+    function test_Pipeline_EquivocationOnLaterPendingUsesPredecessorNextCommittee() public {
+        CommitteeAwareVerifier cav = new CommitteeAwareVerifier();
+        bytes32 com0 = keccak256("com-0");
+        bytes32 com1r = keccak256("com-1");
+        bytes32 com2r = keccak256("com-2");
+
+        CheckpointBridge cb = new CheckpointBridge(
+            ICheckpointVerifier(address(cav)), mmr, 6 hours,
+            1000, 10, keccak256("g"), keccak256("g-mmr"), com0, 100
+        );
+
+        bytes memory p1 = abi.encode("ep-101");
+        bytes memory p2 = abi.encode("ep-102");
+        bytes memory p3 = abi.encode("ep-103");
+        cav.allowSubmitFor(keccak256(p1), com0);
+        cav.allowSubmitFor(keccak256(p2), com1r);
+        cav.allowSubmitFor(keccak256(p3), com2r);
+
+        cb.submitCheckpoint(101, 2200, 1210, keccak256("h1"), keccak256("m1"), com1r, p1);
+        cb.submitCheckpoint(102, 3400, 2410, keccak256("h2"), keccak256("m2"), com2r, p2);
+
+        // Equivocation proof signed by com0 (wrong committee for epoch 102) must fail
+        bytes memory eqWrong = abi.encode("eq-102-com0");
+        cav.allowEquivFor(keccak256(eqWrong), com0, 3400, keccak256("conflict-digest"));
+        vm.expectRevert("conflict not proven");
+        cb.challengeEquivocation(102, eqWrong);
+
+        // Equivocation proof signed by com1r (epoch 101's nextCommitteeRoot) freezes epoch 102 & the bridge
+        bytes memory eqRight = abi.encode("eq-102-com1");
+        cav.allowEquivFor(keccak256(eqRight), com1r, 3400, keccak256("conflict-digest"));
+        cb.challengeEquivocation(102, eqRight);
+
+        assertTrue(cb.frozen());
+        assertTrue(cb.checkpoint(2).frozen);
+
+        // No further checkpoints can be submitted
+        vm.expectRevert("frozen");
+        cb.submitCheckpoint(103, 4600, 3610, keccak256("h3"), keccak256("m3"), keccak256("com-3"), p3);
+
+        // After challenge window, bridge remains frozen and refuses finalization
+        vm.warp(block.timestamp + 6 hours);
+        vm.expectRevert("frozen");
+        cb.finalizeReady(0);
+    }
+
+    function test_Pipeline_InvalidMmrOnEarlierPendingBlocksLaterFinalization() public {
+        ControlledVerifier cv = new ControlledVerifier();
+        CheckpointBridge cb = new CheckpointBridge(
+            ICheckpointVerifier(address(cv)), mmr, 6 hours,
+            0, 16, keccak256("genesis-hash"), fraudPrevRoot, root0, 0
+        );
+
+        bytes memory p1 = abi.encode("bad-ep1");
+        bytes memory p2 = abi.encode("child-ep2");
+        bytes memory p3 = abi.encode("child-ep3");
+        cv.setSubmit(keccak256(p1), true);
+        cv.setSubmit(keccak256(p2), true);
+        cv.setSubmit(keccak256(p3), true);
+
+        // Submit fraudulent epoch 1 and a pipelined epoch 2 on top of it
+        cb.submitCheckpoint(1, 100, 24, keccak256("h1"), fraudBadRoot, nextRoot1, p1);
+        cb.submitCheckpoint(2, 200, 32, keccak256("h2"), keccak256("m2"), keccak256("com-2"), p2);
+        assertEq(cb.pendingCount(), 2);
+
+        // Prove MMR rewrite fraud on epoch 1 while epoch 2 is already pipelined
+        cb.challengeInvalidMmr(1, 3, fraudPrevOp, fraudBadOp);
+        assertTrue(cb.frozen());
+        assertTrue(cb.checkpoint(1).frozen);
+
+        // Cannot submit epoch 3 even though checkpoint(2).frozen == false
+        vm.expectRevert("frozen");
+        cb.submitCheckpoint(3, 300, 40, keccak256("h3"), keccak256("m3"), keccak256("com-3"), p3);
+
+        // After challenge window, neither epoch 1 nor epoch 2 can finalize
+        vm.warp(block.timestamp + 6 hours);
+        vm.expectRevert("state");
+        cb.finalizeCheckpoint(1);
+        vm.expectRevert("frozen");
+        cb.finalizeCheckpoint(2);
+        vm.expectRevert("frozen");
+        cb.finalizeReady(0);
     }
 }
