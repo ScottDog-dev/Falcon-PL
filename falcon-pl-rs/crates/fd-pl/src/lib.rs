@@ -11468,6 +11468,19 @@ impl Node {
     /// Adopt a peer snapshot: take tip state + chain tail, keep local id/keys
     /// and the CLI archive flag (copied archive=true disabled strip — 20922).
     pub fn adopt_peer_snapshot(&mut self, loaded: Node) {
+        self.adopt_peer_snapshot_inner(loaded);
+        // Snapshot join: the adopted state carries the source's header MMR
+        // peaks. Keep them (or mark the MMR short so peer backfill runs now,
+        // not only after the next restart).
+        if self.header_mmr_short() {
+            self.refresh_header_mmr_incomplete();
+        }
+    }
+
+    fn adopt_peer_snapshot_inner(&mut self, mut loaded: Node) {
+        // Header MMR peaks from the snapshot, kept aside before fields move.
+        let snap_mmr = loaded.v5.snap_loaded.take();
+        let (snap_tip, snap_tip_hash) = (loaded.tip_height, loaded.tip_hash.clone());
         // 2.11.26: the re-snapshot stall clock restarts at adopt.
         self.catchup_progress_ms = 0;
         let id = self.id.clone();
@@ -11614,6 +11627,9 @@ impl Node {
         self.prune_chain();
         self.mempool.prune_stale(&self.state);
         self.started_ms = self.now_ms.max(1);
+        // The snapshot tip is our tip now: take its header MMR peaks if ours
+        // do not cover `base..=tip`.
+        self.import_header_mmr_peaks(snap_mmr.as_ref(), snap_tip, &snap_tip_hash);
     }
 
     /// Serve consecutive **committed** ledgers at/after `from_height` (pull catch-up).

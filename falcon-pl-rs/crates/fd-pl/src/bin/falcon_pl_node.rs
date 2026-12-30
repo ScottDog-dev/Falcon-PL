@@ -7366,6 +7366,15 @@ fn process_msg(
                         "snapshot pull discarded: snap tip {} not ahead of local tip {}",
                         loaded.tip_height, n.tip_height
                     );
+                    // A node at tip with a short header MMR (snapshot join that
+                    // dropped the peaks) keeps pulling snapshots it cannot adopt.
+                    // Use the verified snapshot's MMR peaks instead of discarding them.
+                    if n.header_mmr_short() && n.import_header_mmr_from_snapshot(&loaded) {
+                        info!(
+                            "header MMR repaired from peer snapshot tip {}",
+                            loaded.tip_height
+                        );
+                    }
                 }
                 Ok(loaded) => {
                     let old = n.tip_height;
