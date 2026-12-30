@@ -270,9 +270,9 @@ pub const TESTNET_2300_BITVM2_M1_FROM_HEIGHT: u64 = TESTNET_2300_BRIDGE_FROM_HEI
 /// environment is ignored. Other networks (devnets / tests) may set
 /// `FPL_BRIDGE_FROM_HEIGHT` (legacy alias `FPL_BITVM2_M1_FROM_HEIGHT`).
 /// Public testnet (2300) activation height for post-quantum BTC4 withdrawal
-/// attestation (`sha256-direct-v1` + SHA-256 claim tree). `u64::MAX` until
-/// Scott approves live testnet rollout.
-pub const TESTNET_2300_BTC_PQ_ATTEST_FROM_HEIGHT: u64 = u64::MAX;
+/// attestation (`sha256-direct-v1` + SHA-256 claim tree). Epoch 1297
+/// (1297 * 1200 = 1,556,400), approved by Scott on 30 Dec 2026.
+pub const TESTNET_2300_BTC_PQ_ATTEST_FROM_HEIGHT: u64 = 1_556_400;
 
 /// Height from which `Bitvm2AttestV2` accepts `proof_system = "sha256-direct-v1"`
 /// (direct SHA-256 claim-tree inclusion check, zero Groth16 / trusted setup).
