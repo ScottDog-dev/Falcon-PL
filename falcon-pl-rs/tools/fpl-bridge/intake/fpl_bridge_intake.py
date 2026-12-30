@@ -134,6 +134,28 @@ def save(r):
     os.replace(tmp, path(r["id"]))
 
 
+def deposit_address_conflicts_with_other_account(
+    account: str, address: str, depositor_pubkey: str = "", reqs=None
+) -> bool:
+    """Return True only if another Falcon account already used this depositor pubkey or staging address.
+
+    Returning users in the shared pool may deposit repeatedly with the same wallet
+    depositor_pubkey (each funding UTXO outpoint is bound single-use during funding watch).
+    """
+    norm_acct = (account or "").strip()
+    norm_addr = (address or "").strip().lower()
+    norm_pk = (depositor_pubkey or "").strip().lower()
+    for r in (all_reqs() if reqs is None else reqs):
+        other_acct = (r.get("account") or "").strip()
+        if not other_acct or other_acct == norm_acct:
+            continue
+        if norm_addr and (r.get("address") or "").strip().lower() == norm_addr:
+            return True
+        if norm_pk and (r.get("depositor_pubkey") or "").strip().lower() == norm_pk:
+            return True
+    return False
+
+
 def all_reqs():
     return [load(f[:-5]) for f in sorted(os.listdir(STATE)) if re.fullmatch(r"[0-9a-f]{16}\.json", f)]
 
@@ -1169,7 +1191,10 @@ class H(BaseHTTPRequestHandler):
             out = run([EX + "/fpl_depositor_ext", "address", "--network", NET, "--depositor-pubkey", pk])
             if out.returncode:
                 return self.send(400, {"error": "bad pubkey"})
-            r = {"id": secrets.token_hex(8), "account": acct, "depositor_pubkey": pk, "address": out.stdout.strip(),
+            dep_addr = out.stdout.strip()
+            if deposit_address_conflicts_with_other_account(acct, dep_addr, pk):
+                return self.send(409, {"error": "depositor pubkey / address already bound to a different Falcon account"})
+            r = {"id": secrets.token_hex(8), "account": acct, "depositor_pubkey": pk, "address": dep_addr,
                  "state": "awaiting_funding", "created": int(time.time())}
             save(r); log("new req", r["id"], acct)
             v = public_view(r); v["send_sats_min"] = MIN_SATS + PEG_IN_FEE; v["send_sats_max"] = MAX_SATS + PEG_IN_FEE

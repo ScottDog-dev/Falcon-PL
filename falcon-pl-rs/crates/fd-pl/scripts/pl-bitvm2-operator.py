@@ -521,6 +521,49 @@ def submit_attest_admin(
     )
 
 
+def direct_attestation_active(st: dict) -> bool:
+    b = st.get("body") if isinstance(st.get("body"), dict) else st
+    if "btc_pq_attest" not in b:
+        return False  # older node
+    p = b["btc_pq_attest"]
+    from_height = p.get("from_height") if isinstance(p, dict) else None
+    tip = b.get("tip_height", b.get("height"))
+    if type(from_height) is not int or type(tip) is not int:
+        raise RuntimeError("invalid btc_pq_attest status")
+    return tip + 1 >= from_height
+
+
+def submit_direct_attest(note_id: str, pegout: str, claim_tx: str, rpc: str) -> None:
+    import tempfile
+
+    tx = http_json(f"{EXPLORER}/tx/{pegout}") or {}
+    st = tx.get("status") or {}
+    if not st.get("confirmed"):
+        raise RuntimeError("peg-out not confirmed")
+    raw = http_json(f"{EXPLORER}/tx/{pegout}/hex")
+    txids = http_json(f"{EXPLORER}/block/{st['block_hash']}/txids")
+    claim = json.loads(ctl("btc-pq-claim", "--note-id", note_id, rpc=rpc, timeout=30))
+    tool = os.environ.get("FPL_ATTEST", str(ROOT / "bin/falcon-pl-bitvm2-attest"))
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "claim.json").write_text(json.dumps(claim))
+        (d / "txids.json").write_text(json.dumps(txids))
+        out = d / "body.json"
+        p = subprocess.run(
+            [tool, "direct", "--claim", str(d / "claim.json"), "--note-id", note_id,
+             "--operator", OPERATOR, "--pegout-txid", pegout, "--raw-tx", str(raw).strip(),
+             "--btc-height", str(int(st["block_height"])), "--block-txids", str(d / "txids.json"),
+             "--claim-txid", claim_tx, "--out", str(out)],
+            capture_output=True, text=True, timeout=ATTEST_TIMEOUT,
+        )
+        if p.returncode != 0:
+            raise RuntimeError((p.stderr or p.stdout or "direct attest failed")[-800:])
+        body = json.dumps(json.loads(out.read_text()))
+    ctl("operator", "--account", OPERATOR, "--scheme", SCHEME, "--network-id", NID,
+        "--keys-dir", KEYS, "--body", body, rpc=rpc, timeout=ATTEST_TIMEOUT)
+    log(f"  sha256-direct-v1 attest submitted for {note_id[:16]}")
+
+
 def submit_attest_with_retry(
     note_id: str,
     pegout_txid: str,
@@ -622,14 +665,22 @@ def process_job(j: dict[str, Any], st: dict, leaves: list, rpc: str, ckpt: dict[
 
     if phase == "pegout_confirmed":
         pegout = str(j["pegout_txid"])
-        proved = prove_withdraw(note_id, dest, amount, pegout, tip_h, tip_hash, leaves)
-        j["proved"] = proved
-        claim_tx = sign_and_broadcast_claim(proved["statement_digest_hex"])
-        j["claim_txid"] = claim_tx
-        j["phase"] = "claim_broadcast"
-        j["updated_at"] = time.time()
-        save_checkpoint(ckpt)
-        log(f"  claim txid={claim_tx}")
+        if direct_attestation_active(st):
+            # No Groth16 and no separate Bitcoin claim transaction after activation.
+            j["proved"] = {"proof_system": "sha256-direct-v1"}
+            j["claim_txid"] = pegout
+            j["phase"] = "claim_broadcast"
+            j["updated_at"] = time.time()
+            save_checkpoint(ckpt)
+        else:
+            proved = prove_withdraw(note_id, dest, amount, pegout, tip_h, tip_hash, leaves)
+            j["proved"] = proved
+            claim_tx = sign_and_broadcast_claim(proved["statement_digest_hex"])
+            j["claim_txid"] = claim_tx
+            j["phase"] = "claim_broadcast"
+            j["updated_at"] = time.time()
+            save_checkpoint(ckpt)
+            log(f"  claim txid={claim_tx}")
         phase = j["phase"]
 
     if phase == "claim_broadcast":
@@ -643,7 +694,11 @@ def process_job(j: dict[str, Any], st: dict, leaves: list, rpc: str, ckpt: dict[
             j["phase"] = "pegout_confirmed"
             save_checkpoint(ckpt)
             return False
-        submit_attest_with_retry(note_id, pegout, claim_tx, proved, rpc)
+        current = json.loads(ctl("status", rpc=rpc, timeout=30))
+        if direct_attestation_active(current):
+            submit_direct_attest(note_id, pegout, claim_tx, rpc)
+        else:
+            submit_attest_with_retry(note_id, pegout, claim_tx, proved, rpc)
         inst = load_instance()
         j["phase"] = (
             "instance_payout_wait"

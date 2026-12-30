@@ -367,6 +367,12 @@ pub struct RailState {
     pub bitvm2_claim_leaves: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bitvm2_claim_root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bitvm2_pq_claim_leaves: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bitvm2_pq_claim_root: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub seen_deposit_addresses: BTreeSet<String>,
     /// M1: FPL ledger height → ledger hash, recorded every
     /// `BITVM2_CHECKPOINT_INTERVAL` ledgers from the M1 activation height.
     /// `Bitvm2AttestV2` proofs bind to one of these (circuit `header_hash`).
@@ -424,6 +430,10 @@ pub struct UserVaultMeta {
 /// M1 attestation body (see [`RailState::attest_bitvm2_claim_v2`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Bitvm2AttestV2 {
+    /// Proof system: empty or `groth16-bn254-v1` (legacy), or `sha256-direct-v1`
+    /// (PQ direct SHA-256 claim-tree inclusion check, from the PQ activation height).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proof_system: String,
     pub note_id: String,
     pub claim_txid_hex: String,
     /// FPL checkpoint height in `fpl_checkpoints` the proof is bound to.
@@ -470,6 +480,9 @@ impl RailState {
             bitvm2_claims: BTreeMap::new(),
             bitvm2_claim_leaves: Vec::new(),
             bitvm2_claim_root: String::new(),
+            bitvm2_pq_claim_leaves: Vec::new(),
+            bitvm2_pq_claim_root: String::new(),
+            seen_deposit_addresses: BTreeSet::new(),
             fpl_checkpoints: BTreeMap::new(),
             user_vaults: BTreeMap::new(),
             published_takes: BTreeMap::new(),
@@ -2055,11 +2068,83 @@ impl RailState {
         if removed > 0 {
             self.bitvm2_claim_root = crate::bitvm2_exit::mimc_root_from_leaves(&kept)?;
             self.bitvm2_claim_leaves = kept;
+            if !self.bitvm2_pq_claim_leaves.is_empty() {
+                let mut pq_live: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                for c in self.bitvm2_claims.values() {
+                    if !matches!(
+                        c.status,
+                        S::AwaitingPegout | S::PegoutPosted | S::ClaimPosted | S::Challenged
+                    ) {
+                        continue;
+                    }
+                    let pl = if !c.pq_leaf_hex.is_empty() {
+                        c.pq_leaf_hex.to_ascii_lowercase()
+                    } else if let Ok(h) = bitvm::dest_h160_from_address(&c.dest) {
+                        crate::bitvm2_exit::sha256_claim_leaf_hex(&c.note_id, &h, c.amount)
+                    } else {
+                        continue;
+                    };
+                    *pq_live.entry(pl).or_insert(0) += 1;
+                }
+                let pq_kept: Vec<String> = self
+                    .bitvm2_pq_claim_leaves
+                    .iter()
+                    .filter(|l| match pq_live.get_mut(&l.to_ascii_lowercase()) {
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
+                            true
+                        }
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect();
+                self.bitvm2_pq_claim_root = crate::bitvm2_exit::sha256_claim_root_hex(&pq_kept)?;
+                self.bitvm2_pq_claim_leaves = pq_kept;
+            }
         }
         Ok(removed)
     }
 
     /// `Err(BITVM2_CLAIM_TREE_FULL ..)` when no new BitVM2 claim leaf fits.
+    /// Enforce single-use for bridge-generated custody vault deposit addresses on the rail.
+    /// Never used to block returning users' wallet pubkeys or user-chosen peg-out destinations.
+    pub fn record_and_check_deposit_address(&mut self, addr: &str) -> Result<(), String> {
+        let key = fd_pl_bitvm2::custody_hygiene::normalize_btc_address(addr);
+        if key.is_empty() {
+            return Err("deposit address cannot be empty".into());
+        }
+        if !self.seen_deposit_addresses.insert(key.clone()) {
+            return Err(format!("btc4 deposit address reuse blocked: {key}"));
+        }
+        Ok(())
+    }
+
+    /// SHA-256 claim tree used after PQ activation. Before anything has been
+    /// written, derive it from live claims exactly as the first post-activation
+    /// withdrawal backfills it. Read-only.
+    pub fn effective_pq_claim_tree(
+        &self,
+    ) -> (std::borrow::Cow<'_, Vec<String>>, std::borrow::Cow<'_, String>) {
+        use std::borrow::Cow;
+        if !self.bitvm2_pq_claim_leaves.is_empty() {
+            return (
+                Cow::Borrowed(&self.bitvm2_pq_claim_leaves),
+                Cow::Borrowed(&self.bitvm2_pq_claim_root),
+            );
+        }
+        use crate::bitvm2_exit::Bitvm2Status as St;
+        let mut leaves = Vec::new();
+        for c in self.bitvm2_claims.values() {
+            if matches!(c.status, St::AwaitingPegout | St::PegoutPosted | St::ClaimPosted | St::Challenged) {
+                if let Ok(h) = bitvm::dest_h160_from_address(&c.dest) {
+                    leaves.push(crate::bitvm2_exit::sha256_claim_leaf_hex(&c.note_id, &h, c.amount));
+                }
+            }
+        }
+        let root = crate::bitvm2_exit::sha256_claim_root_hex(&leaves).unwrap_or_default();
+        (Cow::Owned(leaves), Cow::Owned(root))
+    }
+
     pub fn bitvm2_claim_tree_check(&self) -> Result<(), String> {
         let cap = fd_pl_bitvm2::leaf::claim_tree_capacity();
         if self.bitvm2_claim_leaves.len() >= cap {
@@ -2080,6 +2165,18 @@ impl RailState {
         amount: u64,
         height: u64,
     ) -> Result<crate::bitvm2_exit::Bitvm2Claim, String> {
+        self.open_bitvm2_withdraw_ex(note_id, from, dest, amount, height, false)
+    }
+
+    pub fn open_bitvm2_withdraw_ex(
+        &mut self,
+        note_id: &str,
+        from: &str,
+        dest: &str,
+        amount: u64,
+        height: u64,
+        pq_attest_active: bool,
+    ) -> Result<crate::bitvm2_exit::Bitvm2Claim, String> {
         if self.bitvm2_claims.contains_key(note_id) {
             return Err("bitvm2 claim exists".into());
         }
@@ -2097,6 +2194,27 @@ impl RailState {
         );
         self.bitvm2_claim_root = crate::bitvm2_exit::mimc_root_from_leaves(&self.bitvm2_claim_leaves)?;
         let leaf_hex = crate::bitvm2_exit::mimc_leaf_hex(note_id, &dest_h160, amount);
+        let pq_leaf_hex = if pq_attest_active {
+            // Backfill any pre-activation open claims deterministically on first PQ withdraw
+            if self.bitvm2_pq_claim_leaves.is_empty() && !self.bitvm2_claims.is_empty() {
+                use crate::bitvm2_exit::Bitvm2Status as S;
+                for c in self.bitvm2_claims.values() {
+                    if matches!(c.status, S::AwaitingPegout | S::PegoutPosted | S::ClaimPosted | S::Challenged) {
+                        if let Ok(h) = bitvm::dest_h160_from_address(&c.dest) {
+                            self.bitvm2_pq_claim_leaves.push(
+                                crate::bitvm2_exit::sha256_claim_leaf_hex(&c.note_id, &h, c.amount),
+                            );
+                        }
+                    }
+                }
+            }
+            let pl = crate::bitvm2_exit::sha256_claim_leaf_hex(note_id, &dest_h160, amount);
+            self.bitvm2_pq_claim_leaves.push(pl.clone());
+            self.bitvm2_pq_claim_root = crate::bitvm2_exit::sha256_claim_root_hex(&self.bitvm2_pq_claim_leaves)?;
+            pl
+        } else {
+            String::new()
+        };
         let claim = crate::bitvm2_exit::Bitvm2Claim {
             note_id: note_id.to_string(),
             from: from.to_string(),
@@ -2105,6 +2223,8 @@ impl RailState {
             open_height: height,
             status: crate::bitvm2_exit::Bitvm2Status::AwaitingPegout,
             mimc_leaf_hex: leaf_hex,
+            pq_leaf_hex,
+            proof_system: String::new(),
             pegout_txid_hex: String::new(),
             claim_txid_hex: String::new(),
             claim_id: String::new(),
@@ -2221,8 +2341,44 @@ impl RailState {
         vk_bytes: &[u8],
         applying_height: u64,
     ) -> Result<(), String> {
-        if vk_bytes.is_empty() {
-            return Err("bitvm2 v2: no ceremony verifying key in this release".into());
+        self.attest_bitvm2_claim_v2_ex(a, operator, vk_bytes, applying_height, false)
+    }
+
+    /// M1/PQ attestation: supports legacy Groth16 (`groth16-bn254-v1`) and the
+    /// post-quantum direct SHA-256 claim-tree check (`sha256-direct-v1`) when
+    /// `pq_attest_active` is true.
+    pub fn attest_bitvm2_claim_v2_ex(
+        &mut self,
+        a: &Bitvm2AttestV2,
+        operator: &str,
+        vk_bytes: &[u8],
+        applying_height: u64,
+        pq_attest_active: bool,
+    ) -> Result<(), String> {
+        let is_pq_direct = a.proof_system == crate::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1;
+        if is_pq_direct {
+            if !pq_attest_active {
+                return Err("bitvm2 v2: sha256-direct-v1 attest before PQ activation height".into());
+            }
+            if a.proof_hex.len() > fd_pl_bitvm2::pq_direct::MAX_DIRECT_PROOF_HEX_LEN
+                || a.public_hex.len() > 16
+                || a.statement_digest_hex.len() > 64
+                || a.note_id.len() > fd_pl_bitvm2::pq_direct::MAX_DIRECT_ID_LEN
+                || operator.len() > fd_pl_bitvm2::pq_direct::MAX_DIRECT_ID_LEN
+            {
+                return Err("bitvm2 pq attest: attestation field exceeds size bound".into());
+            }
+        } else {
+            if pq_attest_active {
+                return Err(crate::btc_pq::GROTH16_REFUSED.into());
+            }
+            if !a.proof_system.is_empty() && a.proof_system != crate::bitvm2_exit::BITVM2_PROOF_GROTH16_V1 {
+                let shown: String = a.proof_system.chars().take(64).collect();
+                return Err(format!("bitvm2 v2: unknown proof_system {shown}"));
+            }
+            if vk_bytes.is_empty() {
+                return Err("bitvm2 v2: no ceremony verifying key in this release".into());
+            }
         }
         let c = self
             .bitvm2_claims
@@ -2305,19 +2461,54 @@ impl RailState {
         }
         let pegout = crate::bitvm2_exit::pegout_txid_bytes(&pegout_display)?;
         let header = crate::bitvm2_exit::checkpoint_header_hash(a.checkpoint_height, &ckpt_hash);
-        crate::bitvm2_exit::verify_withdraw_attest_vk_bytes(
-            vk_bytes,
-            &a.note_id,
-            &dest_h160,
-            c.amount,
-            a.checkpoint_height,
-            &header,
-            &pegout,
-            &self.bitvm2_claim_leaves,
-            &a.proof_hex,
-            &a.public_hex,
-            &a.statement_digest_hex,
-        )?;
+        if is_pq_direct {
+            // Direct post-quantum check: the claim leaf (note id, dest, amount) and
+            // its SHA-256 Merkle path must fold to the active stored PQ claim root.
+            let (effective_leaves, effective_root) = self.effective_pq_claim_tree();
+            let claim_root = crate::bitvm2_exit::parse_claim_root_hex(&effective_root)
+                .map_err(|_| "bitvm2 pq claim root missing or invalid".to_string())?;
+            if a.public_hex.is_empty()
+                || !a.public_hex[0].eq_ignore_ascii_case(&effective_root)
+            {
+                return Err("bitvm2 pq attest: public_hex[0] must match active bitvm2_pq_claim_root".into());
+            }
+            let stmt = crate::bitvm2_exit::PqWithdrawStatement {
+                note_id: a.note_id.clone(),
+                dest_h160,
+                amount: c.amount,
+                checkpoint_height: a.checkpoint_height,
+                checkpoint_header_hash: header,
+                pegout_txid: pegout,
+                claim_root,
+                operator: operator.to_string(),
+            };
+            crate::bitvm2_exit::verify_withdraw_direct_hex(
+                &stmt,
+                &a.proof_hex,
+                &a.statement_digest_hex,
+            )?;
+            // Carry claims opened before activation into the stored tree, only
+            // after this attestation verified.
+            if self.bitvm2_pq_claim_leaves.is_empty() {
+                let (leaves, root) = (effective_leaves.into_owned(), effective_root.into_owned());
+                self.bitvm2_pq_claim_leaves = leaves;
+                self.bitvm2_pq_claim_root = root;
+            }
+        } else {
+            crate::bitvm2_exit::verify_withdraw_attest_vk_bytes(
+                vk_bytes,
+                &a.note_id,
+                &dest_h160,
+                c.amount,
+                a.checkpoint_height,
+                &header,
+                &pegout,
+                &self.bitvm2_claim_leaves,
+                &a.proof_hex,
+                &a.public_hex,
+                &a.statement_digest_hex,
+            )?;
+        }
         self.apply_bitvm2_attest(
             &a.note_id,
             operator,
@@ -2328,6 +2519,11 @@ impl RailState {
             &a.statement_digest_hex,
         )?;
         if let Some(cl) = self.bitvm2_claims.get_mut(&a.note_id) {
+            // Only populate proof_system for sha256-direct-v1 so pre-activation Groth16
+            // claims keep byte-identical serialized state (proof_system remains empty).
+            if is_pq_direct {
+                cl.proof_system = crate::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1.to_string();
+            }
             cl.checkpoint_height = a.checkpoint_height;
             cl.pegout_btc_height = a.btc_height;
             cl.attest_height = applying_height;
@@ -2353,14 +2549,15 @@ impl RailState {
         vk_bytes: &[u8],
         stored_root: bool,
     ) -> Result<bool, String> {
-        if vk_bytes.is_empty() {
-            return Err("bitvm2 v2: no ceremony verifying key in this release".into());
-        }
         let c = self
             .bitvm2_claims
             .get(note_id)
             .ok_or_else(|| "no bitvm2 claim".to_string())?
             .clone();
+        let is_pq_direct = c.proof_system == crate::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1;
+        if !is_pq_direct && vk_bytes.is_empty() {
+            return Err("bitvm2 v2: no ceremony verifying key in this release".into());
+        }
         if c.status != crate::bitvm2_exit::Bitvm2Status::Challenged
             && c.status != crate::bitvm2_exit::Bitvm2Status::ClaimPosted
         {
@@ -2377,7 +2574,38 @@ impl RailState {
         let dest_h160 = bitvm::dest_h160_from_address(&c.dest)?;
         let pegout = crate::bitvm2_exit::pegout_txid_bytes(&c.pegout_txid_hex)?;
         let header = crate::bitvm2_exit::checkpoint_header_hash(c.checkpoint_height, &ckpt_hash);
-        let verdict = if stored_root {
+        let verdict = if is_pq_direct {
+            // Re-check the stored direct proof. With `stored_root` (fix B) the root
+            // recorded at attest time (public_hex[0]) is used, so later appends or
+            // pruning of settled leaves cannot make an honest claim look disproved.
+            // public_hex[0] was bound to the ledger root when the direct
+            // attestation was accepted.
+            let root_src = if !c.public_hex.is_empty() {
+                c.public_hex[0].as_str()
+            } else {
+                self.bitvm2_pq_claim_root.as_str()
+            };
+            match crate::bitvm2_exit::parse_claim_root_hex(root_src) {
+                Ok(claim_root) => {
+                    let stmt = crate::bitvm2_exit::PqWithdrawStatement {
+                        note_id: note_id.to_string(),
+                        dest_h160,
+                        amount: c.amount,
+                        checkpoint_height: c.checkpoint_height,
+                        checkpoint_header_hash: header,
+                        pegout_txid: pegout,
+                        claim_root,
+                        operator: c.operator.clone(),
+                    };
+                    crate::bitvm2_exit::verify_withdraw_direct_hex(
+                        &stmt,
+                        &c.proof_hex,
+                        &c.statement_digest_hex,
+                    )
+                }
+                Err(_) => Err("bitvm2 pq claim root invalid".into()),
+            }
+        } else if stored_root {
             crate::bitvm2_exit::verify_stored_withdraw_attest_vk_bytes(
                 vk_bytes,
                 note_id,
@@ -4314,6 +4542,7 @@ mod tests {
         )
         .unwrap();
         let attest = Bitvm2AttestV2 {
+            proof_system: String::new(),
             note_id: note.clone(),
             claim_txid_hex: "cc".repeat(32),
             checkpoint_height: ckpt_h,

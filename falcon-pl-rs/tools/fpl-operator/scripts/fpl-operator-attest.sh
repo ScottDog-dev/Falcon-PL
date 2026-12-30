@@ -15,6 +15,47 @@ X=${SNARKJS:-npx snarkjs}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 cli=($FPL_OP_BITCOIN_CLI ${FPL_OP_BITCOIN_ARGS--testnet4})
 "$FPL_OP_FALCON_CTL" --addr "$FPL_OP_FALCON_RPC" status > "$W/status.json"
+# The node decides which proof the next ledger accepts. Never fall back to
+# Groth16 if the direct path fails.
+$A mode --status "$W/status.json" --out "$W/mode.json" >/dev/null
+mode=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["proof_system"])' "$W/mode.json")
+case "$mode" in
+  sha256-direct-v1)
+    raw=$("${cli[@]}" getrawtransaction "$FPL_ATTEST_PEGOUT_TXID" true)
+    bh=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["blockhash"])' <<<"$raw")
+    ht=$("${cli[@]}" getblockheader "$bh" | python3 -c 'import json,sys; print(json.load(sys.stdin)["height"])')
+    "${cli[@]}" getblock "$bh" true | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["tx"]))' > "$W/txids.json"
+    rawhex=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hex"])' <<<"$raw")
+    "$FPL_OP_FALCON_CTL" --addr "$FPL_OP_FALCON_RPC" btc-pq-claim --note-id "$FPL_ATTEST_NOTE" > "$W/claim.json"
+    $A direct --claim "$W/claim.json" --note-id "$FPL_ATTEST_NOTE" --operator "$FPL_OP_FALCON_ACCOUNT" \
+      --pegout-txid "$FPL_ATTEST_PEGOUT_TXID" --raw-tx "$rawhex" --btc-height "$ht" \
+      --block-txids "$W/txids.json" --claim-txid "$FPL_ATTEST_CLAIM_TXID" --out "$W/body.json"
+    # Preserve the public MiMC witness for a later Bitcoin dispute, before the
+    # claim settles and its leaf is pruned. This file is never sent to Falcon.
+    if [[ -n "${FPL_BITCOIN_INPUT_DIR:-}" ]]; then
+      $A bitcoin-input --status "$W/status.json" --note-id "$FPL_ATTEST_NOTE" \
+        --pegout-txid "$FPL_ATTEST_PEGOUT_TXID" --out "$W/bitcoin-input.json" >/dev/null
+      python3 - "$W/bitcoin-input.json" "$FPL_BITCOIN_INPUT_DIR" "$FPL_ATTEST_NOTE" <<'PYSAVE'
+import hashlib, os, shutil, sys, tempfile
+src, directory, note = sys.argv[1:]
+os.makedirs(directory, mode=0o700, exist_ok=True)
+dst = os.path.join(directory, hashlib.sha256(note.encode()).hexdigest() + ".json")
+fd, tmp = tempfile.mkstemp(dir=directory, prefix=".bitcoin-input-")
+try:
+    with os.fdopen(fd, "wb") as f, open(src, "rb") as g:
+        shutil.copyfileobj(g, f)
+    os.replace(tmp, dst)
+except BaseException:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PYSAVE
+    fi
+    ;;
+  groth16-bn254-v1) ;;
+  *) echo "unknown attestation mode: $mode" >&2; exit 1 ;;
+esac
+if [[ "$mode" == groth16-bn254-v1 ]]; then
 $A input --status "$W/status.json" --note-id "$FPL_ATTEST_NOTE" --pegout-txid "$FPL_ATTEST_PEGOUT_TXID" --out "$W/attest.json"
 $S attest-wtns --input "$W/attest.json" --out "$W/w.wtns" --public-out "$W/public_expected.json" >/dev/null
 $X groth16 prove "$FPL_ZKEY" "$W/w.wtns" "$W/proof.json" "$W/public.json"
@@ -33,6 +74,7 @@ fi
 vk=(); [[ -n "$vkh" ]] && vk=(--vk-hex "$vkh")
 $A body --input "$W/attest.json" --import "$W/import.json" --raw-tx "$rawhex" --btc-height "$ht" \
   --block-txids "$W/txids.json" --claim-txid "$FPL_ATTEST_CLAIM_TXID" "${vk[@]}" --out "$W/body.json"
+fi
 kd=(); [[ -n "${FPL_OP_FALCON_KEYS_DIR:-}" ]] && kd=(--keys-dir "$FPL_OP_FALCON_KEYS_DIR")
 body=$(python3 -c 'import json; print(json.dumps(json.load(open("'"$W"'/body.json"))))')
 exec "$FPL_OP_FALCON_CTL" --addr "$FPL_OP_FALCON_RPC" operator --account "$FPL_OP_FALCON_ACCOUNT" \

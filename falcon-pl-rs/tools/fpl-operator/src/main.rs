@@ -18,6 +18,7 @@
 mod deposits;
 mod ledger;
 mod gossip;
+mod hygiene;
 mod payout;
 mod prover;
 
@@ -215,12 +216,39 @@ impl Config {
         self.check_withdraw_vk().map(|_| ())
     }
 
+    /// From the PQ activation height reported by the node, attesting needs only
+    /// the direct SHA-256 path: no Groth16 proving key or verification key.
+    fn attest_ready_for(&self, status: &serde_json::Value) -> Result<(), String> {
+        if direct_attestation_active(status)? {
+            let tool = self.bin_dir.join("falcon-pl-bitvm2-attest");
+            if !tool.is_file() {
+                // The hook may run the tool from PATH when it sets FPL_ATTEST.
+                if std::env::var("FPL_ATTEST").map(|v| Path::new(&v).is_file()).unwrap_or(false) {
+                    return Ok(());
+                }
+                return Err(format!("{} not found (needed for sha256-direct-v1)", tool.display()));
+            }
+            return Ok(());
+        }
+        self.attest_ready()
+    }
+
     fn live(&self) -> bool {
         self.mode == "live"
     }
     fn hook(&self, v: &str, default: &str) -> String {
         if v.is_empty() { self.bin_dir.join(default).to_string_lossy().to_string() } else { v.to_string() }
     }
+}
+
+/// Same decision as the node and the attest hook: the next ledger is tip + 1.
+/// Older nodes that don't report the parameter support Groth16 only.
+pub(crate) fn direct_attestation_active(status: &serde_json::Value) -> Result<bool, String> {
+    let b = status.get("body").unwrap_or(status);
+    let Some(p) = b.get("btc_pq_attest") else { return Ok(false) };
+    let from = p["from_height"].as_u64().ok_or("btc_pq_attest.from_height missing or invalid")?;
+    let tip = b["tip_height"].as_u64().or(b["height"].as_u64()).ok_or("status has no height")?;
+    Ok(tip.saturating_add(1) >= from)
 }
 
 // ---------------- Falcon ledger reader ----------------
@@ -526,7 +554,7 @@ pub(crate) fn attest_due(ledger: &[LedgerClaim], claims: &BTreeMap<String, (Stri
 /// non-zero until the peg-out has the ledger's confirmations and a final checkpoint exists.
 fn attest_duties(n: &Node, st: &mut State, status: &serde_json::Value) {
     let cfg = &n.cfg;
-    if let Err(e) = cfg.attest_ready() {
+    if let Err(e) = cfg.attest_ready_for(status) {
         // Loud, not silent: a mined peg-out we cannot attest will be refunded.
         let (_, ledger) = parse_ledger(status);
         for c in st.claims.iter().filter(|(_, c)| c.peg_out_txid.len() == 64) {
@@ -582,6 +610,7 @@ fn attest_duties(n: &Node, st: &mut State, status: &serde_json::Value) {
             ("FPL_OP_FALCON_SCHEME".into(), cfg.falcon_scheme.clone()),
             ("FPL_OP_FALCON_NETWORK_ID".into(), cfg.falcon_network_id.clone()),
             ("FPL_OP_BIN_DIR".into(), cfg.bin_dir.to_string_lossy().to_string()),
+            ("FPL_BITCOIN_INPUT_DIR".into(), cfg.home.join("bitcoin-assert").to_string_lossy().to_string()),
         ]);
         if code == 0 {
             log(&format!("ledger: M1 attest for {note} (peg-out {pegout}) submitted"));
@@ -984,16 +1013,36 @@ fn front_payout(cfg: &Config, sats: u64) -> Result<String, String> {
     if cfg.payout_address.is_empty() {
         return Err("FPL_OP_PAYOUT_ADDRESS not set".into());
     }
+    // Custody hygiene: bridge/operator payout (fronting) addresses are single-use.
+    let payout_addr = hygiene::fresh_operator_address(&cfg.home, &cfg.payout_address, || {
+        btc(cfg, true, &["getnewaddress", "fpl-fronting", "bech32"]).map(|s| s.trim().to_string())
+    })?;
+    if payout_addr != cfg.payout_address.trim() {
+        log(&format!("hygiene: payout address {} already used; fronting to fresh address {payout_addr}", cfg.payout_address));
+    }
     let btc_amt = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
-    let outputs = format!("{{\"{}\":{btc_amt}}}", cfg.payout_address);
+    let outputs = format!("{{\"{}\":{btc_amt}}}", payout_addr);
     let out = btc(cfg, true, &["-named", "send", &format!("outputs={outputs}"), &format!("fee_rate={}", cfg.fee_rate)])?;
     let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let txid = v["txid"].as_str().ok_or_else(|| format!("send: {out}"))?.to_string();
     let t: serde_json::Value = serde_json::from_str(&btc(cfg, true, &["gettransaction", &txid])?).map_err(|e| e.to_string())?;
     let vout = t["details"].as_array().into_iter().flatten()
-        .find(|d| d["address"].as_str() == Some(cfg.payout_address.as_str()))
+        .find(|d| d["address"].as_str() == Some(payout_addr.as_str()))
         .and_then(|d| d["vout"].as_u64())
         .ok_or("payout vout not found")?;
+    // Record the fronting output (strict) and any change output (strict). The tx is
+    // already broadcast, so a registry write failure is logged, not fatal.
+    if let Err(e) = hygiene::record_operator_address(&cfg.home, hygiene::AddressRole::OperatorFronting, &payout_addr, &txid) {
+        log(&format!("hygiene: could not record fronting address {payout_addr}: {e}"));
+    }
+    for d in t["details"].as_array().into_iter().flatten() {
+        let addr = d["address"].as_str().unwrap_or("");
+        if d["category"].as_str() == Some("send") && !addr.is_empty() && addr != payout_addr {
+            if let Err(e) = hygiene::record_operator_address(&cfg.home, hygiene::AddressRole::Change, addr, &txid) {
+                log(&format!("hygiene: change address {addr} in {txid}: {e}"));
+            }
+        }
+    }
     Ok(format!("{txid}:{vout}"))
 }
 
@@ -1044,6 +1093,10 @@ fn operate(n: &Node, st: &mut State, ledger: &[LedgerClaim], h: &mut Health, sta
         let fresh = !st.claims.contains_key(&lc.note_id);
         if fresh {
             n.emit("WithdrawalSeen", &lc.note_id, &bind, &[("dest", lc.dest.clone()), ("amount", lc.amount.to_string()), ("open_height", lc.open_height.to_string())]);
+            if let Some(w) = hygiene::pegout_destination_advisory(&n.cfg.home, &lc.dest) {
+                log(&format!("claim {}: {w}", lc.note_id));
+            }
+            let _ = hygiene::record_operator_address(&n.cfg.home, hygiene::AddressRole::PegOut, &lc.dest, &lc.note_id);
             st.claims.insert(lc.note_id.clone(), ClaimState { note_id: lc.note_id.clone(), dest: lc.dest.clone(), amount: lc.amount, binding: bind.clone(), phase: "seen".into(), updated: now(), ..Default::default() });
         }
         let phase = st.claims[&lc.note_id].phase.clone();
@@ -1124,7 +1177,7 @@ fn operate(n: &Node, st: &mut State, ledger: &[LedgerClaim], h: &mut Health, sta
         }
         // what leaves the wallet: exact amount + PEG_OUT fee (the ledger attest needs the exact amount)
         let fronted = payout_funding_sats(lc.amount, n.cfg.pegout_fee_rate);
-        if let Some(why) = front_blocked(n.cfg.attest_ready(), n.cfg.allow_unattested) {
+        if let Some(why) = front_blocked(n.cfg.attest_ready_for(status), n.cfg.allow_unattested) {
             st.claims.get_mut(&lc.note_id).unwrap().detail = why;
             continue;
         }
@@ -1949,5 +2002,36 @@ mod front_guard_tests {
         assert!(front_blocked(Err("x".into()), true).is_none());
         let why = front_blocked(Err("no zkey".into()), false).unwrap();
         assert!(why.contains("double payout") && why.contains("no zkey"));
+    }
+}
+
+#[cfg(test)]
+mod pq_attestation_tests {
+    use super::*;
+
+    #[test]
+    fn operator_switches_to_direct_at_activation_without_groth16_keys() {
+        let st = |tip: u64| serde_json::json!({"body": {"tip_height": tip, "btc_pq_attest": {"from_height": 401}}});
+        assert!(!direct_attestation_active(&st(399)).unwrap());
+        assert!(direct_attestation_active(&st(400)).unwrap());
+        assert!(direct_attestation_active(&st(401)).unwrap());
+        assert!(!direct_attestation_active(&serde_json::json!({"tip_height": 500})).unwrap());
+        assert!(!direct_attestation_active(&serde_json::json!({"tip_height": 500, "btc_pq_attest": {"from_height": u64::MAX}})).unwrap());
+        assert!(direct_attestation_active(&serde_json::json!({"tip_height": 500, "btc_pq_attest": {}})).is_err());
+
+        let d = std::env::temp_dir().join(format!("fpl-op-pq-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = Config::load(&d);
+        cfg.bin_dir = d.clone();
+        cfg.attest_zkey.clear();
+        cfg.attest_vk_json.clear();
+        std::fs::write(d.join("falcon-pl-bitvm2-attest"), b"test").unwrap();
+        assert!(cfg.attest_ready_for(&st(399)).unwrap_err().contains("FPL_OP_ATTEST_ZKEY"));
+        assert!(cfg.attest_ready_for(&st(400)).is_ok());
+        std::fs::remove_file(d.join("falcon-pl-bitvm2-attest")).unwrap();
+        if std::env::var("FPL_ATTEST").is_err() {
+            assert!(cfg.attest_ready_for(&st(400)).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -49,6 +49,11 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         accounts: bool,
     },
+    /// Read-only SHA-256 claim leaf and inclusion path for a BTC withdrawal.
+    BtcPqClaim {
+        #[arg(long)]
+        note_id: String,
+    },
     /// Read-only health snapshot (`falcon.health.v1`) as JSON.
     Health {
         /// Recent log warnings/errors to include (1-64, default 20).
@@ -3407,6 +3412,9 @@ async fn run() -> Result<()> {
             seats,
             t,
         } => {
+            // retired: Cmd::FrostDkgPart1 {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let t = if t == 0 {
                 fd_pl::vault::threshold(seats.len() as u32) as u16
             } else {
@@ -3422,6 +3430,9 @@ async fn run() -> Result<()> {
             seat,
             seats,
         } => {
+            // retired: Cmd::FrostDkgPart2 {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let out = fd_pl::frost_vault::dkg_part2(&seats, &seat, &keys_dir)
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("r2 packages {} for seat {seat}", out.len());
@@ -3431,6 +3442,9 @@ async fn run() -> Result<()> {
             seat,
             seats,
         } => {
+            // retired: Cmd::FrostDkgPart3 {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let fp = fd_pl::frost_vault::dkg_part3(&seats, &seat, &keys_dir)
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("share {}", fd_pl::frost_vault::share_path(&keys_dir, &seat).display());
@@ -3439,6 +3453,9 @@ async fn run() -> Result<()> {
             println!("n={} t={} scheme={}", fp.n, fp.t, fp.scheme);
         }
         Cmd::FrostSignRound1 { keys_dir, seat } => {
+            // retired: Cmd::FrostSignRound1 { keys_dir, seat } => {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let p = fd_pl::frost_vault::sign_round1(&keys_dir, &seat).map_err(|e| anyhow::anyhow!(e))?;
             println!("commit {}", p.display());
         }
@@ -3448,6 +3465,9 @@ async fn run() -> Result<()> {
             seats,
             signing_package,
         } => {
+            // retired: Cmd::FrostSignRound2 {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let raw = std::fs::read_to_string(&signing_package)?;
             let pkg: frost_secp256k1_tr::SigningPackage =
                 serde_json::from_str(&raw).context("signing package")?;
@@ -3462,6 +3482,9 @@ async fn run() -> Result<()> {
             signing_package,
             message_hex,
         } => {
+            // retired: Cmd::FrostAggregate {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let _ = message_hex;
             let raw = std::fs::read_to_string(&signing_package)?;
             let pkg: frost_secp256k1_tr::SigningPackage =
@@ -3485,6 +3508,9 @@ async fn run() -> Result<()> {
             message_hex,
             out,
         } => {
+            // retired: Cmd::FrostMakePackage {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let msg = hex::decode(message_hex.trim().trim_start_matches("0x")).context("message_hex")?;
             let pkg = fd_pl::frost_vault::make_signing_package(&seats, &signers, &keys_dir, &msg)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -3498,6 +3524,9 @@ async fn run() -> Result<()> {
             fee,
             vault_spk,
         } => {
+            // retired: Cmd::BtcFrostKeypathUnsigned {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let parts: Vec<&str> = utxo.split(':').collect();
             if parts.len() != 3 {
                 bail!("utxo must be txid:vout:sats");
@@ -3531,6 +3560,9 @@ async fn run() -> Result<()> {
             vault_spk,
             sig_hex,
         } => {
+            // retired: Cmd::BtcFrostKeypathFinish {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let parts: Vec<&str> = utxo.split(':').collect();
             if parts.len() != 3 {
                 bail!("utxo must be txid:vout:sats");
@@ -3568,6 +3600,9 @@ async fn run() -> Result<()> {
             from,
             abort_seed_file,
         } => {
+            // retired: Cmd::BtcFrostKickoffUnsigned {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let parts: Vec<&str> = utxo.split(':').collect();
             if parts.len() != 3 {
                 bail!("utxo must be txid:vout:sats");
@@ -3608,6 +3643,9 @@ async fn run() -> Result<()> {
             abort_seed_file,
             sig_hex,
         } => {
+            // retired: Cmd::BtcFrostKickoffFinish {
+            fd_pl::frost_vault::assert_testnet3_custody_retired().map_err(|e| anyhow::anyhow!(e))?;
+
             let parts: Vec<&str> = utxo.split(':').collect();
             if parts.len() != 3 {
                 bail!("utxo must be txid:vout:sats");
@@ -4023,6 +4061,10 @@ async fn run() -> Result<()> {
                 },
             )
             .await?;
+            print_reply(&r)?;
+        }
+        Cmd::BtcPqClaim { note_id } => {
+            let r = rpc(&args.addr, WireMsg::BtcPqClaimReq { note_id }).await?;
             print_reply(&r)?;
         }
         Cmd::Health { warnings } => {
@@ -4860,11 +4902,27 @@ async fn run() -> Result<()> {
         }
         Cmd::Operator { account, body, amount, fee, scheme, keys_dir, network_id } => {
             let b: TxBody = serde_json::from_str(&body)?;
+            // Generic operator submissions must not submit Groth16 after PQ activation.
+            if let TxBody::Bitvm2AttestV2 { attest } = &b {
+                if attest.proof_system != fd_pl::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1 {
+                    let st = rpc(&args.addr, WireMsg::StatusReq { include_accounts: false, brief: true }).await?;
+                    match st {
+                        WireMsg::Status { body } => {
+                            if fd_pl::btc_pq::status_uses_direct(&body).map_err(|e| anyhow::anyhow!(e))? {
+                                bail!(fd_pl::btc_pq::GROTH16_REFUSED);
+                            }
+                        }
+                        WireMsg::Err { msg } => bail!(msg),
+                        other => bail!("unexpected status: {other:?}"),
+                    }
+                }
+            }
             if !matches!(
                 b,
                 TxBody::OperatorRegister { .. }
                     | TxBody::OperatorHeartbeat { .. }
                     | TxBody::OperatorUnbond
+        | TxBody::OperatorRotateKeys { .. }
                     | TxBody::OperatorGraphBind { .. }
                     | TxBody::OperatorSlash { .. }
                     | TxBody::Btc4PegIn { .. }
