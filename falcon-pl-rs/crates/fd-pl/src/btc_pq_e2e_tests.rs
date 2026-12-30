@@ -4,13 +4,13 @@
 //! - Operator registration & key rotation (`OperatorRotateKeys`) with grace window & cooldown
 //! - Frozen Testnet3 Shamir/FROST retirement guard
 //! - Single-use BTC4 deposit address reuse blocking
-//! - Full peg-out flow through the SHA-256 claim tree + `stark-sha256-v1` FRI STARK
+//! - Full peg-out flow through the SHA-256 claim tree + `sha256-direct-v1` direct SHA-256 check
 //!   attestation (zero Groth16 / zero VK), plus cheat rejection & disprove verification.
 
 use crate::bitvm;
 use crate::bitvm2_exit::{
-    checkpoint_header_hash, pegout_txid_bytes, prove_withdraw_stark_hex, Bitvm2Status,
-    StarkWithdrawStatement, BITVM2_PROOF_STARK_SHA256_V1,
+    checkpoint_header_hash, pegout_txid_bytes, prove_withdraw_direct_hex, Bitvm2Status,
+    PqWithdrawStatement, BITVM2_PROOF_SHA256_DIRECT_V1,
 };
 use crate::bridge::{Bitvm2AttestV2, RailHeader, RailState, RAIL_BTC4};
 use crate::btc_spv;
@@ -40,7 +40,7 @@ fn minimal_btc_tx_paying(sats: u64, spk: &[u8]) -> (String, String) {
 }
 
 #[test]
-fn e2e_pq_stark_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
+fn e2e_pq_direct_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
     let mut rail = RailState::new(RAIL_BTC4);
     let dest_addr = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
     let dest_h160 = bitvm::dest_h160_from_address(dest_addr).unwrap();
@@ -99,12 +99,12 @@ fn e2e_pq_stark_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
         prev = bh.hash_display;
     }
 
-    // 5. Generate real stark-sha256-v1 FRI STARK proof (ZERO Groth16 VK!)
+    // 5. Generate real sha256-direct-v1 direct inclusion proof (ZERO Groth16 VK!)
     let mut claim_root = [0u8; 32];
     claim_root.copy_from_slice(&hex::decode(&rail.bitvm2_pq_claim_root).unwrap());
     let pegout_bytes = pegout_txid_bytes(&pegout_txid_display).unwrap();
     let header_hash = checkpoint_header_hash(ckpt_height, &ckpt_ledger_hash);
-    let stmt = StarkWithdrawStatement {
+    let stmt = PqWithdrawStatement {
         note_id: "note-pq-1".into(),
         dest_h160,
         amount,
@@ -115,10 +115,10 @@ fn e2e_pq_stark_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
         operator: "op1".into(),
     };
     let (proof_hex, public_hex, digest_hex) =
-        prove_withdraw_stark_hex(&stmt, &rail.bitvm2_pq_claim_leaves).unwrap();
+        prove_withdraw_direct_hex(&stmt, &rail.bitvm2_pq_claim_leaves).unwrap();
 
     let attest = Bitvm2AttestV2 {
-        proof_system: BITVM2_PROOF_STARK_SHA256_V1.into(),
+        proof_system: BITVM2_PROOF_SHA256_DIRECT_V1.into(),
         note_id: "note-pq-1".into(),
         claim_txid_hex: "dd".repeat(32),
         checkpoint_height: ckpt_height,
@@ -142,7 +142,7 @@ fn e2e_pq_stark_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
     let wrong_op_err = rail
         .attest_bitvm2_claim_v2_ex(&attest, "evil-op", &[], 200, true)
         .unwrap_err();
-    assert!(wrong_op_err.contains("pq stark"), "{wrong_op_err}");
+    assert!(wrong_op_err.contains("pq direct"), "{wrong_op_err}");
 
     // 5c. Cheat attempt (tampered digest) refused
     let mut bad_attest = attest.clone();
@@ -158,16 +158,16 @@ fn e2e_pq_stark_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
         .attest_bitvm2_claim_v2_ex(&poisoned_root_attest, "op1", &[], 200, true)
         .is_err());
 
-    // 6. Honest PQ STARK attestation succeeds with EMPTY Groth16 VK (&[])!
+    // 6. Honest PQ direct attestation succeeds with EMPTY Groth16 VK (&[])!
     rail.attest_bitvm2_claim_v2_ex(&attest, "op1", &[], 200, true)
         .unwrap();
     let stored = rail.bitvm2_claims.get("note-pq-1").unwrap();
     assert_eq!(stored.status, Bitvm2Status::ClaimPosted);
-    assert_eq!(stored.proof_system, BITVM2_PROOF_STARK_SHA256_V1);
+    assert_eq!(stored.proof_system, BITVM2_PROOF_SHA256_DIRECT_V1);
 
-    // 7. Disprove check re-verifies the stored PQ STARK proof (no Groth16 VK) -> honest claim survives
+    // 7. Disprove check re-verifies the stored PQ direct proof (no Groth16 VK) -> honest claim survives
     let disproved = rail.disprove_bitvm2_v2_ex("note-pq-1", &[], true).unwrap();
-    assert!(!disproved, "honest stark-sha256-v1 claim must not be disproved");
+    assert!(!disproved, "honest sha256-direct-v1 claim must not be disproved");
 }
 
 #[test]
@@ -284,3 +284,171 @@ fn shared_pool_returning_users_deposit_trade_and_withdraw_repeatedly() {
     assert!(hygiene.record_single_use(AddressRole::OperatorFronting, "tb1qopfront1", "w-bob-1", 101).is_err());
 }
 
+
+/// Build a PQ-active rail with one open withdrawal, a checkpoint and a confirmed peg-out,
+/// and return it with an honest sha256-direct-v1 attestation.
+fn pq_direct_fixture(note: &str, dest_addr: &str, amount: u64) -> (RailState, Bitvm2AttestV2) {
+    let mut rail = RailState::new(RAIL_BTC4);
+    let dest_h160 = bitvm::dest_h160_from_address(dest_addr).unwrap();
+    rail.open_bitvm2_withdraw_ex(note, "alice", dest_addr, amount, 100, true)
+        .unwrap();
+    let ckpt_height = 128u64;
+    let ckpt_ledger_hash = "ab".repeat(32);
+    rail.fpl_checkpoints.insert(ckpt_height, ckpt_ledger_hash.clone());
+    let mut spk = vec![0x00, 0x14];
+    spk.extend_from_slice(&dest_h160);
+    let (raw_tx_hex, txid) = minimal_btc_tx_paying(amount, &spk);
+    let bits = 0x207f_ffff;
+    let t0 = 1_760_000_000u32;
+    let b0 = btc_spv::mine_header(&"00".repeat(32), &txid, bits, t0).unwrap();
+    rail.submit_header(RailHeader { height: 500, hash: String::new(), parent_hash: String::new(), merkle_root: String::new(), raw: b0.raw_hex.clone() }).unwrap();
+    let mut prev = b0.hash_display.clone();
+    for i in 1..=6u64 {
+        let bh = btc_spv::mine_header(&prev, &"cc".repeat(32), bits, t0 + i as u32).unwrap();
+        rail.submit_header(RailHeader { height: 500 + i, hash: String::new(), parent_hash: String::new(), merkle_root: String::new(), raw: bh.raw_hex.clone() }).unwrap();
+        prev = bh.hash_display;
+    }
+    let mut claim_root = [0u8; 32];
+    claim_root.copy_from_slice(&hex::decode(&rail.bitvm2_pq_claim_root).unwrap());
+    let stmt = PqWithdrawStatement {
+        note_id: note.into(),
+        dest_h160,
+        amount,
+        checkpoint_height: ckpt_height,
+        checkpoint_header_hash: checkpoint_header_hash(ckpt_height, &ckpt_ledger_hash),
+        pegout_txid: pegout_txid_bytes(&txid).unwrap(),
+        claim_root,
+        operator: "op1".into(),
+    };
+    let (proof_hex, public_hex, digest_hex) =
+        prove_withdraw_direct_hex(&stmt, &rail.bitvm2_pq_claim_leaves).unwrap();
+    let attest = Bitvm2AttestV2 {
+        proof_system: BITVM2_PROOF_SHA256_DIRECT_V1.into(),
+        note_id: note.into(),
+        claim_txid_hex: "dd".repeat(32),
+        checkpoint_height: ckpt_height,
+        btc_height: 500,
+        pegout_raw_tx_hex: raw_tx_hex,
+        merkle_path: vec![],
+        merkle_index: 0,
+        dest_lock_abort_commit_hex: String::new(),
+        proof_hex,
+        public_hex,
+        statement_digest_hex: digest_hex,
+    };
+    (rail, attest)
+}
+
+fn tamper_proof(proof_hex: &str, f: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut v: serde_json::Value = serde_json::from_slice(&hex::decode(proof_hex).unwrap()).unwrap();
+    f(&mut v);
+    hex::encode(serde_json::to_vec(&v).unwrap())
+}
+
+#[test]
+fn pq_direct_attest_rejects_cheats_replay_and_malformed_input() {
+    let dest = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    let (rail, attest) = pq_direct_fixture("note-pq-c", dest, 100_000);
+
+    let reject = |a: &Bitvm2AttestV2, op: &str, label: &str| {
+        let mut r = rail.clone();
+        assert!(r.attest_bitvm2_claim_v2_ex(a, op, &[], 200, true).is_err(), "{label}");
+        assert_eq!(r.bitvm2_claims["note-pq-c"].status, Bitvm2Status::AwaitingPegout, "{label}");
+    };
+
+    // wrong leaf (note id in the carried leaf data)
+    let mut a = attest.clone();
+    a.proof_hex = tamper_proof(&a.proof_hex, |v| v["note_id"] = "note-other".into());
+    reject(&a, "op1", "wrong leaf note");
+    // tampered amount / destination in the carried leaf data
+    let mut a = attest.clone();
+    a.proof_hex = tamper_proof(&a.proof_hex, |v| v["amount"] = 100_001u64.into());
+    reject(&a, "op1", "tampered amount");
+    let mut a = attest.clone();
+    a.proof_hex = tamper_proof(&a.proof_hex, |v| v["dest_h160_hex"] = "44".repeat(20).into());
+    reject(&a, "op1", "tampered destination");
+    // wrong path / wrong index
+    let mut a = attest.clone();
+    a.proof_hex = tamper_proof(&a.proof_hex, |v| {
+        let s = v["siblings_hex"][0].as_str().unwrap().to_string();
+        let mut b = hex::decode(&s).unwrap();
+        b[0] ^= 1;
+        v["siblings_hex"][0] = hex::encode(b).into();
+    });
+    reject(&a, "op1", "wrong path");
+    let mut a = attest.clone();
+    a.proof_hex = tamper_proof(&a.proof_hex, |v| v["leaf_index"] = 7u32.into());
+    reject(&a, "op1", "wrong index");
+    // wrong root: stored PQ root differs from the one the path folds to
+    let mut r = rail.clone();
+    let mut root = hex::decode(&r.bitvm2_pq_claim_root).unwrap();
+    root[0] ^= 1;
+    r.bitvm2_pq_claim_root = hex::encode(root);
+    let mut a = attest.clone();
+    a.public_hex[0] = r.bitvm2_pq_claim_root.clone();
+    assert!(r.attest_bitvm2_claim_v2_ex(&a, "op1", &[], 200, true).is_err(), "wrong root");
+    // tampered peg-out tx: pays a different amount
+    let mut a = attest.clone();
+    let dest_h160 = bitvm::dest_h160_from_address(dest).unwrap();
+    let mut spk = vec![0x00, 0x14];
+    spk.extend_from_slice(&dest_h160);
+    a.pegout_raw_tx_hex = minimal_btc_tx_paying(99_999, &spk).0;
+    reject(&a, "op1", "tampered pegout tx");
+    // wrong checkpoint
+    let mut a = attest.clone();
+    a.checkpoint_height = 64;
+    reject(&a, "op1", "wrong checkpoint");
+    // retired STARK id and unknown ids are refused
+    let mut a = attest.clone();
+    a.proof_system = "stark-sha256-v1".into();
+    reject(&a, "op1", "retired stark id");
+    // malformed proofs
+    for bad in ["", "zz", "7b7d", "00"] {
+        let mut a = attest.clone();
+        a.proof_hex = bad.into();
+        reject(&a, "op1", "malformed proof");
+    }
+    let mut a = attest.clone();
+    a.proof_hex = "ab".repeat(20_000);
+    reject(&a, "op1", "oversized proof");
+    let mut a = attest.clone();
+    a.public_hex.clear();
+    reject(&a, "op1", "missing public root");
+
+    // honest attestation, then replay / double-claim refused
+    let mut r = rail.clone();
+    r.attest_bitvm2_claim_v2_ex(&attest, "op1", &[], 200, true).unwrap();
+    let replay = r.attest_bitvm2_claim_v2_ex(&attest, "op1", &[], 201, true).unwrap_err();
+    assert!(replay.contains("not awaiting attest"), "{replay}");
+    assert!(!r.disprove_bitvm2_v2_ex("note-pq-c", &[], true).unwrap());
+    assert!(!r.disprove_bitvm2_v2_ex("note-pq-c", &[], false).unwrap());
+
+    // a stored direct proof that no longer matches the claim is disproved
+    let mut bad = r.clone();
+    bad.bitvm2_claims.get_mut("note-pq-c").unwrap().proof_hex = "7b7d".into();
+    assert!(bad.disprove_bitvm2_v2_ex("note-pq-c", &[], true).unwrap());
+    let mut bad = r.clone();
+    bad.bitvm2_claims.get_mut("note-pq-c").unwrap().operator = "evil-op".into();
+    assert!(bad.disprove_bitvm2_v2_ex("note-pq-c", &[], true).unwrap());
+}
+
+#[test]
+fn rotation_grace_window_key_lookups_follow_accepts_btc_key() {
+    let p = OperatorParams::default();
+    let mut reg = crate::operator_registry::OperatorRegistry::default();
+    let k1 = "11".repeat(32);
+    let k2 = "22".repeat(32);
+    reg.register_ex(&p, "op1", &k1, "", "", 100_000, 5_000, 10).unwrap();
+    reg.rotate_keys("op1", &k2, "", "", 5).unwrap();
+    let in_grace = 5 + KEY_ROTATION_GRACE_EPOCHS;
+    let after = in_grace + 1;
+    assert_eq!(reg.account_for_btc_key_at(&k1, in_grace).as_deref(), Some("op1"));
+    assert_eq!(reg.account_for_btc_key_at(&k2, after).as_deref(), Some("op1"));
+    assert_eq!(reg.account_for_btc_key_at(&k1, after), None);
+    assert_eq!(reg.account_for_btc_key_at(&"99".repeat(32), 5), None);
+    assert_eq!(reg.btc_keys_accepted_at("op1", in_grace), vec![k2.clone(), k1.clone()]);
+    assert_eq!(reg.btc_keys_accepted_at("op1", after), vec![k2.clone()]);
+    assert!(reg.btc_keys_accepted_at("nobody", 5).is_empty());
+    // top-up naming rule uses the same predicate
+    assert!(reg.accepts_btc_key("op1", &k1.to_uppercase(), in_grace));
+}

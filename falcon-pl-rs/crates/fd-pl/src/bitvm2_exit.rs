@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 pub use fd_pl_bitvm2::pq_claim_tree::{
     sha256_claim_leaf, sha256_claim_leaf_hex, sha256_claim_root_hex, sha256_leaf_index,
 };
-pub use fd_pl_bitvm2::pq_stark::{
-    pq_statement_digest, pq_statement_digest_hex, prove_withdraw_stark, prove_withdraw_stark_hex,
-    verify_withdraw_stark, verify_withdraw_stark_hex, StarkWithdrawProof, StarkWithdrawStatement,
-    BITVM2_PROOF_GROTH16_V1, BITVM2_PROOF_STARK_SHA256_V1,
+pub use fd_pl_bitvm2::pq_direct::{
+    build_direct_proof, parse_claim_root_hex, pq_direct_statement_digest,
+    pq_direct_statement_digest_hex, prove_withdraw_direct_hex, verify_withdraw_direct_hex,
+    PqDirectWithdrawProof, PqWithdrawStatement, BITVM2_PROOF_GROTH16_V1,
+    BITVM2_PROOF_SHA256_DIRECT_V1,
 };
 pub use fd_pl_bitvm2::protocol::claim_id as bitvm2_claim_id;
 pub use fd_pl_bitvm2::withdraw_ops::{

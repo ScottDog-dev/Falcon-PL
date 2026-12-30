@@ -11,7 +11,7 @@ pub mod groth16;
 pub mod instance;
 pub mod leaf;
 pub mod pq_claim_tree;
-pub mod pq_stark;
+pub mod pq_direct;
 pub mod protocol;
 pub mod snarkjs_io;
 pub mod spend;

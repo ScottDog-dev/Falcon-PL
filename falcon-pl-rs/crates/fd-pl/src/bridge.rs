@@ -430,7 +430,8 @@ pub struct UserVaultMeta {
 /// M1 attestation body (see [`RailState::attest_bitvm2_claim_v2`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Bitvm2AttestV2 {
-    /// Proof system: empty or `groth16-bn254-v1` (legacy), or `stark-sha256-v1` (PQ FRI STARK).
+    /// Proof system: empty or `groth16-bn254-v1` (legacy), or `sha256-direct-v1`
+    /// (PQ direct SHA-256 claim-tree inclusion check, from the PQ activation height).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proof_system: String,
     pub note_id: String,
@@ -2317,8 +2318,9 @@ impl RailState {
         self.attest_bitvm2_claim_v2_ex(a, operator, vk_bytes, applying_height, false)
     }
 
-    /// M1/PQ attestation: supports legacy Groth16 (`groth16-bn254-v1`) and
-    /// post-quantum FRI STARK (`stark-sha256-v1`) when `pq_attest_active` is true.
+    /// M1/PQ attestation: supports legacy Groth16 (`groth16-bn254-v1`) and the
+    /// post-quantum direct SHA-256 claim-tree check (`sha256-direct-v1`) when
+    /// `pq_attest_active` is true.
     pub fn attest_bitvm2_claim_v2_ex(
         &mut self,
         a: &Bitvm2AttestV2,
@@ -2327,14 +2329,23 @@ impl RailState {
         applying_height: u64,
         pq_attest_active: bool,
     ) -> Result<(), String> {
-        let is_stark = a.proof_system == crate::bitvm2_exit::BITVM2_PROOF_STARK_SHA256_V1;
-        if is_stark {
+        let is_pq_direct = a.proof_system == crate::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1;
+        if is_pq_direct {
             if !pq_attest_active {
-                return Err("bitvm2 v2: stark-sha256-v1 attest before PQ activation height".into());
+                return Err("bitvm2 v2: sha256-direct-v1 attest before PQ activation height".into());
+            }
+            if a.proof_hex.len() > fd_pl_bitvm2::pq_direct::MAX_DIRECT_PROOF_HEX_LEN
+                || a.public_hex.len() > 16
+                || a.statement_digest_hex.len() > 64
+                || a.note_id.len() > fd_pl_bitvm2::pq_direct::MAX_DIRECT_ID_LEN
+                || operator.len() > fd_pl_bitvm2::pq_direct::MAX_DIRECT_ID_LEN
+            {
+                return Err("bitvm2 pq attest: attestation field exceeds size bound".into());
             }
         } else {
             if !a.proof_system.is_empty() && a.proof_system != crate::bitvm2_exit::BITVM2_PROOF_GROTH16_V1 {
-                return Err(format!("bitvm2 v2: unknown proof_system {}", a.proof_system));
+                let shown: String = a.proof_system.chars().take(64).collect();
+                return Err(format!("bitvm2 v2: unknown proof_system {shown}"));
             }
             if vk_bytes.is_empty() {
                 return Err("bitvm2 v2: no ceremony verifying key in this release".into());
@@ -2421,20 +2432,17 @@ impl RailState {
         }
         let pegout = crate::bitvm2_exit::pegout_txid_bytes(&pegout_display)?;
         let header = crate::bitvm2_exit::checkpoint_header_hash(a.checkpoint_height, &ckpt_hash);
-        if is_stark {
-            let root_bytes = hex::decode(&self.bitvm2_pq_claim_root)
-                .map_err(|e| format!("bitvm2 pq claim root hex: {e}"))?;
-            if root_bytes.len() != 32 {
-                return Err("bitvm2 pq claim root missing or invalid".into());
-            }
+        if is_pq_direct {
+            // Direct post-quantum check: the claim leaf (note id, dest, amount) and
+            // its SHA-256 Merkle path must fold to the active stored PQ claim root.
+            let claim_root = crate::bitvm2_exit::parse_claim_root_hex(&self.bitvm2_pq_claim_root)
+                .map_err(|_| "bitvm2 pq claim root missing or invalid".to_string())?;
             if a.public_hex.is_empty()
                 || !a.public_hex[0].eq_ignore_ascii_case(&self.bitvm2_pq_claim_root)
             {
                 return Err("bitvm2 pq attest: public_hex[0] must match active bitvm2_pq_claim_root".into());
             }
-            let mut claim_root = [0u8; 32];
-            claim_root.copy_from_slice(&root_bytes);
-            let stmt = crate::bitvm2_exit::StarkWithdrawStatement {
+            let stmt = crate::bitvm2_exit::PqWithdrawStatement {
                 note_id: a.note_id.clone(),
                 dest_h160,
                 amount: c.amount,
@@ -2444,7 +2452,7 @@ impl RailState {
                 claim_root,
                 operator: operator.to_string(),
             };
-            crate::bitvm2_exit::verify_withdraw_stark_hex(
+            crate::bitvm2_exit::verify_withdraw_direct_hex(
                 &stmt,
                 &a.proof_hex,
                 &a.statement_digest_hex,
@@ -2474,10 +2482,10 @@ impl RailState {
             &a.statement_digest_hex,
         )?;
         if let Some(cl) = self.bitvm2_claims.get_mut(&a.note_id) {
-            // Only populate proof_system for stark-sha256-v1 so pre-activation Groth16
+            // Only populate proof_system for sha256-direct-v1 so pre-activation Groth16
             // claims keep byte-identical serialized state (proof_system remains empty).
-            if is_stark {
-                cl.proof_system = crate::bitvm2_exit::BITVM2_PROOF_STARK_SHA256_V1.to_string();
+            if is_pq_direct {
+                cl.proof_system = crate::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1.to_string();
             }
             cl.checkpoint_height = a.checkpoint_height;
             cl.pegout_btc_height = a.btc_height;
@@ -2509,8 +2517,8 @@ impl RailState {
             .get(note_id)
             .ok_or_else(|| "no bitvm2 claim".to_string())?
             .clone();
-        let is_stark = c.proof_system == crate::bitvm2_exit::BITVM2_PROOF_STARK_SHA256_V1;
-        if !is_stark && vk_bytes.is_empty() {
+        let is_pq_direct = c.proof_system == crate::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1;
+        if !is_pq_direct && vk_bytes.is_empty() {
             return Err("bitvm2 v2: no ceremony verifying key in this release".into());
         }
         if c.status != crate::bitvm2_exit::Bitvm2Status::Challenged
@@ -2529,33 +2537,34 @@ impl RailState {
         let dest_h160 = bitvm::dest_h160_from_address(&c.dest)?;
         let pegout = crate::bitvm2_exit::pegout_txid_bytes(&c.pegout_txid_hex)?;
         let header = crate::bitvm2_exit::checkpoint_header_hash(c.checkpoint_height, &ckpt_hash);
-        let verdict = if is_stark {
+        let verdict = if is_pq_direct {
+            // Re-check the stored direct proof. With `stored_root` (fix B) the root
+            // recorded at attest time (public_hex[0]) is used, so later appends or
+            // pruning of settled leaves cannot make an honest claim look disproved.
             let root_src = if stored_root && !c.public_hex.is_empty() {
                 c.public_hex[0].as_str()
             } else {
                 self.bitvm2_pq_claim_root.as_str()
             };
-            match hex::decode(root_src) {
-                Ok(root_bytes) if root_bytes.len() == 32 => {
-                let mut claim_root = [0u8; 32];
-                claim_root.copy_from_slice(&root_bytes);
-                let stmt = crate::bitvm2_exit::StarkWithdrawStatement {
-                    note_id: note_id.to_string(),
-                    dest_h160,
-                    amount: c.amount,
-                    checkpoint_height: c.checkpoint_height,
-                    checkpoint_header_hash: header,
-                    pegout_txid: pegout,
-                    claim_root,
-                    operator: c.operator.clone(),
-                };
-                crate::bitvm2_exit::verify_withdraw_stark_hex(
-                    &stmt,
-                    &c.proof_hex,
-                    &c.statement_digest_hex,
-                )
+            match crate::bitvm2_exit::parse_claim_root_hex(root_src) {
+                Ok(claim_root) => {
+                    let stmt = crate::bitvm2_exit::PqWithdrawStatement {
+                        note_id: note_id.to_string(),
+                        dest_h160,
+                        amount: c.amount,
+                        checkpoint_height: c.checkpoint_height,
+                        checkpoint_header_hash: header,
+                        pegout_txid: pegout,
+                        claim_root,
+                        operator: c.operator.clone(),
+                    };
+                    crate::bitvm2_exit::verify_withdraw_direct_hex(
+                        &stmt,
+                        &c.proof_hex,
+                        &c.statement_digest_hex,
+                    )
                 }
-                _ => Err("bitvm2 pq claim root invalid".into()),
+                Err(_) => Err("bitvm2 pq claim root invalid".into()),
             }
         } else if stored_root {
             crate::bitvm2_exit::verify_stored_withdraw_attest_vk_bytes(

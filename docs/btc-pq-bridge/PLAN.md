@@ -16,22 +16,22 @@ A bridge is only as quantum-safe as its weakest side. Bitcoin itself does not ye
 |---|---|---|
 | Falcon consensus & accounts | **PQ now** | Falcon-512 |
 | BTC peg-in verification on Falcon (SPV) | **PQ now** | Double-SHA-256 headers + Merkle proof |
-| **Falcon-side BTC4 withdrawal attestation** | **PQ now (Milestone 1)** | **Hash-based FRI STARK (`stark-sha256-v1`) + SHA-256 claim tree, zero trusted setup** |
+| **Falcon-side BTC4 withdrawal attestation** | **PQ now (Milestone 1)** | **Direct SHA-256 claim-tree inclusion check (`sha256-direct-v1`), zero trusted setup** |
 | BitVM2 assertion commitments | **PQ now** | Lamport/WOTS SHA-256 one-time signatures (`winternitz.rs`) |
 | **Custody & key hygiene** | **Hardened now (Milestone 2)** | Single-use fronting/payout/peg-out addresses, deposit address reuse blocked, operator key rotation, frozen Testnet3 Shamir/FROST removed |
 | **Bitcoin custody output format** | **BIP-360 ready (Milestone 3)** | Versioned `CustodyOutputScheme` (`V1TaprootNums` live now; `V2Bip360P2mr` SegWit v2 `OP_2 <32B merkle root>` / `bc1z`/`tb1z`/`bcrt1z` ready to activate + UTXO sweep tooling) |
 | Bitcoin UTXO spending (short-exposure mempool security) | **Waits on Bitcoin** | Requires BIP-360 (P2MR) + a Bitcoin PQ signature opcode (e.g. SLH-DSA / Falcon / ML-DSA in tapscript) |
 | Bitcoin-side BitVM2 Disprove verifier | **Waits on Bitcoin** | Currently BN254 Groth16 chunks in Script; STARK verification in Script requires Bitcoin Script upgrades |
 
-**Public-copy rule:** Never claim the entire BTC bridge is fully post-quantum until Bitcoin activates BIP-360 and PQ signatures. The accurate claim after Milestones 1–5 is: *"Falcon's side of the BTC bridge is post-quantum (hash-based STARKs, SHA-256 claim tree, Falcon-512, zero trusted setup), and Bitcoin custody is built on a versioned output layer ready to migrate to BIP-360 (P2MR) as soon as Bitcoin activates it."*
+**Public-copy rule:** Never claim the entire BTC bridge is fully post-quantum until Bitcoin activates BIP-360 and PQ signatures. The accurate claim after Milestones 1–5 is: *"Falcon's side of the BTC bridge is post-quantum (direct SHA-256 claim-tree check, Falcon-512, zero trusted setup), and Bitcoin custody is built on a versioned output layer ready to migrate to BIP-360 (P2MR) as soon as Bitcoin activates it."*
 
 ---
 
 ## 2. Threat Model & Hash-Based Options Usable on Bitcoin Today
 
 ### 2.1 Threats addressed now
-1. **Elliptic-curve / pairing break on Falcon-side withdrawal attestation:** Eliminated by replacing BN254 Groth16 + MiMC with a hash-based FRI STARK over a prime field using SHA-256 Fiat-Shamir transcripts and a domain-separated SHA-256 claim tree (`fpl-btc-claim-v1`). No trusted setup, no powers-of-tau, no pairing curves.
-2. **Long-exposure quantum attacks on Bitcoin deposit outputs:** Mitigated today by `V1TaprootNums` (P2TR with a provably unspendable NUMS internal key, so no public key is exposed on-chain until spend) combined with strict single-use addresses (never reusing deposit, fronting, payout, or peg-out addresses). Fully eliminated at consensus level once `V2Bip360P2mr` activates (BIP-360 removes the key-path and elliptic-curve tweak completely).
+1. **Elliptic-curve / pairing break on Falcon-side withdrawal attestation:** Eliminated by replacing BN254 Groth16 + MiMC with a direct SHA-256 claim-tree inclusion check (domain-separated SHA-256 leaves and nodes) (`fpl-btc-claim-v1`). No trusted setup, no powers-of-tau, no pairing curves.
+2. **Long-exposure quantum attacks on Bitcoin deposit outputs:** Mitigated today by `V1TaprootNums` (P2TR with a provably unspendable NUMS internal key, so no public key is exposed on-chain until spend) combined with strict single-use bridge/operator addresses (never reusing bridge-generated deposit, fronting, payout, or change addresses; user-chosen peg-out destinations may repeat, warning only). Fully eliminated at consensus level once `V2Bip360P2mr` activates (BIP-360 removes the key-path and elliptic-curve tweak completely).
 3. **Deposit address reuse & UTXO confusion:** Blocked in both `fpl_bridge_intake.py` and Falcon rail state, with automated tests verifying a reused deposit address is rejected.
 4. **Long-lived operator/committee key compromise:** Mitigated by adding on-chain `OperatorRotateKeys` with an epoch grace window so in-flight BitVM2 graphs settle cleanly while new peg-ins bind to rotated keys.
 5. **Accidental reactivation of custodial Testnet3 Shamir/FROST code:** Eliminated by deleting active Testnet3 Shamir/FROST DKG, signing, and spend paths from CLI and runtime while preserving only minimal read-only state deserialization for historical ledger replay.
@@ -45,22 +45,28 @@ A bridge is only as quantum-safe as its weakest side. Bitcoin itself does not ye
 
 ## 3. Architecture & Milestones
 
-### Milestone 1 — Post-Quantum Withdrawal Attestation (`stark-sha256-v1`) + SHA-256 Claim Tree
+### Milestone 1 — Post-Quantum Withdrawal Attestation (`sha256-direct-v1`) + SHA-256 Claim Tree
 - **SHA-256 Claim Tree (`fd-pl-bitvm2::pq_claim_tree`):**
   - Domain-separated leaf: `SHA256("fpl-btc-claim-leaf-v1|" || note_id || "|" || dest_h160 || amount_le)`.
   - Binary SHA-256 Merkle tree (`SHA256("fpl-btc-claim-node-v1|" || left || right)`), zero BN254/MiMC dependency, deterministic root for any number of leaves.
   - Stored alongside legacy fields in `RailState` (`bitvm2_pq_claim_leaves`, `bitvm2_pq_claim_root`) with backward-compatible `#[serde(default)]` so existing testnet snapshots load cleanly.
-- **Hash-Based FRI STARK Prover & Verifier (`fd-pl-bitvm2::pq_stark`):**
-  - Our own pure-Rust STARK verifier (and prover) over the Goldilocks prime field (`p = 2^64 - 2^32 + 1`) with SHA-256 Merkle commitments, SHA-256 Fiat-Shamir transcript, DEEP-ALI OOD evaluation, and multi-round FRI folding + query opening checks.
-  - **Proved statement:**
-    1. Execution trace checks algebraic commitment to the withdrawal tuple `(note_id_hash, dest_h160, amount, checkpoint_height, checkpoint_header_hash, pegout_txid, claim_root, operator_hash)` and computes the canonical `statement_digest` binding all public inputs.
-    2. Authenticated SHA-256 Merkle path opening proves `claim_leaf` is a member of `claim_root` at `leaf_index`.
-    3. All public inputs are bound into the Fiat-Shamir transcript before any challenge is drawn, preventing proof malleability or cross-claim replay.
-  - **Height-gated activation in `fd-pl`:**
-    - `Bitvm2AttestV2` gains `#[serde(default)] pub proof_system: String` (empty / `"groth16-bn254-v1"` for legacy pre-activation heights; `"stark-sha256-v1"` for PQ heights).
-    - New height gate `btc_pq_attest_from_height(network_id)` (`u64::MAX` on public testnet 2300 until Scott approves activation; configurable via `FPL_BTC_PQ_ATTEST_FROM_HEIGHT` on devnets/regtest/tests).
-    - Once active, `"stark-sha256-v1"` is verified with zero Groth16/VK dependency, and Groth16 attestations can be rejected once the PQ-only cutoff is reached.
-  - **Soundness / cheat tests:** Valid proof passes; tampered leaf, wrong root, wrong checkpoint height/hash, wrong dest, wrong amount, wrong pegout txid, wrong operator, forged statement digest, corrupted FRI query, and bit-flipped proof bytes are all rejected.
+- **Direct SHA-256 claim-tree check (`fd-pl-bitvm2::pq_direct`, `sha256-direct-v1`):**
+  - Decision (Scott, 30 Dec 2026): drop the STARK, use the direct SHA-256 check. The earlier hand-written FRI STARK (`pq_stark`, `stark-sha256-v1`) only proved a Rescue-like trace over the public inputs, did not prove the withdrawal itself, and its base-field folding capped soundness at about 64 bits. Falcon validators already hold the claim tree in consensus state, so no proof system is needed: they recompute the leaf and check inclusion directly. `pq_stark` is deleted.
+  - The attestation (`Bitvm2AttestV2.proof_hex`) carries the claim leaf data (`note_id`, `dest_h160`, `amount`) plus `leaf_index` and the SHA-256 Merkle inclusion path (hex JSON, max 16 KiB, max depth 32, unknown fields rejected).
+  - **Rules enforced by validators (same statement as the legacy `FplWithdrawValid` Groth16 circuit plus the M1 attest checks):**
+    1. The claim exists and is `AwaitingPegout` or `PegoutPosted` (replay / double-claim refused).
+    2. The FPL checkpoint is recorded, not before the burn, and final.
+    3. The peg-out tx is included in a BTC block on the rail with at least 6 confirmations.
+    4. One peg-out txid backs at most one claim.
+    5. The peg-out pays exactly the burn amount to the claim dest (or its dest-lock).
+    6. `amount > 0` implies `pegout_txid != 0`.
+    7. The carried leaf data equals the ledger claim (note id, destination hash160, amount).
+    8. The domain-separated SHA-256 leaf folded with the path equals the stored `bitvm2_pq_claim_root`, and `public_hex[0]` equals that root.
+    9. `statement_digest_hex` equals SHA256 of the domain `fpl-btc-pq-direct-stmt-v1|` plus network 2300, note id, dest, amount, checkpoint height, checkpoint header hash, pegout txid, claim root and operator, binding checkpoint and operator.
+    10. Disprove re-checks the stored direct proof against the root recorded at attest time (fix B), so later appends or pruning cannot disprove an honest claim.
+  - The legacy circuit also pinned `network_id == 2300` and a `vk_hash` constant; the network id is bound into the digest, and the VK constant has no meaning without Groth16.
+  - **Height-gated activation:** `Bitvm2AttestV2.proof_system` is empty / `groth16-bn254-v1` for legacy heights and `sha256-direct-v1` from the PQ height. `btc_pq_attest_from_height(network_id)` is `u64::MAX` on public testnet 2300 until Scott approves activation. Before activation `sha256-direct-v1` is refused and rail state stays byte-identical. Groth16 attestations remain valid after activation until a separate PQ-only cutoff is chosen.
+  - **Cheat tests:** honest proof passes; wrong leaf, wrong path/index, wrong root, tampered amount/destination/peg-out, wrong checkpoint, wrong operator, forged digest, replay/double attest, retired `stark-sha256-v1` id, and malformed/oversized input are rejected without panics.
 
 ### Milestone 2 — Custody Hygiene, Key Rotation & Frozen Testnet3 Removal
 - **Single-use address enforcement:**
@@ -91,7 +97,7 @@ A bridge is only as quantum-safe as its weakest side. Bitcoin itself does not ye
 - Automated Rust integration test (`btc_pq_e2e_tests`) exercising the full lifecycle on a local Falcon devnet + local regtest-format Bitcoin blocks:
   1. Register operator with PQ Falcon key + rotate operator key.
   2. Peg-in BTC4 deposit (V1 P2TR-NUMS output) -> verify SPV + mint `BTC4`, verify deposit address reuse is rejected.
-  3. Burn `BTC4` -> verify SHA-256 claim tree updates -> construct local peg-out tx -> generate `stark-sha256-v1` FRI STARK proof -> submit `Bitvm2AttestV2` -> verify ledger accepts PQ STARK attestation and settles claim.
+  3. Burn `BTC4` -> verify SHA-256 claim tree updates -> construct local peg-out tx -> build `sha256-direct-v1` inclusion proof -> submit `Bitvm2AttestV2` -> verify ledger accepts the PQ direct attestation and settles claim.
   4. Verify cheat proofs (tampered amount/dest/root/checkpoint) are rejected by the devnet node.
   5. Exercise BIP-360 P2MR output encoding + V1->V2 UTXO migration sweep plan on the mock activation path.
 
@@ -101,9 +107,9 @@ A bridge is only as quantum-safe as its weakest side. Bitcoin itself does not ye
 
 | Suite | Command | What it covers |
 |---|---|---|
-| Rust PQ STARK + claim tree + cheat tests | `cargo test -p fd-pl-bitvm2` | SHA-256 claim tree, FRI STARK prove/verify, 10+ cheat/soundness tests, custody hygiene |
+| Rust PQ direct check + claim tree + cheat tests | `cargo test -p fd-pl-bitvm2` | SHA-256 claim tree, direct inclusion check, cheat/soundness tests, custody hygiene |
 | Rust output scheme + BIP-360 + migration | `cargo test -p fd-pl-graph` | V1 P2TR-NUMS, V2 BIP-360 P2MR (including BIP-360 vector), activation gate, V1->V2 sweep planner |
-| Rust ledger + key rotation + TN3 removal + E2E | `cargo test -p fd-pl` | `Bitvm2AttestV2` STARK path, `OperatorRotateKeys`, TN3 Shamir/FROST refusal, full local E2E peg-in/peg-out |
+| Rust ledger + key rotation + TN3 removal + E2E | `cargo test -p fd-pl` | `Bitvm2AttestV2` direct PQ path, `OperatorRotateKeys`, TN3 Shamir/FROST refusal, full local E2E peg-in/peg-out |
 | Rust operator single-use address checks | `cargo test -p fpl-operator` | Single-use fronting/payout/peg-out address enforcement |
 | Python intake service | `python3 -m unittest discover -s falcon-pl-rs/tools/fpl-bridge/intake -p 'test_*.py'` | Deposit address reuse rejection, intake state machine |
 | Wallet site | `npm run typecheck && npm run lint && npm test && npm run build` | BTC4 waiting-for-signature prompt, status helpers, production bundle |
@@ -115,7 +121,14 @@ A bridge is only as quantum-safe as its weakest side. Bitcoin itself does not ye
 Nothing in this plan touches live servers, nodes, or production. When Scott is ready to roll out:
 1. **Review & merge draft PRs** (Falcon-PL PR + Falcon-faucet-wallet PR) — *requires Scott's OK*.
 2. **Tag & roll out Falcon node binary** with `FPL_BTC_PQ_ATTEST_FROM_HEIGHT` set to a future activation height on testnet (keeping legacy Groth16 replay valid below that height) — *requires Scott's OK*.
-3. **Update `fpl-operatord` and `fpl-bridge-intake` on `falcon1`** to switch attestation to `stark-sha256-v1`, enable single-use address tracking, and enforce deposit address uniqueness (also a good moment to deploy the already-merged PR #82 withdrawal-delay fix and clean up the 1.46 GB `txindex.bad-*` backups if approved) — *requires Scott's OK*.
+3. **Update `fpl-operatord` and `fpl-bridge-intake` on `falcon1`** to switch attestation to `sha256-direct-v1`, enable single-use address tracking, and enforce deposit address uniqueness (also a good moment to deploy the already-merged PR #82 withdrawal-delay fix and clean up the 1.46 GB `txindex.bad-*` backups if approved) — *requires Scott's OK*.
 4. **Deploy wallet site** to production (`falcon-fpl.com`) with the BTC4 pending-signature prompt — *requires Scott's OK*.
-5. **Run a live Testnet4 peg-in + PQ STARK peg-out test** and verify end-to-end before announcing — *requires Scott's OK*.
+5. **Run a live Testnet4 peg-in + PQ direct-check peg-out test** and verify end-to-end before announcing — *requires Scott's OK*.
 6. **Future BIP-360 activation (when Bitcoin Testnet4 / Mainnet activates BIP-360):** Flip `Bip360ActivationPolicy::activated = true` at the Bitcoin activation height, route new peg-ins to `V2Bip360P2mr` (`tb1z...` / `bc1z...`), and run the V1->V2 sweep planner to migrate remaining V1 UTXOs — *requires Scott's OK*.
+
+## 6. Review follow-up (30 Dec 2026)
+
+- STARK wrapper removed; `sha256-direct-v1` is the sole post-quantum Falcon-side attestation path (still gated by `btc_pq_attest_from_height`).
+- Operator single-use registry wired into `fpl-operatord`: fronting payouts use the configured payout address only while unused, otherwise a fresh wallet address (`getnewaddress`); fronting and change outputs are recorded; repeated user peg-out destinations are logged as advisory only.
+- Operator key-rotation grace window wired into live ledger paths via `accepts_btc_key`: operator top-up may name the previous key during grace, peg-in accepts graphs bound under the previous key during grace, and slash / payout credit find the operator by its previous key during grace.
+- Still needed before live activation: operator tooling that builds `sha256-direct-v1` attestations (the operator attest hook still produces Groth16), Scott's choice of activation height, node rollout, falcon1 operator/intake update, site deploy, and a live Testnet4 deposit + withdrawal test. All need Scott's OK.

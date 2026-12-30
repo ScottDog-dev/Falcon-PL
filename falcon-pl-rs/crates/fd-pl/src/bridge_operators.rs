@@ -68,8 +68,9 @@ impl Node {
                 if sender.balance < tx.amount {
                     return Err("operator: insufficient balance for bond".into());
                 }
-                if let Some(r) = self.bridge.operators.by_account(&tx.account) {
-                    if r.btc_xonly_hex != btc_xonly.trim().to_ascii_lowercase() {
+                if self.bridge.operators.by_account(&tx.account).is_some() {
+                    // Current key, or the previous key during the rotation grace window.
+                    if !self.bridge.operators.accepts_btc_key(&tx.account, btc_xonly, epoch) {
                         return Err("operator: top-up must name the registered btc key".into());
                     }
                     self.bridge
@@ -154,11 +155,29 @@ impl Node {
                 merkle_path,
                 merkle_index,
             } => {
-                let bind = self
+                let mut bind = self
                     .bridge
                     .operators
                     .graph_binding(deposit_txid, operator_btc_xonly)
-                    .cloned()
+                    .cloned();
+                if bind.is_none() {
+                    // Slash naming the operator's current key after rotation: the graph
+                    // may be bound under the previous key (grace window).
+                    if let Some(acct) = self
+                        .bridge
+                        .operators
+                        .account_for_btc_key_at(operator_btc_xonly, epoch)
+                    {
+                        bind = self
+                            .bridge
+                            .operators
+                            .btc_keys_accepted_at(&acct, epoch)
+                            .iter()
+                            .find_map(|x| self.bridge.operators.graph_binding(deposit_txid, x))
+                            .cloned();
+                    }
+                }
+                let bind = bind
                     .ok_or_else(|| "operator slash: no graph binding for (deposit, operator)".to_string())?;
                 if bind.cosign {
                     return Err("operator slash: co-signer binding; slash the graph's operator".into());
@@ -314,24 +333,27 @@ impl Node {
         if rail.spent_deposits.contains(&txid) {
             return Err("btc4 peg-in: already minted".into());
         }
-        let active: Vec<String> = self
+        let active_accounts: Vec<String> = self
             .bridge
             .operators
             .operators
             .values()
             .filter(|r| matches!(r.status, crate::operator_registry::OperatorStatus::Active))
-            .map(|r| r.btc_xonly_hex.clone())
+            .map(|r| r.account.clone())
             .collect();
-        if active.is_empty() {
+        if active_accounts.is_empty() {
             return Err("btc4 peg-in: no active operators".into());
         }
         let mut depositor: Option<String> = None;
         let mut has_graph = false;
-        for x in &active {
-            let b = self
-                .bridge
-                .operators
-                .graph_binding(&txid, x)
+        let epoch = self.current_epoch();
+        for acct in &active_accounts {
+            // Graphs bound under the operator's previous key still count while that
+            // key is inside the rotation grace window.
+            let keys = self.bridge.operators.btc_keys_accepted_at(acct, epoch);
+            let b = keys
+                .iter()
+                .find_map(|x| self.bridge.operators.graph_binding(&txid, x))
                 .ok_or("btc4 peg-in: not every active operator bound a graph for this deposit")?;
             has_graph |= !b.cosign;
             if b.depositor_account.is_empty() {

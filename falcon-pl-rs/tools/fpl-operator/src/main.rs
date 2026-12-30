@@ -985,16 +985,36 @@ fn front_payout(cfg: &Config, sats: u64) -> Result<String, String> {
     if cfg.payout_address.is_empty() {
         return Err("FPL_OP_PAYOUT_ADDRESS not set".into());
     }
+    // Custody hygiene: bridge/operator payout (fronting) addresses are single-use.
+    let payout_addr = hygiene::fresh_operator_address(&cfg.home, &cfg.payout_address, || {
+        btc(cfg, true, &["getnewaddress", "fpl-fronting", "bech32"]).map(|s| s.trim().to_string())
+    })?;
+    if payout_addr != cfg.payout_address.trim() {
+        log(&format!("hygiene: payout address {} already used; fronting to fresh address {payout_addr}", cfg.payout_address));
+    }
     let btc_amt = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
-    let outputs = format!("{{\"{}\":{btc_amt}}}", cfg.payout_address);
+    let outputs = format!("{{\"{}\":{btc_amt}}}", payout_addr);
     let out = btc(cfg, true, &["-named", "send", &format!("outputs={outputs}"), &format!("fee_rate={}", cfg.fee_rate)])?;
     let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let txid = v["txid"].as_str().ok_or_else(|| format!("send: {out}"))?.to_string();
     let t: serde_json::Value = serde_json::from_str(&btc(cfg, true, &["gettransaction", &txid])?).map_err(|e| e.to_string())?;
     let vout = t["details"].as_array().into_iter().flatten()
-        .find(|d| d["address"].as_str() == Some(cfg.payout_address.as_str()))
+        .find(|d| d["address"].as_str() == Some(payout_addr.as_str()))
         .and_then(|d| d["vout"].as_u64())
         .ok_or("payout vout not found")?;
+    // Record the fronting output (strict) and any change output (strict). The tx is
+    // already broadcast, so a registry write failure is logged, not fatal.
+    if let Err(e) = hygiene::record_operator_address(&cfg.home, hygiene::AddressRole::OperatorFronting, &payout_addr, &txid) {
+        log(&format!("hygiene: could not record fronting address {payout_addr}: {e}"));
+    }
+    for d in t["details"].as_array().into_iter().flatten() {
+        let addr = d["address"].as_str().unwrap_or("");
+        if d["category"].as_str() == Some("send") && !addr.is_empty() && addr != payout_addr {
+            if let Err(e) = hygiene::record_operator_address(&cfg.home, hygiene::AddressRole::Change, addr, &txid) {
+                log(&format!("hygiene: change address {addr} in {txid}: {e}"));
+            }
+        }
+    }
     Ok(format!("{txid}:{vout}"))
 }
 
@@ -1045,6 +1065,10 @@ fn operate(n: &Node, st: &mut State, ledger: &[LedgerClaim], h: &mut Health, sta
         let fresh = !st.claims.contains_key(&lc.note_id);
         if fresh {
             n.emit("WithdrawalSeen", &lc.note_id, &bind, &[("dest", lc.dest.clone()), ("amount", lc.amount.to_string()), ("open_height", lc.open_height.to_string())]);
+            if let Some(w) = hygiene::pegout_destination_advisory(&n.cfg.home, &lc.dest) {
+                log(&format!("claim {}: {w}", lc.note_id));
+            }
+            let _ = hygiene::record_operator_address(&n.cfg.home, hygiene::AddressRole::PegOut, &lc.dest, &lc.note_id);
             st.claims.insert(lc.note_id.clone(), ClaimState { note_id: lc.note_id.clone(), dest: lc.dest.clone(), amount: lc.amount, binding: bind.clone(), phase: "seen".into(), updated: now(), ..Default::default() });
         }
         let phase = st.claims[&lc.note_id].phase.clone();

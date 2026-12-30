@@ -16,7 +16,46 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Enforce and persist single-use operator address allocation (fronting, payout, or peg-out).
+/// True if `address` has not been used yet by any bridge/operator role.
+pub fn address_unused(home: &Path, address: &str) -> Result<bool, String> {
+    let reg = SingleUseAddressRegistry::load_or_new(&registry_path(home))?;
+    Ok(!reg.is_used(address))
+}
+
+/// Pick the operator fronting/payout address for one payout.
+///
+/// Uses `configured` while it is unused. Once it has been used, asks `fresh` for a new
+/// wallet address (never reused by the wallet) and checks that one too. Fails closed if
+/// no unused address is available, so a bridge-generated payout address is never reused.
+pub fn fresh_operator_address<F>(home: &Path, configured: &str, fresh: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    if configured.trim().is_empty() {
+        return Err("custody hygiene: empty configured payout address".into());
+    }
+    if address_unused(home, configured)? {
+        return Ok(configured.trim().to_string());
+    }
+    let new_addr = fresh()?.trim().to_string();
+    if new_addr.is_empty() {
+        return Err("custody hygiene: wallet returned an empty fresh address".into());
+    }
+    if !address_unused(home, &new_addr)? {
+        return Err(format!("custody hygiene: fresh address {new_addr} was already used"));
+    }
+    Ok(new_addr)
+}
+
+/// Advisory (never blocking) check for a user-chosen peg-out destination.
+pub fn pegout_destination_advisory(home: &Path, dest: &str) -> Option<String> {
+    SingleUseAddressRegistry::load_or_new(&registry_path(home))
+        .ok()
+        .and_then(|reg| reg.check_pegout_destination_advisory(dest))
+}
+
+/// Enforce and persist single-use operator address allocation (fronting, payout, or change).
+/// User-chosen `PegOut` destinations are recorded but never blocked.
 pub fn record_operator_address(
     home: &Path,
     role: AddressRole,
@@ -51,6 +90,14 @@ mod tests {
         // Change output must still be strictly single-use
         record_operator_address(&dir, AddressRole::Change, "tb1qchg1", "w-1").unwrap();
         assert!(record_operator_address(&dir, AddressRole::Change, "TB1QCHG1", "w-2").is_err());
+
+        // Fresh-address selection: configured while unused, then a wallet-fresh address
+        let pick = fresh_operator_address(&dir, "tb1qpay1", || Ok("tb1qpay2".into())).unwrap();
+        assert_eq!(pick, "tb1qpay2");
+        assert!(fresh_operator_address(&dir, "tb1qpay1", || Ok("TB1QPAY1".into())).is_err());
+        assert_eq!(fresh_operator_address(&dir, "tb1qpay3", || Err("unused".into())).unwrap(), "tb1qpay3");
+        assert!(pegout_destination_advisory(&dir, "tb1qpeg1").is_some());
+        assert!(pegout_destination_advisory(&dir, "tb1qnever").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -270,12 +270,12 @@ pub const TESTNET_2300_BITVM2_M1_FROM_HEIGHT: u64 = TESTNET_2300_BRIDGE_FROM_HEI
 /// environment is ignored. Other networks (devnets / tests) may set
 /// `FPL_BRIDGE_FROM_HEIGHT` (legacy alias `FPL_BITVM2_M1_FROM_HEIGHT`).
 /// Public testnet (2300) activation height for post-quantum BTC4 withdrawal
-/// attestation (`stark-sha256-v1` + SHA-256 claim tree). `u64::MAX` until
+/// attestation (`sha256-direct-v1` + SHA-256 claim tree). `u64::MAX` until
 /// Scott approves live testnet rollout.
 pub const TESTNET_2300_BTC_PQ_ATTEST_FROM_HEIGHT: u64 = u64::MAX;
 
-/// Height from which `Bitvm2AttestV2` accepts `proof_system = "stark-sha256-v1"`
-/// (hash-based FRI STARK + SHA-256 claim tree, zero Groth16 / trusted setup).
+/// Height from which `Bitvm2AttestV2` accepts `proof_system = "sha256-direct-v1"`
+/// (direct SHA-256 claim-tree inclusion check, zero Groth16 / trusted setup).
 /// On public testnet 2300 the environment is ignored. On devnets/regtest/tests
 /// set `FPL_BTC_PQ_ATTEST_FROM_HEIGHT`.
 pub fn btc_pq_attest_from_height(network_id: u32) -> u64 {
