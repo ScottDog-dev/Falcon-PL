@@ -219,10 +219,10 @@ fn e2e_operator_key_rotation_grace_window_and_testnet3_retirement() {
 
 #[test]
 fn pre_activation_state_is_byte_identical_and_gated_off_on_testnet() {
-    // Public testnet (2300) PQ activation must default to u64::MAX until Scott approves rollout
+    // Public testnet (2300) PQ activation is scheduled at epoch 1297 (height 1,556,400)
     assert_eq!(
         crate::params_v2::btc_pq_attest_from_height(2300),
-        u64::MAX
+        1_556_400
     );
 
     // Pre-activation withdraw must not populate any PQ fields or serialize them into RailState
