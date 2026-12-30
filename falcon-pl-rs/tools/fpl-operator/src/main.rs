@@ -1064,6 +1064,103 @@ fn run_graph_steps(n: &Node, c: &ClaimState, claims_file: &Path) -> Result<(), S
     run_cmd(&cmd, &[], &envs).map(|_| ())
 }
 
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Honest-operator defence support (30 Dec 2026). When our coordinator sees a
+/// Bitcoin-side Challenge on one of our kickoffs it writes
+/// <deposit dir>/bitcoin_proof_needed and waits for the per-withdrawal Bitcoin v3
+/// Groth16 proof in <deposit dir>/bitcoin-proof. Build it here with
+/// fpl-operator-bitcoin-proof.sh (saved bitcoin-assert input when present).
+/// Needs FPL_OP_V3_ZKEY and FPL_OP_V3_VK_JSON; without them we log once and leave
+/// the request for the operator. Never touches the shared FPL_PROOF_DIR.
+fn serve_bitcoin_proof_requests(n: &Node, st: &State) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TRIED: std::sync::OnceLock<Mutex<BTreeMap<String, u64>>> = std::sync::OnceLock::new();
+    let tried = TRIED.get_or_init(|| Mutex::new(BTreeMap::new()));
+    for (note, c) in st.claims.iter() {
+        if c.deposit_dir.is_empty() || !matches!(c.phase.as_str(), "kickoff" | "done") {
+            continue;
+        }
+        let dir = Path::new(&c.deposit_dir);
+        if !dir.join("bitcoin_proof_needed").is_file() {
+            continue;
+        }
+        let out = dir.join("bitcoin-proof");
+        if ["vk.bin", "proof.bin", "public.bin"].iter().all(|f| out.join(f).is_file()) {
+            continue;
+        }
+        {
+            let t = tried.lock().unwrap();
+            if now() < t.get(note).copied().unwrap_or(0) + 600 {
+                continue;
+            }
+        }
+        tried.lock().unwrap().insert(note.clone(), now());
+        let zkey = std::env::var("FPL_OP_V3_ZKEY").unwrap_or_default();
+        let vk = std::env::var("FPL_OP_V3_VK_JSON").unwrap_or_default();
+        if zkey.is_empty() || vk.is_empty() || !Path::new(&zkey).is_file() || !Path::new(&vk).is_file() {
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log(&format!("honest defence: {note} was challenged on Bitcoin but FPL_OP_V3_ZKEY / FPL_OP_V3_VK_JSON are not set; cannot build the Bitcoin v3 proof automatically"));
+            }
+            continue;
+        }
+        let pegout = if c.peg_out_txid.len() == 64 {
+            c.peg_out_txid.clone()
+        } else {
+            std::fs::read_to_string(dir.join("peg_out.txid")).unwrap_or_default().trim().to_string()
+        };
+        if pegout.len() != 64 {
+            log(&format!("honest defence: {note} has no peg-out txid yet; retrying"));
+            continue;
+        }
+        if out.exists() && std::fs::read_dir(&out).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            log(&format!("honest defence: {} exists but is incomplete; not overwriting", out.display()));
+            continue;
+        }
+        let script = n.cfg.hook("", "fpl-operator-bitcoin-proof.sh");
+        let mut args = vec!["--note-id".to_string(), note.clone(), "--pegout-txid".to_string(), pegout.clone(), "--out".to_string(), out.to_string_lossy().to_string()];
+        let saved = n.cfg.home.join("bitcoin-assert").join(format!("{}.json", sha256_hex(note.as_bytes())));
+        if saved.is_file() {
+            args.push("--saved-input".into());
+            args.push(saved.to_string_lossy().to_string());
+        }
+        let envs = vec![
+            ("FPL_V3_ZKEY".to_string(), zkey),
+            ("FPL_V3_VK_JSON".to_string(), vk),
+            ("FPL_OP_FALCON_CTL".to_string(), n.cfg.falcon_ctl.clone()),
+            ("FPL_OP_FALCON_RPC".to_string(), n.cfg.falcon_rpc.clone()),
+            ("FPL_OP_BIN_DIR".to_string(), n.cfg.bin_dir.to_string_lossy().to_string()),
+            ("FPL_OP_PROOF_DIR".to_string(), n.cfg.proof_dir.clone()),
+        ];
+        // Proving can take minutes; do not block the operator loop (payouts, attestations).
+        log(&format!("honest defence: building Bitcoin v3 proof for challenged claim {note}"));
+        let mut c = Command::new(&script);
+        c.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        for (k, v) in &envs {
+            c.env(k, v);
+        }
+        match c.spawn() {
+            Ok(mut child) => {
+                let note = note.clone();
+                let out = out.clone();
+                std::thread::spawn(move || {
+                    let o = child.wait_with_output();
+                    match o {
+                        Ok(o) if o.status.success() => log(&format!("honest defence: Bitcoin v3 proof ready for {note} in {}", out.display())),
+                        Ok(o) => log(&format!("honest defence: Bitcoin v3 proof for {note} failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+                        Err(e) => log(&format!("honest defence: Bitcoin v3 proof for {note} failed: {e}")),
+                    }
+                });
+            }
+            Err(e) => log(&format!("honest defence: could not start Bitcoin v3 proof for {note}: {e}")),
+        }
+    }
+}
+
 /// Our own claims: see -> cross-check -> intent -> win -> front -> kickoff.
 fn operate(n: &Node, st: &mut State, ledger: &[LedgerClaim], h: &mut Health, status: &serde_json::Value, falcon_height: u64) {
     let bridge = ledger::bridge_active(status);
@@ -1839,6 +1936,7 @@ fn run(home: PathBuf) {
                 h.falcon_height = height;
                 h.open_claims_seen = ledger.iter().filter(|c| c.status == "AwaitingPegout").count() as u64;
                 operate(&node, &mut st, &ledger, &mut h, &status, height);
+                serve_bitcoin_proof_requests(&node, &st);
                 watch(&node, &mut st, &ledger);
                 h.ledger = ledger;
             }
@@ -1865,6 +1963,10 @@ fn run(home: PathBuf) {
 mod tests {
     use super::*;
     #[test]
+    fn bitcoin_assert_saved_input_name_matches_attest_hook() {
+        // attest hook saves bitcoin-assert/<sha256(note_id)>.json (python hashlib)
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
     fn parses_btc_ledger_claims() {
         let v = serde_json::json!({"height": 7, "rails": [
             {"asset": "ETH", "bitvm2_claims": [{"note_id":"e","dest":"x","amount":1,"status":"AwaitingPegout"}]},

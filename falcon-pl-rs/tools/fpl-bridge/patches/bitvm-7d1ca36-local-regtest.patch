@@ -113,10 +113,10 @@ index e752301..58ec566 100644
 +fpl-tn4-timelocks = []
 diff --git a/bridge/examples/fpl_ceremony_coordinator.rs b/bridge/examples/fpl_ceremony_coordinator.rs
 new file mode 100644
-index 0000000..661cb99
+index 0000000..b0ed31d
 --- /dev/null
 +++ b/bridge/examples/fpl_ceremony_coordinator.rs
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,693 @@
 +//! Standalone ceremony coordinator (holds NO verifier key).
 +//!
 +//! Builds the peg-in + peg-out graphs for one deposit using the n-of-n keys
@@ -394,6 +394,170 @@ index 0000000..661cb99
 +    }};
 +}
 +
++
++/// Honest-operator response to a Bitcoin-side Challenge (30 Dec 2026).
++///
++/// What spent KICK_OFF_1 output 0 (connector A). The presigned Challenge txid is
++/// not the mined one (the challenger adds crowdfunding inputs), so the spender is
++/// classified by exclusion: TAKE_1 also spends connector A, anything else that
++/// spends it after KICK_OFF_1 is the Challenge.
++#[derive(Debug, PartialEq, Eq, Clone, Copy)]
++enum ConnectorASpend {
++    Unspent,
++    Take1,
++    Challenge,
++}
++
++fn classify_connector_a(spender: Option<bitcoin::Txid>, take_1: bitcoin::Txid) -> ConnectorASpend {
++    match spender {
++        None => ConnectorASpend::Unspent,
++        Some(t) if t == take_1 => ConnectorASpend::Take1,
++        Some(_) => ConnectorASpend::Challenge,
++    }
++}
++
++/// Where the Bitcoin-side v3 Groth16 proof for this withdrawal lives.
++/// FPL_BITCOIN_PROOF_DIR wins; otherwise <deposit dir>/bitcoin-proof.
++fn honest_proof_dir(dir: &std::path::Path) -> std::path::PathBuf {
++    match std::env::var("FPL_BITCOIN_PROOF_DIR") {
++        Ok(d) if !d.trim().is_empty() => std::path::PathBuf::from(d.trim()),
++        _ => dir.join("bitcoin-proof"),
++    }
++}
++
++fn proof_dir_complete(d: &std::path::Path) -> bool {
++    ["vk.bin", "proof.bin", "public.bin"].iter().all(|f| d.join(f).is_file())
++}
++
++/// Ask fpl-operatord (or the operator) for the proof by writing
++/// <dir>/bitcoin_proof_needed once: "<note id> <peg-out txid>".
++fn request_bitcoin_proof(dir: &std::path::Path, pegout_txid: &str) {
++    let f = dir.join("bitcoin_proof_needed");
++    if f.exists() { return; }
++    let note = std::env::var("FPL_CLAIM_NOTE_ID").unwrap_or_default();
++    let _ = std::fs::write(&f, format!("{note} {pegout_txid}\n"));
++    println!("BITCOIN_PROOF_NEEDED {note} {pegout_txid} -> {}", honest_proof_dir(dir).display());
++}
++
++async fn connector_a_spend(client: &BitVMClient, po: &String) -> (ConnectorASpend, Option<bitcoin::Txid>) {
++    let (k1, t1) = {
++        let g = client.data().peg_out_graphs.iter().find(|g| g.id() == po).unwrap();
++        let w = g.fpl_watch_txids();
++        (w.kick_off_1, w.take_1)
++    };
++    let spender = client.esplora.get_output_status(&k1, 0).await.ok().flatten().filter(|s| s.spent).and_then(|s| s.txid);
++    (classify_connector_a(spender, t1), spender)
++}
++
++async fn tx_confirmed(client: &BitVMClient, t: &bitcoin::Txid) -> bool {
++    client.esplora.get_tx_status(t).await.map(|s| s.confirmed).unwrap_or(false)
++}
++
++/// Honest operator, challenged on Bitcoin: wait for the Challenge to confirm,
++/// START_TIME, KICK_OFF_2, ASSERT_* with this withdrawal's valid v3 proof, TAKE_2.
++/// Never asserts without a proof that verifies (fpl_load_proof panics otherwise),
++/// and never falls back to the shared graph proof directory.
++async fn fpl_honest_defence(client: &mut BitVMClient, po: &String, dir: &std::path::Path, challenge: bitcoin::Txid) {
++    println!("CHALLENGED {challenge}: honest operator defence (Assert + Take2)");
++    while !tx_confirmed(client, &challenge).await {
++        tokio::time::sleep(Duration::from_secs(30)).await;
++    }
++    println!("CHALLENGE_CONFIRMED {challenge}");
++    retry!("START_TIME", { client.broadcast_start_time(po).await });
++    retry!("KICK_OFF_2", { client.broadcast_kick_off_2(po).await });
++    let pegout_txid = std::fs::read_to_string(dir.join("peg_out.txid")).unwrap_or_default().trim().to_string();
++    let pdir = honest_proof_dir(dir);
++    let mut warned = false;
++    while !proof_dir_complete(&pdir) {
++        request_bitcoin_proof(dir, &pegout_txid);
++        if !warned {
++            println!("waiting: Bitcoin v3 proof not ready in {} (run fpl-operator-bitcoin-proof.sh)", pdir.display());
++            warned = true;
++        }
++        tokio::time::sleep(Duration::from_secs(30)).await;
++    }
++    let proof = bridge::proof::fpl_load_proof(&pdir);
++    retry!("ASSERT_INITIAL", { client.broadcast_assert_initial(po).await });
++    retry!("ASSERT_COMMITS (valid proof)", { client.broadcast_assert_commits(po, &proof).await.map(|(a, b)| format!("{a} {b}")) });
++    retry!("ASSERT_FINAL", { client.broadcast_assert_final(po).await });
++    println!("ASSERTED_VALID");
++    retry!("TAKE_2", { client.broadcast_take_2(po).await });
++    println!("HONEST_DEFENCE DONE");
++}
++
++/// take1 path that also answers a Challenge: START_TIME, KICK_OFF_2, then race
++/// TAKE_1 against a Challenge spending connector A. Returns when TAKE_1 is mined
++/// or the honest defence finished.
++async fn fpl_take1_or_defend(client: &mut BitVMClient, po: &String, dir: &std::path::Path) {
++    retry!("START_TIME", { client.broadcast_start_time(po).await });
++    retry!("KICK_OFF_2", { client.broadcast_kick_off_2(po).await });
++    loop {
++        let (state, spender) = connector_a_spend(client, po).await;
++        match state {
++            ConnectorASpend::Take1 => { println!("TX TAKE_1 {} (on chain)", spender.unwrap()); return; }
++            ConnectorASpend::Challenge => { fpl_honest_defence(client, po, dir, spender.unwrap()).await; return; }
++            ConnectorASpend::Unspent => {}
++        }
++        match client.broadcast_take_1(po).await {
++            Ok(t) => { println!("TX TAKE_1 {t}"); return; }
++            Err(e) => {
++                let es = format!("{e:?}");
++                if is_done(&es) { println!("TX TAKE_1 already broadcast"); return; }
++                // A Challenge may have spent connector A between our check and the broadcast.
++                let (state, spender) = connector_a_spend(client, po).await;
++                if state == ConnectorASpend::Challenge { fpl_honest_defence(client, po, dir, spender.unwrap()).await; return; }
++                if state == ConnectorASpend::Take1 { println!("TX TAKE_1 already on chain"); return; }
++                println!("waiting: TAKE_1: {}", &es[..es.len().min(240)]);
++                tokio::time::sleep(Duration::from_secs(120)).await;
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod honest_defence_tests {
++    use super::*;
++    use std::str::FromStr;
++    #[test]
++    fn connector_a_classification() {
++        let t1 = bitcoin::Txid::from_str(&"11".repeat(32)).unwrap();
++        let ch = bitcoin::Txid::from_str(&"22".repeat(32)).unwrap();
++        assert_eq!(classify_connector_a(None, t1), ConnectorASpend::Unspent);
++        assert_eq!(classify_connector_a(Some(t1), t1), ConnectorASpend::Take1);
++        assert_eq!(classify_connector_a(Some(ch), t1), ConnectorASpend::Challenge);
++    }
++    #[test]
++    fn proof_dir_resolution_and_completeness() {
++        let d = std::env::temp_dir().join(format!("fpl-honest-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        std::env::remove_var("FPL_BITCOIN_PROOF_DIR");
++        assert_eq!(honest_proof_dir(&d), d.join("bitcoin-proof"));
++        assert!(!proof_dir_complete(&honest_proof_dir(&d)));
++        std::fs::create_dir_all(d.join("bitcoin-proof")).unwrap();
++        std::fs::write(d.join("bitcoin-proof/vk.bin"), b"x").unwrap();
++        std::fs::write(d.join("bitcoin-proof/proof.bin"), b"x").unwrap();
++        assert!(!proof_dir_complete(&honest_proof_dir(&d)), "public.bin missing must not count as ready");
++        std::fs::write(d.join("bitcoin-proof/public.bin"), b"x").unwrap();
++        assert!(proof_dir_complete(&honest_proof_dir(&d)));
++        std::env::set_var("FPL_BITCOIN_PROOF_DIR", d.join("elsewhere"));
++        assert_eq!(honest_proof_dir(&d), d.join("elsewhere"));
++        std::env::remove_var("FPL_BITCOIN_PROOF_DIR");
++        let _ = std::fs::remove_dir_all(&d);
++    }
++    #[test]
++    fn proof_request_marker_written_once() {
++        let d = std::env::temp_dir().join(format!("fpl-honest-req-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        std::env::set_var("FPL_CLAIM_NOTE_ID", "note-abc");
++        request_bitcoin_proof(&d, "pegtxid");
++        request_bitcoin_proof(&d, "other");
++        assert_eq!(std::fs::read_to_string(d.join("bitcoin_proof_needed")).unwrap(), "note-abc pegtxid\n");
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
 +/// FPL disprove scenario tail (after KICK_OFF_1). See module doc.
 +async fn fpl_disprove_flow(client: &mut BitVMClient, po: &String, dir: &std::path::Path) {
 +    use bridge::transactions::pre_signed::PreSignedTransaction;
@@ -534,11 +698,7 @@ index 0000000..661cb99
 +    retry!("PEG_OUT_CONFIRM", { client.broadcast_peg_out_confirm(&po).await });
 +    retry!("KICK_OFF_1", { client.sync().await; client.broadcast_kick_off_1(&po).await });
 +    match sc {
-+        "take1" => {
-+            retry!("START_TIME", { client.broadcast_start_time(&po).await });
-+            retry!("KICK_OFF_2", { client.broadcast_kick_off_2(&po).await });
-+            retry!("TAKE_1", { client.broadcast_take_1(&po).await });
-+        }
++        "take1" => fpl_take1_or_defend(client, &po, dir).await,
 +        "timeouts" => {
 +            // operator stalls after kickoff 1: anyone claims via the presigned timeouts
 +            retry!("START_TIME_TIMEOUT", { client.broadcast_start_time_timeout(&po, spk.clone()).await });
@@ -626,11 +786,7 @@ index 0000000..661cb99
 +    };
 +    let po = peg_out;
 +    match sc.as_str() {
-+        "take1" => {
-+            retry!("START_TIME", { client.broadcast_start_time(&po).await });
-+            retry!("KICK_OFF_2", { client.broadcast_kick_off_2(&po).await });
-+            retry!("TAKE_1", { client.broadcast_take_1(&po).await });
-+        }
++        "take1" => fpl_take1_or_defend(&mut client, &po, dir).await,
 +        "timeouts" => {
 +            retry!("START_TIME_TIMEOUT", { client.broadcast_start_time_timeout(&po, spk.clone()).await });
 +            loop {
