@@ -8472,12 +8472,14 @@ impl Node {
                     external_to,
                     self.tip_height,
                 )?;
-                self.bridge.rail_mut(asset)?.open_bitvm2_withdraw(
+                let pq_active = self.btc_pq_attest_at(self.tip_height);
+                self.bridge.rail_mut(asset)?.open_bitvm2_withdraw_ex(
                     &note,
                     from,
                     external_to,
                     amount,
                     self.tip_height,
+                    pq_active,
                 )?;
                 let _ = self.publish_user_vault_take(from, &note);
                 return Ok(note);
@@ -9141,13 +9143,18 @@ impl Node {
             TxBody::OperatorRegister { .. }
                 | TxBody::OperatorHeartbeat { .. }
                 | TxBody::OperatorUnbond
-            | TxBody::OperatorRotateKeys { .. }
                 | TxBody::OperatorGraphBind { .. }
                 | TxBody::OperatorSlash { .. }
                 | TxBody::Btc4PegIn { .. }
         ) && !self.bridge_at(self.tip_height.saturating_add(1))
         {
             return Err("operator: bridge not active at this height".into());
+        }
+        // Older nodes cannot decode OperatorRotateKeys: never admit or relay before BTC PQ height.
+        if matches!(tx.body, TxBody::OperatorRotateKeys { .. })
+            && !self.btc_pq_attest_at(self.tip_height.saturating_add(1))
+        {
+            return Err("OperatorRotateKeys before the BTC PQ activation height".into());
         }
         // First-seen vault/name txs enroll the embedded Falcon key *before*
         // mempool verify — otherwise admit dies with "bad tx crypto".

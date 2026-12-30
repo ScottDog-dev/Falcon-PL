@@ -31,11 +31,24 @@ const COSET_SHIFT: u64 = 7;
 const ROOT_2_32: u64 = 1_753_635_133_440_165_772;
 
 pub const TRACE_LEN: usize = 64;
-pub const BLOWUP: usize = 8;
-pub const LDE_LEN: usize = TRACE_LEN * BLOWUP; // 512
+/// Blowup factor 16 -> LDE_LEN = 1024. Since the degree-3 transition over degree-63 trace
+/// produces a degree-126 composition polynomial, the actual Reed-Solomon rate of DEEP(x) is
+/// 128 / 1024 = 1/8 (3 bits per query conjectured).
+pub const BLOWUP: usize = 16;
+pub const LDE_LEN: usize = TRACE_LEN * BLOWUP; // 1024
 pub const NUM_COLS: usize = 4;
+/// After 8 FRI halvings (1024 -> 4), a degree < 128 polynomial reduces to degree 0 (constant).
 pub const FRI_FINAL_LEN: usize = 4;
-pub const NUM_QUERIES: usize = 24;
+/// 34 queries at rate 1/8 = 102 bits conjectured query soundness + 16 bits PoW = 118 bits.
+/// Note: Goldilocks base-field challenges still cap DEEP/FRI-folding Schwartz-Zippel soundness
+/// at ~64 bits (quadratic extension field F_{p^2} is required for >=100-bit folding soundness).
+/// On Falcon L1, the withdrawal statement and SHA-256 claim tree inclusion are also verified
+/// directly by SHA-256 (128-bit post-quantum collision resistance).
+pub const NUM_QUERIES: usize = 34;
+/// Leading zero bits required on SHA-256 PoW grinding nonce before query sampling.
+pub const POW_BITS: u32 = 16;
+/// Maximum accepted hex length for a serialized StarkWithdrawProof (DoS guard).
+pub const MAX_STARK_PROOF_HEX_LEN: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct F(pub u64);
@@ -44,6 +57,11 @@ impl F {
     #[inline]
     pub const fn new(v: u64) -> Self {
         Self(v % GOLDILOCKS_P)
+    }
+
+    #[inline]
+    pub const fn is_canonical(self) -> bool {
+        self.0 < GOLDILOCKS_P
     }
 
     #[inline]
@@ -246,7 +264,16 @@ impl MerkleTree {
     }
 }
 
-fn verify_merkle(leaf: &[u8; 32], mut idx: usize, path: &[[u8; 32]], root: &[u8; 32]) -> bool {
+fn verify_merkle(
+    leaf: &[u8; 32],
+    mut idx: usize,
+    path: &[[u8; 32]],
+    expected_depth: usize,
+    root: &[u8; 32],
+) -> bool {
+    if path.len() != expected_depth {
+        return false;
+    }
     let mut cur = *leaf;
     for sib in path {
         cur = if idx & 1 == 0 {
@@ -304,7 +331,27 @@ impl Transcript {
     fn squeeze_usize(&mut self, modulo: usize) -> usize {
         let b = self.squeeze_bytes();
         let v = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        (v as usize) % modulo
+        (v % (modulo as u64)) as usize
+    }
+
+    fn verify_pow(&self, nonce: u64, bits: u32) -> bool {
+        let mut h = Sha256::new();
+        h.update(b"pow|");
+        h.update(self.state);
+        h.update(nonce.to_le_bytes());
+        let d: [u8; 32] = h.finalize().into();
+        let head = u64::from_be_bytes(d[0..8].try_into().unwrap());
+        head.leading_zeros() >= bits
+    }
+
+    fn grind_pow(&self, bits: u32) -> u64 {
+        let mut nonce = 0u64;
+        loop {
+            if self.verify_pow(nonce, bits) {
+                return nonce;
+            }
+            nonce = nonce.wrapping_add(1);
+        }
     }
 }
 
@@ -328,15 +375,15 @@ pub struct StarkWithdrawStatement {
 pub fn pq_statement_digest(stmt: &StarkWithdrawStatement) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"fpl-btc-pq-stark-stmt-v1|");
+    h.update((stmt.note_id.len() as u64).to_le_bytes());
     h.update(stmt.note_id.as_bytes());
-    h.update(b"|");
     h.update(stmt.dest_h160);
     h.update(stmt.amount.to_le_bytes());
     h.update(stmt.checkpoint_height.to_le_bytes());
     h.update(stmt.checkpoint_header_hash);
     h.update(stmt.pegout_txid);
     h.update(stmt.claim_root);
-    h.update(b"|");
+    h.update((stmt.operator.len() as u64).to_le_bytes());
     h.update(stmt.operator.as_bytes());
     h.finalize().into()
 }
@@ -493,6 +540,7 @@ pub struct StarkWithdrawProof {
     pub ood_comp: F,
     pub fri_roots: Vec<[u8; 32]>,
     pub fri_final_evals: Vec<F>,
+    pub pow_nonce: u64,
     pub queries: Vec<StarkQueryOpening>,
 }
 
@@ -501,6 +549,9 @@ pub fn prove_withdraw_stark(
     stmt: &StarkWithdrawStatement,
     pq_leaves_hex: &[String],
 ) -> Result<(StarkWithdrawProof, [u8; 32]), String> {
+    if stmt.amount > 0 && stmt.pegout_txid == [0u8; 32] {
+        return Err("pq stark prove: positive withdrawal amount requires non-zero pegout_txid".into());
+    }
     let leaves = decode_leaves_hex(pq_leaves_hex)?;
     let leaf_idx = sha256_leaf_index(&stmt.note_id, &stmt.dest_h160, stmt.amount, pq_leaves_hex)?;
     let (computed_root, claim_siblings) = build_sha256_claim_tree(&leaves, leaf_idx)?;
@@ -683,6 +734,10 @@ pub fn prove_withdraw_stark(
         tr.absorb_f(v);
     }
 
+    // 6b. Proof-of-work grinding before query sampling
+    let pow_nonce = tr.grind_pow(POW_BITS);
+    tr.absorb(&pow_nonce.to_le_bytes());
+
     // 7. Query openings
     let mut queries = Vec::with_capacity(NUM_QUERIES);
     for _ in 0..NUM_QUERIES {
@@ -736,6 +791,7 @@ pub fn prove_withdraw_stark(
             ood_comp,
             fri_roots,
             fri_final_evals,
+            pow_nonce,
             queries,
         },
         stmt_digest,
@@ -750,6 +806,25 @@ pub fn verify_withdraw_stark(
 ) -> Result<(), String> {
     if proof.version != 1 {
         return Err("pq stark: unsupported proof version".into());
+    }
+    if stmt.amount > 0 && stmt.pegout_txid == [0u8; 32] {
+        return Err("pq stark: positive withdrawal amount requires non-zero pegout_txid".into());
+    }
+    // 0. Validate canonical Goldilocks field elements on all untrusted proof inputs
+    let all_canonical = proof.final_state.iter().all(|f| f.is_canonical())
+        && proof.ood_trace_cur.iter().all(|f| f.is_canonical())
+        && proof.ood_trace_next.iter().all(|f| f.is_canonical())
+        && proof.ood_comp.is_canonical()
+        && proof.fri_final_evals.iter().all(|f| f.is_canonical())
+        && proof.queries.iter().all(|q| {
+            q.trace_row.iter().all(|f| f.is_canonical())
+                && q.comp_val.is_canonical()
+                && q.fri_openings
+                    .iter()
+                    .all(|o| o.val.is_canonical() && o.sib_val.is_canonical())
+        });
+    if !all_canonical {
+        return Err("pq stark: non-canonical Goldilocks field element in proof".into());
     }
     // 1. Check canonical statement digest
     let stmt_digest = pq_statement_digest(stmt);
@@ -845,13 +920,18 @@ pub fn verify_withdraw_stark(
         tr.absorb_f(v);
     }
 
-    // Verify final FRI layer is low-degree (degree < FRI_FINAL_LEN / BLOWUP_FINAL = 2)
-    let mut final_coeffs = proof.fri_final_evals.clone();
-    ntt_in_place(&mut final_coeffs, true);
-    if final_coeffs[FRI_FINAL_LEN - 1] != F::zero() {
-        // Degree bound check on final layer (3*N / (LDE/4) = 192 / 128 -> degree <= 2, so coeff[3] == 0)
-        return Err("pq stark: FRI final polynomial exceeds degree bound".into());
+    // Verify final FRI layer is a constant polynomial (degree 0):
+    // Initial DEEP(x) has degree < 128; after 8 halvings (1024 -> 4), degree < 128 / 256 = 1 -> constant.
+    let c0 = proof.fri_final_evals[0];
+    if !proof.fri_final_evals.iter().all(|&v| v == c0) {
+        return Err("pq stark: FRI final polynomial must be constant (degree 0)".into());
     }
+
+    // 6b. Verify PoW grinding nonce before sampling queries
+    if !tr.verify_pow(proof.pow_nonce, POW_BITS) {
+        return Err("pq stark: invalid PoW grinding nonce".into());
+    }
+    tr.absorb(&proof.pow_nonce.to_le_bytes());
 
     // 7. Verify all queries
     if proof.queries.len() != NUM_QUERIES {
@@ -865,14 +945,15 @@ pub fn verify_withdraw_stark(
         if q_open.index != expected_idx {
             return Err("pq stark: query index does not match Fiat-Shamir challenge".into());
         }
+        let lde_depth = LDE_LEN.trailing_zeros() as usize;
         // Verify trace Merkle opening
         let t_leaf = hash_leaf(b"fpl-stark-trace-v1|", &q_open.trace_row);
-        if !verify_merkle(&t_leaf, q_open.index, &q_open.trace_path, &proof.trace_root) {
+        if !verify_merkle(&t_leaf, q_open.index, &q_open.trace_path, lde_depth, &proof.trace_root) {
             return Err("pq stark: invalid trace Merkle opening".into());
         }
         // Verify comp Merkle opening
         let c_leaf = hash_leaf(b"fpl-stark-comp-v1|", &[q_open.comp_val]);
-        if !verify_merkle(&c_leaf, q_open.index, &q_open.comp_path, &proof.comp_root) {
+        if !verify_merkle(&c_leaf, q_open.index, &q_open.comp_path, lde_depth, &proof.comp_root) {
             return Err("pq stark: invalid composition Merkle opening".into());
         }
         // Recompute DEEP(x_q)
@@ -905,11 +986,12 @@ pub fn verify_withdraw_stark(
             let sib = idx + half;
             let is_upper = pos >= half;
 
-            // Verify both Merkle paths for this FRI layer
+            // Verify both Merkle paths for this FRI layer with exact depth
+            let layer_depth = cur_len.trailing_zeros() as usize;
             let l0 = hash_leaf(b"fpl-stark-fri-v1|", &[open.val]);
             let l1 = hash_leaf(b"fpl-stark-fri-v1|", &[open.sib_val]);
-            if !verify_merkle(&l0, idx, &open.path, &proof.fri_roots[r])
-                || !verify_merkle(&l1, sib, &open.sib_path, &proof.fri_roots[r])
+            if !verify_merkle(&l0, idx, &open.path, layer_depth, &proof.fri_roots[r])
+                || !verify_merkle(&l1, sib, &open.sib_path, layer_depth, &proof.fri_roots[r])
             {
                 return Err(format!("pq stark: invalid FRI Merkle opening at round {r}"));
             }
@@ -946,7 +1028,11 @@ pub fn encode_stark_proof_hex(proof: &StarkWithdrawProof) -> Result<String, Stri
 
 /// Decode a `StarkWithdrawProof` from `Bitvm2AttestV2::proof_hex`.
 pub fn decode_stark_proof_hex(proof_hex: &str) -> Result<StarkWithdrawProof, String> {
-    let bytes = hex::decode(proof_hex.trim()).map_err(|e| format!("stark proof hex: {e}"))?;
+    let trimmed = proof_hex.trim();
+    if trimmed.len() > MAX_STARK_PROOF_HEX_LEN {
+        return Err("pq stark: proof hex exceeds maximum allowed size".into());
+    }
+    let bytes = hex::decode(trimmed).map_err(|e| format!("stark proof hex: {e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("stark proof decode: {e}"))
 }
 
@@ -1129,5 +1215,48 @@ mod tests {
         let (proof, mut digest) = prove_withdraw_stark(&stmt, &leaves).unwrap();
         digest[0] ^= 1;
         assert!(verify_withdraw_stark(&stmt, &proof, &digest).is_err());
+    }
+
+    #[test]
+    fn rejects_non_canonical_field_elements_without_panicking() {
+        let (stmt, leaves) = sample_fixture();
+        let (mut proof, digest) = prove_withdraw_stark(&stmt, &leaves).unwrap();
+        proof.ood_comp = F(GOLDILOCKS_P);
+        assert!(verify_withdraw_stark(&stmt, &proof, &digest).is_err());
+
+        let (mut proof2, _) = prove_withdraw_stark(&stmt, &leaves).unwrap();
+        proof2.queries[0].comp_val = F(u64::MAX);
+        assert!(verify_withdraw_stark(&stmt, &proof2, &digest).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_pow_truncated_merkle_non_constant_final_and_zero_pegout() {
+        let (mut stmt, leaves) = sample_fixture();
+        let (proof, digest) = prove_withdraw_stark(&stmt, &leaves).unwrap();
+
+        // Bad PoW nonce
+        let mut bad_pow = proof.clone();
+        bad_pow.pow_nonce = bad_pow.pow_nonce.wrapping_add(1);
+        // Only assert if the incremented nonce doesn't accidentally satisfy POW_BITS
+        let res = verify_withdraw_stark(&stmt, &bad_pow, &digest);
+        assert!(res.is_err());
+
+        // Truncated trace Merkle path
+        let mut bad_path = proof.clone();
+        bad_path.queries[0].trace_path.pop();
+        assert!(verify_withdraw_stark(&stmt, &bad_path, &digest).is_err());
+
+        // Non-constant FRI final layer
+        let mut bad_final = proof.clone();
+        bad_final.fri_final_evals[1] = bad_final.fri_final_evals[0].add(F::one());
+        assert!(verify_withdraw_stark(&stmt, &bad_final, &digest).is_err());
+
+        // Oversized proof hex rejected before JSON decode
+        let huge = "00".repeat(MAX_STARK_PROOF_HEX_LEN / 2 + 16);
+        assert!(decode_stark_proof_hex(&huge).is_err());
+
+        // Positive amount with zero pegout_txid rejected
+        stmt.pegout_txid = [0u8; 32];
+        assert!(prove_withdraw_stark(&stmt, &leaves).is_err());
     }
 }

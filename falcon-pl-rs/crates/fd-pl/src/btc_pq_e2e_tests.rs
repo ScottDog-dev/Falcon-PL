@@ -15,7 +15,7 @@ use crate::bitvm2_exit::{
 use crate::bridge::{Bitvm2AttestV2, RailHeader, RailState, RAIL_BTC4};
 use crate::btc_spv;
 use crate::frost_vault;
-use crate::operator_registry::{KEY_ROTATION_GRACE_EPOCHS, OperatorParams};
+use crate::operator_registry::{KEY_ROTATION_COOLDOWN_EPOCHS, KEY_ROTATION_GRACE_EPOCHS, OperatorParams};
 
 /// Build a minimal valid non-segwit Bitcoin tx paying `sats` to `spk` (for local regtest SPV).
 fn minimal_btc_tx_paying(sats: u64, spk: &[u8]) -> (String, String) {
@@ -54,9 +54,9 @@ fn e2e_pq_stark_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
         .unwrap_err();
     assert!(dup_err.contains("reuse blocked"), "{dup_err}");
 
-    // 2. Open BTC4 withdrawal burn -> populates SHA-256 PQ claim tree
+    // 2. Open BTC4 withdrawal burn (PQ active) -> populates SHA-256 PQ claim tree
     let claim = rail
-        .open_bitvm2_withdraw("note-pq-1", "alice", dest_addr, amount, 100)
+        .open_bitvm2_withdraw_ex("note-pq-1", "alice", dest_addr, amount, 100, true)
         .unwrap();
     assert!(!claim.pq_leaf_hex.is_empty());
     assert_eq!(rail.bitvm2_pq_claim_leaves.len(), 1);
@@ -151,6 +151,13 @@ fn e2e_pq_stark_btc4_pegout_and_cheat_rejection_without_groth16_vk() {
         .attest_bitvm2_claim_v2_ex(&bad_attest, "op1", &[], 200, true)
         .is_err());
 
+    // 5b. Mismatched public_hex[0] (trying to poison stored claim root) is rejected
+    let mut poisoned_root_attest = attest.clone();
+    poisoned_root_attest.public_hex[0] = "00".repeat(32);
+    assert!(rail
+        .attest_bitvm2_claim_v2_ex(&poisoned_root_attest, "op1", &[], 200, true)
+        .is_err());
+
     // 6. Honest PQ STARK attestation succeeds with EMPTY Groth16 VK (&[])!
     rail.attest_bitvm2_claim_v2_ex(&attest, "op1", &[], 200, true)
         .unwrap();
@@ -193,9 +200,87 @@ fn e2e_operator_key_rotation_grace_window_and_testnet3_retirement() {
     // Previous key expires after grace window
     assert!(!reg.accepts_btc_key("op1", &k1, 5 + KEY_ROTATION_GRACE_EPOCHS + 1));
 
-    // Cooldown blocks immediate second rotation in same epoch
+    // Cooldown (2 epochs == grace window) blocks rotation at epoch 5 and 6 so previous key isn't clobbered early
     assert!(reg.rotate_keys("op1", &k3, "", "", 5).is_err());
-    // Rotation succeeds in next epoch
-    reg.rotate_keys("op1", &k3, "", "", 6).unwrap();
+    assert!(reg.rotate_keys("op1", &k3, "", "", 6).is_err());
+    // Another operator cannot register using op1's grace-window previous key
+    assert!(reg
+        .register_ex(&p, "op2", &k1, "", "", 100_000, 5_000, 11)
+        .is_err());
+    // Rotating back to previous key k1 (A -> B -> A) is blocked even after cooldown
+    assert!(reg
+        .rotate_keys("op1", &k1, "", "", 5 + KEY_ROTATION_COOLDOWN_EPOCHS)
+        .is_err());
+    // Rotation to fresh key k3 succeeds once cooldown elapses
+    reg.rotate_keys("op1", &k3, "", "", 5 + KEY_ROTATION_COOLDOWN_EPOCHS)
+        .unwrap();
     assert_eq!(reg.by_account("op1").unwrap().rotation_count, 2);
 }
+
+#[test]
+fn pre_activation_state_is_byte_identical_and_gated_off_on_testnet() {
+    // Public testnet (2300) PQ activation must default to u64::MAX until Scott approves rollout
+    assert_eq!(
+        crate::params_v2::btc_pq_attest_from_height(2300),
+        u64::MAX
+    );
+
+    // Pre-activation withdraw must not populate any PQ fields or serialize them into RailState
+    let mut rail = RailState::new(RAIL_BTC4);
+    let dest = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    let claim = rail
+        .open_bitvm2_withdraw("note-pre-1", "alice", dest, 50_000, 100)
+        .unwrap();
+    assert!(claim.pq_leaf_hex.is_empty());
+    assert!(claim.proof_system.is_empty());
+    assert!(rail.bitvm2_pq_claim_leaves.is_empty());
+    assert!(rail.bitvm2_pq_claim_root.is_empty());
+
+    let serialized = serde_json::to_string(&rail).unwrap();
+    assert!(!serialized.contains("bitvm2_pq_claim_leaves"));
+    assert!(!serialized.contains("bitvm2_pq_claim_root"));
+    assert!(!serialized.contains("pq_leaf_hex"));
+    assert!(!serialized.contains("proof_system"));
+    assert!(!serialized.contains("seen_deposit_addresses"));
+}
+
+#[test]
+fn shared_pool_returning_users_deposit_trade_and_withdraw_repeatedly() {
+    use fd_pl_bitvm2::custody_hygiene::{AddressRole, SingleUseAddressRegistry};
+
+    // Shared pool: Bob deposits 2 BTC, Alice deposits 1 BTC, they trade fBTC so Alice has 2 & Bob has 1,
+    // Alice withdraws 2 BTC, Bob withdraws 1 BTC, then Alice withdraws again to her SAME personal address.
+    let mut rail = RailState::new(RAIL_BTC4);
+    let mut hygiene = SingleUseAddressRegistry::new();
+
+    // Bridge-generated vault deposit addresses are single-use (fresh per deposit)
+    rail.record_and_check_deposit_address("tb1qvaultdep000000000000000000000000000001")
+        .unwrap(); // Bob deposit 1 (2 BTC)
+    rail.record_and_check_deposit_address("tb1qvaultdep000000000000000000000000000002")
+        .unwrap(); // Alice deposit 1 (1 BTC)
+    rail.record_and_check_deposit_address("tb1qvaultdep000000000000000000000000000003")
+        .unwrap(); // Alice repeat deposit 2
+
+    // After trading fBTC in the shared pool: Alice withdraws 2 BTC, Bob withdraws 1 BTC,
+    // then Alice withdraws a second time to her SAME personal BTC destination address.
+    let alice_dest = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    let bob_dest = "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl";
+
+    rail.open_bitvm2_withdraw_ex("w-alice-1", "alice", alice_dest, 200_000_000, 100, true)
+        .unwrap();
+    rail.open_bitvm2_withdraw_ex("w-bob-1", "bob", bob_dest, 100_000_000, 101, true)
+        .unwrap();
+    rail.open_bitvm2_withdraw_ex("w-alice-2", "alice", alice_dest, 50_000_000, 102, true)
+        .unwrap();
+    assert_eq!(rail.bitvm2_pq_claim_leaves.len(), 3);
+
+    // User-chosen peg-out destination reuse is allowed (advisory only), never blocked
+    hygiene.record_single_use(AddressRole::PegOut, alice_dest, "w-alice-1", 100).unwrap();
+    assert!(hygiene.check_pegout_destination_advisory(alice_dest).is_some());
+    hygiene.record_single_use(AddressRole::PegOut, alice_dest, "w-alice-2", 102).unwrap();
+
+    // Operator fronting/payout/change addresses remain strictly single-use
+    hygiene.record_single_use(AddressRole::OperatorFronting, "tb1qopfront1", "w-alice-1", 100).unwrap();
+    assert!(hygiene.record_single_use(AddressRole::OperatorFronting, "tb1qopfront1", "w-bob-1", 101).is_err());
+}
+

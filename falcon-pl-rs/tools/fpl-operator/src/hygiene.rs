@@ -46,7 +46,11 @@ mod tests {
         // Reloading from disk must still block reuse
         assert!(record_operator_address(&dir, AddressRole::OperatorFronting, "tb1qfront1", "w-2").is_err());
         assert!(record_operator_address(&dir, AddressRole::OperatorPayout, "TB1QPAY1", "w-2").is_err());
-        assert!(record_operator_address(&dir, AddressRole::PegOut, "tb1qpeg1", "w-2").is_err());
+        // User-chosen PegOut destination may repeat for returning users (never blocks withdrawals)
+        assert!(record_operator_address(&dir, AddressRole::PegOut, "tb1qpeg1", "w-2").is_ok());
+        // Change output must still be strictly single-use
+        record_operator_address(&dir, AddressRole::Change, "tb1qchg1", "w-1").unwrap();
+        assert!(record_operator_address(&dir, AddressRole::Change, "TB1QCHG1", "w-2").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

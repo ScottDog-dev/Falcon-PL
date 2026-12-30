@@ -101,6 +101,9 @@ impl Node {
                 new_falcon_pk_hex,
                 new_reward_spk_hex,
             } => {
+                if !self.btc_pq_attest_at(h) {
+                    return Err("OperatorRotateKeys before the BTC PQ activation height".into());
+                }
                 self.bridge.operators.rotate_keys(
                     &tx.account,
                     new_btc_xonly,
@@ -370,9 +373,10 @@ impl Node {
         self.bridge.rail(crate::bridge::RAIL_BTC4)?.bitvm2_claim_tree_check()?;
         self.defi.debit_asset(from, crate::bridge::RAIL_BTC4, amount)?;
         let tip = self.tip_height;
+        let pq_active = self.btc_pq_attest_at(tip);
         let r = self.bridge.rail_mut(crate::bridge::RAIL_BTC4)?;
         let note = r.withdraw(from, amount, external_to, tip)?;
-        r.open_bitvm2_withdraw(&note, from, external_to, amount, tip)?;
+        r.open_bitvm2_withdraw_ex(&note, from, external_to, amount, tip, pq_active)?;
         Ok(note)
     }
 

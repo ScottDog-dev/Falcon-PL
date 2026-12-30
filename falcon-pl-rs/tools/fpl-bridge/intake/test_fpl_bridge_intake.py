@@ -124,42 +124,54 @@ class ReservedKickoffs(unittest.TestCase):
             self.assertEqual(intake.pick_kickoff(55_000), ("k2:0", 5_100_384))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DepositAddressReuseTests(unittest.TestCase):
-    def test_blocks_btc4_deposit_address_reuse(self):
+    def test_returning_user_can_deposit_repeatedly_in_shared_pool(self):
         existing = [
             {
                 "id": "1111111111111111",
-                "account": "fpl1alice",
+                "account": "alice",
                 "depositor_pubkey": "02" + "aa" * 32,
-                "address": "tb1qexampledepositaddress00000000000000001",
+                "address": "tb1qalice000000000000000000000000000000001",
                 "state": "minted",
-            }
+            },
+            {
+                "id": "2222222222222222",
+                "account": "bob",
+                "depositor_pubkey": "02" + "bb" * 32,
+                "address": "tb1qbob00000000000000000000000000000000001",
+                "state": "minted",
+            },
         ]
-        # Exact same address -> blocked
-        self.assertTrue(
-            intake.deposit_address_already_used(
-                "tb1qexampledepositaddress00000000000000001", "02" + "bb" * 32, existing
-            )
-        )
-        # Uppercase Bech32 variant -> blocked
-        self.assertTrue(
-            intake.deposit_address_already_used(
-                "TB1QEXAMPLEDEPOSITADDRESS00000000000000001", "02" + "bb" * 32, existing
-            )
-        )
-        # Same depositor pubkey -> blocked
-        self.assertTrue(
-            intake.deposit_address_already_used(
-                "tb1qfreshaddress00000000000000000000000002", "02" + "aa" * 32, existing
-            )
-        )
-        # Fresh address + fresh pubkey -> allowed
+        # Same user (alice) depositing a second time with the same wallet pubkey -> ALLOWED
         self.assertFalse(
-            intake.deposit_address_already_used(
-                "tb1qfreshaddress00000000000000000000000002", "02" + "cc" * 32, existing
+            intake.deposit_address_conflicts_with_other_account(
+                "alice", "tb1qalice000000000000000000000000000000001", "02" + "aa" * 32, existing
             )
         )
+        # Same user (bob) depositing again with uppercase bech32 variant -> ALLOWED
+        self.assertFalse(
+            intake.deposit_address_conflicts_with_other_account(
+                "bob", "TB1QBOB00000000000000000000000000000000001", "02" + "bb" * 32, existing
+            )
+        )
+        # New user (carol) with fresh key -> ALLOWED
+        self.assertFalse(
+            intake.deposit_address_conflicts_with_other_account(
+                "carol", "tb1qcarol000000000000000000000000000000001", "02" + "cc" * 32, existing
+            )
+        )
+        # Different account trying to reuse alice's depositor pubkey or staging address -> BLOCKED
+        self.assertTrue(
+            intake.deposit_address_conflicts_with_other_account(
+                "mallory", "tb1qalice000000000000000000000000000000001", "02" + "dd" * 32, existing
+            )
+        )
+        self.assertTrue(
+            intake.deposit_address_conflicts_with_other_account(
+                "mallory", "tb1qfresh000000000000000000000000000000001", "02" + "aa" * 32, existing
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

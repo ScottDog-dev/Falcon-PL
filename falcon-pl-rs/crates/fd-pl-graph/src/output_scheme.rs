@@ -74,8 +74,9 @@ impl Bip360ActivationPolicy {
 
     pub fn is_p2mr_allowed(self, network: Network, current_btc_height: Option<u64>) -> bool {
         if self.activated {
-            if let (Some(act_h), Some(cur_h)) = (self.activation_height, current_btc_height) {
-                return cur_h >= act_h;
+            if let Some(act_h) = self.activation_height {
+                // Fail closed when an activation height is configured but current height is unknown.
+                return current_btc_height.map_or(false, |cur_h| cur_h >= act_h);
             }
             return true;
         }
@@ -338,6 +339,15 @@ mod tests {
             activation_height: Some(200_000),
             allow_mock_regtest: false,
         };
+        // Unknown height must fail closed when activation_height is set
+        assert!(build_custody_output(
+            CustodyOutputVersion::V2Bip360P2mr,
+            leaves.clone(),
+            Network::Testnet4,
+            active_policy,
+            None,
+        )
+        .is_err());
         assert!(build_custody_output(
             CustodyOutputVersion::V2Bip360P2mr,
             leaves.clone(),

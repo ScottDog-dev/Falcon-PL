@@ -195,8 +195,9 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Minimum epochs between consecutive operator key rotations.
-pub const KEY_ROTATION_COOLDOWN_EPOCHS: u64 = 1;
+/// Minimum epochs between consecutive operator key rotations (>= grace window so
+/// a second rotation can never clobber an in-flight previous key before grace expires).
+pub const KEY_ROTATION_COOLDOWN_EPOCHS: u64 = 2;
 /// Epochs after a rotation during which the previous BTC key still settles in-flight graphs.
 pub const KEY_ROTATION_GRACE_EPOCHS: u64 = 2;
 
@@ -387,7 +388,11 @@ impl OperatorRegistry {
             }
             return Err(RegistryError::AlreadyRegistered);
         }
-        if self.operators.values().any(|r| r.btc_xonly_hex == key) {
+        if self
+            .operators
+            .values()
+            .any(|r| r.btc_xonly_hex == key || r.previous_btc_xonly_hex == key)
+        {
             return Err(RegistryError::DuplicateBtcKey);
         }
         self.operators.insert(
@@ -597,6 +602,9 @@ impl OperatorRegistry {
         }
         let new_fpk = new_falcon_pk_hex.trim().to_ascii_lowercase();
         if !new_fpk.is_empty() {
+            if new_fpk.len() > 4096 {
+                return Err("rotate: new_falcon_pk_hex too long".into());
+            }
             let fraw = hex::decode(&new_fpk).map_err(|_| "rotate: bad new_falcon_pk_hex".to_string())?;
             if fraw.len() < 32 {
                 return Err("rotate: new_falcon_pk_hex too short".into());
@@ -604,7 +612,9 @@ impl OperatorRegistry {
         }
         let new_rspk = new_reward_spk_hex.trim().to_ascii_lowercase();
         if !new_rspk.is_empty() {
-            hex::decode(&new_rspk).map_err(|_| "rotate: bad new_reward_spk_hex".to_string())?;
+            if new_rspk.len() > 160 || hex::decode(&new_rspk).is_err() {
+                return Err("rotate: new_reward_spk_hex must be hex (<= 80 bytes)".into());
+            }
         }
         // Prevent hijacking another operator's current or grace-window key
         for (acc, other) in &self.operators {
@@ -621,8 +631,8 @@ impl OperatorRegistry {
         if !matches!(rec.status, OperatorStatus::Active) {
             return Err("rotate: operator is not active".into());
         }
-        if rec.btc_xonly_hex == new_btc {
-            return Err("rotate: new_btc_xonly must differ from current key".into());
+        if rec.btc_xonly_hex == new_btc || rec.previous_btc_xonly_hex == new_btc {
+            return Err("rotate: new_btc_xonly must differ from current and previous keys".into());
         }
         if rec.rotation_count > 0
             && current_epoch < rec.key_rotated_at_epoch.saturating_add(KEY_ROTATION_COOLDOWN_EPOCHS)

@@ -2,7 +2,7 @@
 //! Post-quantum SHA-256 claim tree for BTC4 withdrawals (replaces BN254 MiMC tree).
 //!
 //! Zero elliptic-curve or prime-field dependency. Every leaf and internal node is
-//! domain-separated SHA-256.
+//! domain-separated SHA-256 with length-prefixed variable-length fields.
 
 use sha2::{Digest, Sha256};
 
@@ -14,8 +14,8 @@ pub const PQ_CLAIM_EMPTY_DOMAIN: &[u8] = b"fpl-btc-claim-empty-v1";
 pub fn sha256_claim_leaf(note_id: &str, dest_h160: &[u8; 20], amount: u64) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(PQ_CLAIM_LEAF_DOMAIN);
+    h.update((note_id.len() as u64).to_le_bytes());
     h.update(note_id.as_bytes());
-    h.update(b"|");
     h.update(dest_h160);
     h.update(amount.to_le_bytes());
     h.finalize().into()
@@ -83,10 +83,7 @@ pub fn verify_sha256_claim_path(
     siblings: &[[u8; 32]],
     expected_root: &[u8; 32],
 ) -> bool {
-    if siblings.is_empty() {
-        return false;
-    }
-    if siblings.len() > 32 {
+    if siblings.is_empty() || siblings.len() > 32 {
         return false;
     }
     let mut cur = *leaf;
@@ -153,13 +150,10 @@ mod tests {
         for i in 0..leaves.len() {
             let (root, path) = build_sha256_claim_tree(&leaves, i).unwrap();
             assert!(verify_sha256_claim_path(&leaves[i], i, &path, &root));
-            // Wrong index fails
             assert!(!verify_sha256_claim_path(&leaves[i], i ^ 1, &path, &root));
-            // Wrong leaf fails
             let mut bad_leaf = leaves[i];
             bad_leaf[0] ^= 1;
             assert!(!verify_sha256_claim_path(&bad_leaf, i, &path, &root));
-            // Wrong root fails
             let mut bad_root = root;
             bad_root[31] ^= 1;
             assert!(!verify_sha256_claim_path(&leaves[i], i, &path, &bad_root));
