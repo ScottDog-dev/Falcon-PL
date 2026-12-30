@@ -645,6 +645,9 @@ mod operator_flow {
 
     /// Run the real operator hook. Only the node and Bitcoin RPC transports are stubbed.
     fn run_hook(e: &Env, note: &str, paid: &(Vec<u8>, String, u64), tool: &Path, fail_query: bool) -> (bool, Option<Value>, String) {
+        run_hook_saved(e, note, paid, tool, fail_query, None)
+    }
+    fn run_hook_saved(e: &Env, note: &str, paid: &(Vec<u8>, String, u64), tool: &Path, fail_query: bool, saved: Option<&Path>) -> (bool, Option<Value>, String) {
         let dir = Tmp(std::env::temp_dir().join(format!(
             "fpl-pq-hook-{}-{:?}",
             std::process::id(),
@@ -682,8 +685,8 @@ print(open(d + "/btc.json").read())
 "#);
         executable(&d.join("no-groth16"), "#!/usr/bin/env bash\necho 'Groth16 prover must not run' >&2\nexit 97\n");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/fpl-operator/scripts/fpl-operator-attest.sh");
-        let out = Command::new("bash")
-            .arg(script)
+        let mut command = Command::new("bash");
+        command.arg(script)
             .env("FPL_ATTEST", tool)
             .env("FPL_SETUP", d.join("no-groth16"))
             .env("SNARKJS", d.join("no-groth16"))
@@ -698,8 +701,11 @@ print(open(d + "/btc.json").read())
             .env("FPL_ATTEST_PEGOUT_TXID", &paid.1)
             .env("FPL_ATTEST_CLAIM_TXID", "cc".repeat(32))
             .env("FAIL_QUERY", if fail_query { "1" } else { "0" })
-            .output()
-            .unwrap();
+            .env_remove("FPL_BITCOIN_INPUT_DIR");
+        if let Some(saved) = saved {
+            command.env("FPL_BITCOIN_INPUT_DIR", saved);
+        }
+        let out = command.output().unwrap();
         let submitted = std::fs::read(d.join("submitted.json")).ok().map(|b| serde_json::from_slice(&b).unwrap());
         (out.status.success(), submitted, String::from_utf8_lossy(&out.stderr).to_string())
     }
@@ -949,4 +955,258 @@ print(open(d + "/btc.json").read())
         e.deposit("bob", 10_000, &custody(0x51, 2)).unwrap();
         assert_eq!(e.n.bridge.rail(RAIL_BTC4).unwrap().seen_deposit_addresses.len(), 1);
     }
+    // Bitcoin dispute checks are independent of Falcon's post-activation attestation.
+    // The dispute transactions below are recorded from real Bitcoin regtest runs;
+    // the v3 Groth16 proof is generated here from this test's post-activation ledger.
+    #[test]
+    fn e2e_post_activation_bitcoin_groth16_assert_disprove_and_slash() {
+        use ark_groth16::Groth16;
+        use ark_snark::SNARK;
+        use rand::SeedableRng;
+        use sha2::{Digest, Sha256};
+
+        let Some(tool) = attest_binary() else {
+            if std::env::var("FPL_REQUIRE_ATTEST_BIN").is_ok() {
+                panic!("falcon-pl-bitvm2-attest binary is required for this test");
+            }
+            return;
+        };
+        let _g = Gate::set(301);
+        let mut e = Env::new();
+        e.deposit("bob", 200_000, &custody(0x51, 1)).unwrap();
+        e.n.tip_height = 301;
+        // Two withdrawals opened after activation: both claim trees must contain them.
+        let note = e.burn("bob", 100_000);
+        let other = e.burn("bob", 50_000);
+        e.n.tip_height = 325;
+        let paid = e.front(100_000);
+
+        let dir = Tmp(std::env::temp_dir().join(format!(
+            "fpl-pq-dispute-{}-{:?}", std::process::id(), std::thread::current().id()
+        ).replace(['(', ')'], "")));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let d = &dir.0;
+
+        let cli = |cmd: &str, args: &[(&str, String)]| -> (bool, Value, String) {
+            let outp = d.join(format!("{cmd}.json"));
+            let _ = std::fs::remove_file(&outp);
+            let mut c = Command::new(&tool);
+            c.arg(cmd);
+            for (k, v) in args { c.arg(k).arg(v); }
+            let o = c.arg("--out").arg(&outp).output().unwrap();
+            let v = std::fs::read(&outp).ok().map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or(Value::Null);
+            (o.status.success(), v, String::from_utf8_lossy(&o.stderr).to_string())
+        };
+        let write_status = |e: &Env| {
+            std::fs::write(d.join("status.json"), json!({"body": e.n.status_json_slim()}).to_string()).unwrap();
+        };
+        let args = |peg: &str| vec![
+            ("--status", d.join("status.json").to_string_lossy().to_string()),
+            ("--note-id", note.clone()),
+            ("--pegout-txid", peg.to_string()),
+        ];
+
+        write_status(&e);
+        // Falcon's legacy tool path remains closed after activation.
+        let (ok, _, err) = cli("input", &args(&paid.1));
+        assert!(!ok && err.contains(GROTH16_REFUSED), "{err}");
+        let before = e.rail_json();
+        let (ok, input, err) = cli("bitcoin-input", &args(&paid.1));
+        assert!(ok, "{err}");
+        assert_eq!(e.rail_json(), before, "Bitcoin input is read-only");
+        {
+            let r = e.n.bridge.rail(RAIL_BTC4).unwrap();
+            assert_eq!(r.bitvm2_claim_leaves, vec![e.claim(&note).mimc_leaf_hex, e.claim(&other).mimc_leaf_hex]);
+            assert_eq!(input["mimc_root"], r.bitvm2_claim_root);
+            assert_eq!(r.bitvm2_claim_root, fd_pl_bitvm2::withdraw_ops::mimc_root_hex_from_leaves(&r.bitvm2_claim_leaves).unwrap());
+            assert_ne!(r.bitvm2_claim_root, r.bitvm2_pq_claim_root);
+            assert_eq!(r.bitvm2_pq_claim_leaves.len(), 2);
+        }
+
+        // Falcon settles through the real operator hook with SHA-256 only.
+        let saved_dir = d.join("saved");
+        let (ok, sub, err) = run_hook_saved(&e, &note, &paid, &tool, false, Some(&saved_dir));
+        assert!(ok, "{err}");
+        let saved_path = saved_dir.join(format!("{}.json", hex::encode(Sha256::digest(note.as_bytes()))));
+        let saved: Value = serde_json::from_slice(&std::fs::read(saved_path).unwrap()).unwrap();
+        assert_eq!(saved, input);
+        let TxBody::Bitvm2AttestV2 { attest } = serde_json::from_value::<TxBody>(sub.unwrap()).unwrap() else {
+            panic!("expected Bitvm2AttestV2");
+        };
+        assert_eq!(attest.proof_system, "sha256-direct-v1");
+        e.send("op1", 0, TxBody::Bitvm2AttestV2 { attest: attest.clone() }).unwrap();
+        assert_eq!(e.claim(&note).status, Bitvm2Status::ClaimPosted);
+
+        // After Falcon attestation, the operator can still prepare a Bitcoin assertion.
+        write_status(&e);
+        let (ok, after, err) = cli("bitcoin-input", &args(&paid.1));
+        assert!(ok, "{err}");
+        assert_eq!(after, input);
+        let (ok, _, err) = cli("bitcoin-input", &args(&"ee".repeat(32)));
+        assert!(!ok && err.contains("differs"), "{err}");
+
+        let wrong_root = {
+            let mut st = json!({"body": e.n.status_json_slim()});
+            for r in st["body"]["rails"].as_array_mut().unwrap() {
+                if r.get("bitvm2_claim_root").is_some() {
+                    r["bitvm2_claim_root"] = json!("11".repeat(32));
+                }
+            }
+            st
+        };
+        std::fs::write(d.join("status.json"), wrong_root.to_string()).unwrap();
+        let (ok, _, err) = cli("bitcoin-input", &args(&paid.1));
+        assert!(!ok && err.contains("do not match"), "{err}");
+        write_status(&e);
+
+        let circuit = |v: &Value| -> Result<fd_pl_bitvm2::FplWithdrawValidV3, String> {
+            let b = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+            let dest: [u8; 20] = b("dest_h160_hex").try_into().unwrap();
+            let header: [u8; 32] = b("header_hex").try_into().unwrap();
+            let peg: [u8; 32] = b("pegout_txid_internal_hex").try_into().unwrap();
+            let leaves: Vec<String> = serde_json::from_value(v["mimc_leaves"].clone()).unwrap();
+            let inner = fd_pl_bitvm2::withdraw_ops::attest_circuit(
+                v["note_id"].as_str().unwrap(), &dest, v["amount"].as_u64().unwrap(),
+                v["height"].as_u64().unwrap(), &header, &peg, &leaves,
+            )?;
+            fd_pl_bitvm2::FplWithdrawValidV3::new(inner, peg, header)
+        };
+        let c = circuit(&input).unwrap();
+        assert_eq!(input["binding_commit_hex"], hex::encode(c.binding_commit()));
+
+        // A dishonest amount has no valid withdrawal; the SHA-256 tree cannot replace MiMC.
+        let mut inflated = input.clone();
+        inflated["amount"] = json!(100_001);
+        assert!(circuit(&inflated).is_err());
+        let mut wrong_tree = input.clone();
+        wrong_tree["mimc_leaves"] = json!(e.n.bridge.rail(RAIL_BTC4).unwrap().bitvm2_pq_claim_leaves);
+        assert!(circuit(&wrong_tree).is_err());
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(39);
+        let (pk, vk) = Groth16::<ark_bn254::Bn254>::circuit_specific_setup(c.clone(), &mut rng).unwrap();
+        let proof = Groth16::<ark_bn254::Bn254>::prove(&pk, c.clone(), &mut rng).unwrap();
+        drop(pk);
+
+        // Independently recompute the public input as the Bitcoin binding leaf does.
+        let binding = hex::decode(input["binding_commit_hex"].as_str().unwrap()).unwrap();
+        let bitcoin_x = |txid_display: &str, bind: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(b"FPL3");
+            h.update(hex::decode(txid_display).unwrap());
+            h.update(bind);
+            let mut out: [u8; 32] = h.finalize().into();
+            out[0] &= 0x1f;
+            fd_pl_bitvm2::groth16::public_from_be_hex(&[hex::encode(out)]).unwrap()
+        };
+        let verifies = |p: &ark_groth16::Proof<ark_bn254::Bn254>, x: &[ark_bn254::Fr]| {
+            fd_pl_bitvm2::groth16::verify(&vk, x, p).unwrap_or(false)
+        };
+        assert!(verifies(&proof, &bitcoin_x(&paid.1, &binding)), "honest assertion: Take2 remains available");
+
+        // Disprove: replayed proof for another payout, changed binding, corrupted proof.
+        assert!(!verifies(&proof, &bitcoin_x(&"ee".repeat(32), &binding)));
+        assert!(!verifies(&proof, &bitcoin_x(&paid.1, &[9u8; 32])));
+        let mut corrupt = proof.clone();
+        corrupt.a = -corrupt.a;
+        assert!(!verifies(&corrupt, &bitcoin_x(&paid.1, &binding)));
+
+        // The Bitcoin proof cannot be submitted as a new Falcon attestation.
+        let mut as_falcon = attest.clone();
+        as_falcon.proof_system = String::new();
+        as_falcon.proof_hex = hex::encode(fd_pl_bitvm2::groth16::proof_to_bytes(&proof).unwrap());
+        as_falcon.public_hex = vec![hex::encode(fd_pl_bitvm2::fr_to_be32(c.public_values()[0]))];
+        let tx = e.tx("op1", "", 0, TxBody::Bitvm2AttestV2 { attest: as_falcon });
+        assert_eq!(e.n.submit_tx(tx.clone()).unwrap_err(), GROTH16_REFUSED);
+        assert_eq!(e.n.apply_protocol_tx(&tx).unwrap_err(), GROTH16_REFUSED);
+        let mut body_args = vec![
+            ("--input", d.join("bitcoin-input.json").to_string_lossy().to_string()),
+        ];
+        std::fs::write(d.join("import.json"), "{}").unwrap();
+        std::fs::write(d.join("bitcoin-input.json"), input.to_string()).unwrap();
+        body_args.push(("--import", d.join("import.json").to_string_lossy().to_string()));
+        let (ok, _, err) = cli("body", &body_args);
+        assert!(!ok && err.contains("cannot be used for a Falcon attestation"), "{err}");
+
+        // Close the honest withdrawal and prune both trees together.
+        e.n.tip_height = 326 + crate::bridge_operators::BITVM2_PAYOUT_FINALITY_LEDGERS;
+        e.n.bridge_finalize_claims();
+        assert_eq!(e.claim(&note).status, Bitvm2Status::PaidOptimistic);
+        {
+            let r = e.n.bridge.rail_mut(RAIL_BTC4).unwrap();
+            r.prune_settled_bitvm2_leaves().unwrap();
+        }
+        {
+            let r = e.n.bridge.rail(RAIL_BTC4).unwrap();
+            assert_eq!(r.bitvm2_claim_leaves, vec![e.claim(&other).mimc_leaf_hex]);
+            assert_eq!(r.bitvm2_claim_root, fd_pl_bitvm2::withdraw_ops::mimc_root_hex_from_leaves(&r.bitvm2_claim_leaves).unwrap());
+            assert_eq!(r.bitvm2_pq_claim_leaves, vec![e.claim(&other).pq_leaf_hex]);
+        }
+        write_status(&e);
+        let (ok, _, err) = cli("bitcoin-input", &args(&paid.1));
+        assert!(!ok && err.contains("not open"), "{err}");
+        // A saved assertion remains valid after the ledger trees change.
+        let retained: Value = serde_json::from_slice(&std::fs::read(
+            saved_dir.join(format!("{}.json", hex::encode(Sha256::digest(note.as_bytes()))))
+        ).unwrap()).unwrap();
+        let retained_circuit = circuit(&retained).unwrap();
+        assert_eq!(hex::encode(retained_circuit.binding_commit()), input["binding_commit_hex"].as_str().unwrap());
+        assert!(verifies(&proof, &bitcoin_x(&paid.1, &binding)));
+
+        // Feed the recorded regtest Bitcoin transactions into Falcon after activation.
+        let ev: Value = serde_json::from_str(include_str!("../testdata/regtest_disprove_ca2fe05b.json")).unwrap();
+        let t1: Value = serde_json::from_str(include_str!("../testdata/regtest_take1_890ebb97.json")).unwrap();
+        let dishonest = ev["body"]["operator_btc_xonly"].as_str().unwrap().to_string();
+        let honest = "44".repeat(32);
+        for (who, key) in [("bob", dishonest.clone()), ("alice", honest.clone())] {
+            e.send(who, 5_000, TxBody::OperatorRegister {
+                btc_xonly: key, reward_spk_hex: String::new(),
+                gossip_url: String::new(), capacity_sats: 0,
+            }).unwrap();
+        }
+        let install = |e: &mut Env, hdr: &Value, extra: u64| {
+            let h = hdr["height"].as_u64().unwrap();
+            let r = e.n.bridge.rail_mut(RAIL_BTC4).unwrap();
+            let mut rh = RailHeader::fixture(h, hdr["hash"].as_str().unwrap(),
+                hdr["prev"].as_str().unwrap(), hdr["merkle_root"].as_str().unwrap());
+            rh.raw = hdr["raw"].as_str().unwrap().into();
+            r.headers.make_mut().insert(h, rh);
+            for x in h + 1..=h + extra {
+                let mut f = RailHeader::fixture(x, format!("{x:064x}"), format!("{:064x}", x - 1), "00".repeat(32));
+                f.raw = "00".repeat(80);
+                r.headers.make_mut().insert(x, f);
+            }
+            r.tip_height = r.tip_height.max(h + extra);
+        };
+        install(&mut e, &ev["header"], 5);
+        install(&mut e, &t1["header"], 5);
+
+        let t1_raw = hex::decode(t1["body"]["raw_tx_hex"].as_str().unwrap()).unwrap();
+        let t1_inputs = crate::btc_spv::parse_tx(&t1_raw).unwrap().inputs;
+        let t1_dep = t1["body"]["deposit_txid"].as_str().unwrap().to_string();
+        e.send("alice", 0, TxBody::OperatorGraphBind {
+            deposit_txid: t1_dep, kick_off_2_txid: t1_inputs[2].0.clone(),
+            assert_final_txid: "af".repeat(32), depositor_account: String::new(), cosign: false,
+        }).unwrap();
+        let mut t1_body: TxBody = serde_json::from_value(t1["body"].clone()).unwrap();
+        if let TxBody::OperatorSlash { operator_btc_xonly, .. } = &mut t1_body {
+            *operator_btc_xonly = honest;
+        }
+        let err = e.send("op1", 0, t1_body).unwrap_err();
+        assert!(err.contains("burn") || err.contains("inputs do not spend"), "honest Take1: {err}");
+        assert_eq!(e.n.bridge.operators.operators["alice"].bond, 5_000);
+
+        e.send("bob", 0, TxBody::OperatorGraphBind {
+            deposit_txid: ev["body"]["deposit_txid"].as_str().unwrap().into(),
+            kick_off_2_txid: ev["graph"]["kick_off_2_txid"].as_str().unwrap().into(),
+            assert_final_txid: ev["graph"]["assert_final_txid"].as_str().unwrap().into(),
+            depositor_account: String::new(), cosign: false,
+        }).unwrap();
+        let slash: TxBody = serde_json::from_value(ev["body"].clone()).unwrap();
+        e.send("op1", 0, slash.clone()).unwrap();
+        assert_eq!(e.n.bridge.operators.operators["bob"].bond, 0, "Bitcoin Disprove slashes after activation");
+        assert_eq!(e.n.bridge.operators.operators["alice"].bond, 5_000);
+        assert!(e.send("op1", 0, slash).is_err(), "slash replay");
+    }
+
 }

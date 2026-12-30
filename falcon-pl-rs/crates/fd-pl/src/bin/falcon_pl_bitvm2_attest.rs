@@ -12,6 +12,9 @@
 //!   falcon-pl-bitvm2-attest direct --claim claim.json --operator ACCOUNT --pegout-txid DISPLAY
 //!        --raw-tx HEX --btc-height H --block-txids txids.json --claim-txid HEX [--checkpoint-height H] --out body.json
 //!       sha256-direct-v1 body from ctl btc-pq-claim (read-only node query)
+//!   falcon-pl-bitvm2-attest bitcoin-input --status status.json --note-id N --pegout-txid DISPLAY [--checkpoint-height H] --out attest.json
+//!       MiMC statement for the Bitcoin-side BitVM2 v3 Groth16 assertion, before and after PQ activation.
+//!       This is not a Falcon attestation and is never submitted to the Falcon ledger.
 //! import.json = output of `falcon-pl-bitvm2-setup proof-import` (proof_hex, public_be).
 use fd_pl::bitvm::dest_h160_from_address;
 use fd_pl::bitvm2_exit::{checkpoint_header_hash, pegout_txid_bytes, BITVM2_CHECKPOINT_FINALITY};
@@ -99,6 +102,52 @@ fn btc_rail<'a>(status: &'a Value, note: &str) -> Result<&'a Value, String> {
         .ok_or_else(|| "claim not in status".into())
 }
 
+fn bitcoin_input(status: &Value, note: &str, pegout_display: &str, want: Option<u64>) -> Result<Value, String> {
+    let b = status.get("body").unwrap_or(status);
+    let tip = b["height"].as_u64().or(b["tip_height"].as_u64()).ok_or("status has no height")?;
+    let rail = btc_rail(status, note)?;
+    let c = rail["bitvm2_claims"].as_array().into_iter().flatten()
+        .find(|c| c["note_id"].as_str() == Some(note)).ok_or("claim not in status")?;
+    if !matches!(c["status"].as_str(), Some("awaiting_pegout" | "pegout_posted" | "claim_posted" | "challenged")) {
+        return Err("bitcoin dispute: claim is not open for an assertion".into());
+    }
+    let recorded = c["pegout_txid_hex"].as_str().unwrap_or("");
+    if !recorded.is_empty() && !recorded.eq_ignore_ascii_case(pegout_display.trim()) {
+        return Err("bitcoin dispute: peg-out differs from the one recorded on Falcon".into());
+    }
+    let dest = c["dest"].as_str().ok_or("claim.dest")?;
+    let amount = c["amount"].as_u64().ok_or("claim.amount")?;
+    let open = c["open_height"].as_u64().unwrap_or(0);
+    let (ckh, ckx) = pick_checkpoint(&rail["fpl_checkpoints"], open, tip, want)?;
+    let leaves: Vec<String> = serde_json::from_value(rail["bitvm2_claim_leaves"].clone())
+        .map_err(|_| "status has no valid bitvm2_claim_leaves".to_string())?;
+    let root = fd_pl_bitvm2::withdraw_ops::mimc_root_hex_from_leaves(&leaves)?;
+    if root.is_empty() || !rail["bitvm2_claim_root"].as_str().map_or(false, |r| r.eq_ignore_ascii_case(&root)) {
+        return Err("bitcoin dispute: MiMC leaves do not match the ledger root".into());
+    }
+    let dest_h160 = dest_h160_from_address(dest)?;
+    let pegout = pegout_txid_bytes(pegout_display.trim())?;
+    let header = checkpoint_header_hash(ckh, &ckx);
+    let circuit = fd_pl_bitvm2::withdraw_ops::attest_circuit(note, &dest_h160, amount, ckh, &header, &pegout, &leaves)?;
+    let v3 = fd_pl_bitvm2::FplWithdrawValidV3::new(circuit, pegout, header)?;
+    Ok(json!({
+        "purpose": "bitcoin-dispute-v3",
+        "note_id": note, "dest": dest, "dest_h160_hex": hex::encode(dest_h160), "amount": amount,
+        "height": ckh, "header_hex": hex::encode(header),
+        "pegout_txid_display": pegout_display.trim().to_ascii_lowercase(),
+        "pegout_txid_internal_hex": hex::encode(pegout),
+        "mimc_leaves": leaves,
+        "mimc_root": root,
+        "binding_commit_hex": hex::encode(v3.binding_commit()),
+    }))
+}
+
+fn bitcoin() -> Result<Value, String> {
+    let status = read_json(&req("--status")?)?;
+    let want = arg("--checkpoint-height").map(|s| s.parse::<u64>().map_err(|e| e.to_string())).transpose()?;
+    bitcoin_input(&status, &req("--note-id")?, &req("--pegout-txid")?, want)
+}
+
 fn input() -> Result<Value, String> {
     let status = read_json(&req("--status")?)?;
     if fd_pl::btc_pq::status_uses_direct(&status)? {
@@ -128,6 +177,9 @@ fn input() -> Result<Value, String> {
 
 fn body() -> Result<Value, String> {
     let inp = read_json(&req("--input")?)?;
+    if inp.get("purpose").is_some() {
+        return Err("bitcoin dispute input cannot be used for a Falcon attestation".into());
+    }
     let imp = read_json(&req("--import")?)?;
     if imp["verifies"].as_bool() != Some(true) {
         return Err("proof-import did not verify".into());
@@ -203,10 +255,11 @@ fn direct() -> Result<Value, String> {
 fn main() {
     let r = match std::env::args().nth(1).as_deref() {
         Some("input") => input(),
+        Some("bitcoin-input") => bitcoin(),
         Some("body") => body(),
         Some("mode") => mode(),
         Some("direct") => direct(),
-        _ => Err("usage: falcon-pl-bitvm2-attest input|body|mode|direct ... (see source header)".into()),
+        _ => Err("usage: falcon-pl-bitvm2-attest input|bitcoin-input|body|mode|direct ... (see source header)".into()),
     };
     match r.and_then(|v| {
         let out = req("--out")?;

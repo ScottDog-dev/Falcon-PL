@@ -610,6 +610,7 @@ fn attest_duties(n: &Node, st: &mut State, status: &serde_json::Value) {
             ("FPL_OP_FALCON_SCHEME".into(), cfg.falcon_scheme.clone()),
             ("FPL_OP_FALCON_NETWORK_ID".into(), cfg.falcon_network_id.clone()),
             ("FPL_OP_BIN_DIR".into(), cfg.bin_dir.to_string_lossy().to_string()),
+            ("FPL_BITCOIN_INPUT_DIR".into(), cfg.home.join("bitcoin-assert").to_string_lossy().to_string()),
         ]);
         if code == 0 {
             log(&format!("ledger: M1 attest for {note} (peg-out {pegout}) submitted"));

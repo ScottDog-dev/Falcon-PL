@@ -72,6 +72,7 @@ name = "falcon-pl-loadgen"
 path = "src/bin/falcon_pl_loadgen.rs"
 
 [dev-dependencies]
+ark-snark = "0.4"
 ark-bn254 = "0.4"
 ark-groth16 = { version = "0.4", default-features = false, features = ["std"] }
 

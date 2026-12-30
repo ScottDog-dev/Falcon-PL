@@ -18,7 +18,7 @@ else
   cargo build --release; REL=target/release
 fi
 cp $REL/fpl-operatord "$OUT/bin/"
-cp scripts/fpl-operator-graph.sh scripts/fpl-operator-challenge.sh scripts/fpl-operator-slash.sh scripts/fpl-operator-attest.sh scripts/fpl-operator-pegin.sh ../fpl-bridge/slash_evidence.py ../fpl-bridge/check_graph_bindings.py ../fpl-bridge/intake/fpl_bridge_intake.py ../fpl-bridge/intake/seat_sync.py "$OUT/bin/"
+cp scripts/fpl-operator-bitcoin-proof.sh scripts/fpl-operator-graph.sh scripts/fpl-operator-challenge.sh scripts/fpl-operator-slash.sh scripts/fpl-operator-attest.sh scripts/fpl-operator-pegin.sh ../fpl-bridge/slash_evidence.py ../fpl-bridge/check_graph_bindings.py ../fpl-bridge/intake/fpl_bridge_intake.py ../fpl-bridge/intake/seat_sync.py "$OUT/bin/"
 mkdir -p "$OUT/systemd" && cp ../fpl-bridge/intake/*.service "$OUT/systemd/"
 if [[ "${1:-}" == "--with-bitvm" ]]; then
   # vendored BitVM (pinned 7d1ca36 + tools/fpl-bridge/patches). BITVM_FEATURES default fpl-tn4-lowfee

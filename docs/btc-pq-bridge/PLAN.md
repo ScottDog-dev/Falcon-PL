@@ -124,7 +124,7 @@ Nothing in this plan touches live servers, nodes, or production. When Scott is r
 2. **Version bump and release.**
 3. **Choose and commit the activation height** in `TESTNET_2300_BTC_PQ_ATTEST_FROM_HEIGHT`. The public testnet ignores `FPL_BTC_PQ_ATTEST_FROM_HEIGHT`; only devnets honor that environment variable.
 4. **Roll out Falcon nodes** to all validators before the activation height.
-5. **Update `fpl-operatord`, `falcon-pl-ctl`, `falcon-pl-bitvm2-attest`, the attest hook and `fpl-bridge-intake` on `falcon1`** before the activation height.
+5. **Update `fpl-operatord`, `falcon-pl-ctl`, `falcon-pl-bitvm2-attest`, the attest hook, `fpl-operator-bitcoin-proof.sh` and `fpl-bridge-intake` on `falcon1`** before the activation height.
 6. **Deploy wallet site** to production (`falcon-fpl.com`) with the BTC4 pending-signature prompt.
 7. **Run a live Testnet4 peg-in + PQ direct-check peg-out test** and verify end-to-end before announcing.
 8. **Future BIP-360 activation (when Bitcoin activates BIP-360):** Flip `Bip360ActivationPolicy::activated = true` at the Bitcoin activation height, route new peg-ins to `V2Bip360P2mr`, and run the V1->V2 sweep planner to migrate remaining V1 UTXOs.
@@ -140,6 +140,36 @@ Nothing in this plan touches live servers, nodes, or production. When Scott is r
 ## 7. Operator tooling and PQ-only cutoff (30 Dec 2026)
 
 - Node status reports `btc_pq_attest.from_height`. The read-only RPC `btc_pq_claim_req` (`falcon-pl-ctl btc-pq-claim --note-id N`) returns the claim leaf and SHA-256 inclusion path only from activation.
-- `fpl-operator-attest.sh`, `falcon-pl-bitvm2-attest direct` and the legacy sidecar `pl-bitvm2-operator.py` build `sha256-direct-v1` attestations from that height and use Groth16 only below it. A failure in the direct path never falls back to Groth16. After activation the operator daemon no longer requires Groth16 proving or verification keys to front or attest payouts.
+- `fpl-operator-attest.sh`, `falcon-pl-bitvm2-attest direct` and the legacy sidecar `pl-bitvm2-operator.py` build `sha256-direct-v1` attestations from that height and use Groth16 for Falcon attestations only below it (Bitcoin disputes keep their separate Groth16 proof; see section 8). A failure in the direct path never falls back to Groth16. After activation the operator daemon no longer requires Groth16 proving or verification keys to front or attest payouts.
 - End-to-end test runs deposit, mint, fBTC transfer, burn, operator fronting, the operator hook, direct attestation and finalization, and checks that Groth16 is rejected after activation.
 - Remaining steps are the rollout steps in section 5, all requiring Scott's OK.
+
+## 8. Two separate checks after activation (30 Dec 2026)
+
+From the activation height, each chain keeps its own way of checking a withdrawal:
+
+| Chain | Check | Data it uses |
+|---|---|---|
+| **Falcon** | Direct SHA-256 claim-tree check (`sha256-direct-v1`) | `bitvm2_pq_claim_leaves` / `bitvm2_pq_claim_root`, plus the Bitcoin SPV and payout checks. No ZK proof. |
+| **Bitcoin** | BitVM2 Groth16 assertion (`FplWithdrawValidV3`, pinned Disprove VK) | The original `bitvm2_claim_leaves` / `bitvm2_claim_root` MiMC tree and a final Falcon checkpoint. |
+
+Every withdrawal still appends to the MiMC tree after activation, and both trees drop a claim together once it settles. The Bitcoin public input is SHA-256 over `"FPL3"`, the peg-out txid and a commitment to the withdrawal and its checkpoint.
+
+| Bitcoin step | What happens | Required data |
+|---|---|---|
+| **Kickoff** | The operator pays the user (`PEG_OUT`, `PEG_OUT_CONFIRM`) and broadcasts `KICK_OFF_1`, then `START_TIME` and `KICK_OFF_2`. | The presigned deposit graph and the Falcon withdrawal record (note, destination, amount). Kickoff commits the peg-out txid and the optional binding commitment with Winternitz signatures. |
+| **Challenge** | A watcher compares the kickoff and payout with the Falcon ledger and broadcasts the presigned Challenge if they differ. | Falcon ledger claims and Bitcoin transactions. |
+| **Assert** | `ASSERT_INITIAL`, `ASSERT_COMMITS`, `ASSERT_FINAL`: the operator commits to a Bitcoin v3 Groth16 proof. | Bitcoin `proof.bin`, `public.bin` and the deployment `vk.bin`. Falcon's direct SHA-256 attestation cannot replace these. |
+| **Disprove** | The watcher finds a faulty Groth16 verification chunk or a mismatch between the kickoff commitment and the proof's public input. A mined Disprove, proven to Falcon with at least 6 confirmations, slashes the operator's Falcon bond. | Deployment Disprove VK, Bitcoin transactions and the graph binding on Falcon. |
+| **Take1 / Take2** | Take1 reimburses the operator if nobody challenges. Take2 reimburses the operator after a challenged assertion that was not disproved. | Presigned timelocked transactions. Take2 follows a valid assertion and does not itself carry a new proof. |
+
+Tooling:
+
+- `falcon-pl-bitvm2-attest bitcoin-input` builds the MiMC input for the Bitcoin v3 proof before and after activation, including after the Falcon direct attestation while the claim is still live. It checks the MiMC root and the recorded peg-out. The original `input` command remains Falcon-only and still refuses post-activation Falcon Groth16 attestations.
+- Before submitting a direct attestation, `fpl-operatord` has the attest hook save that input under `$FPL_OP_HOME/bitcoin-assert/<sha256 of note id>.json`, so it remains available if the ledger later prunes the claim or the checkpoint leaves the status view.
+- `fpl-operator-bitcoin-proof.sh --note-id N --pegout-txid T --out DIR [--saved-input FILE]` generates a Bitcoin v3 proof from current status or the saved input, using `FPL_V3_ZKEY` and `FPL_V3_VK_JSON`. It checks the binding and, when `FPL_OP_PROOF_DIR` is set, the deployment verification key. It writes to a separate directory and submits nothing to Falcon. The shared `FPL_PROOF_DIR` used to build graphs is unchanged.
+- This change adds no consensus rule and does not change existing presigned graphs. The Bitcoin dispute check remains classical Groth16 until Bitcoin supports a post-quantum verifier.
+
+**Pre-existing limits in the checked-in BitVM coordinator (unchanged by this PR):** the operator coordinator runs the unchallenged `take1` path, timeouts, or the dishonest-operator `disprove` test scenario. It has no coordinator scenario for an honest operator to broadcast Assert and Take2 after a challenge, although the underlying BitVM client functions and regtest tests exist. The coordinator also does not set the per-withdrawal `fpl_binding_commit` at kickoff outside the regtest tests. Watchers still detect bad kickoffs by comparing them with the Falcon ledger.
+
+The local test `e2e_post_activation_bitcoin_groth16_assert_disprove_and_slash` deposits and withdraws after activation, submits the Falcon SHA-256 attestation through the operator hook, saves the separate Bitcoin input, and generates and verifies a real Bitcoin v3 Groth16 proof with a local test key. It rejects a replayed payout, a changed binding and a corrupted proof. It then replays recorded Bitcoin regtest Take1 and Disprove transactions against the post-activation Falcon ledger: Take1 does not slash the honest operator, while Disprove slashes the dishonest one. The test does not start a new Bitcoin regtest node or execute Bitcoin Script.

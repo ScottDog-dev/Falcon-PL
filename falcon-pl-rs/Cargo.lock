@@ -700,6 +700,7 @@ dependencies = [
  "anyhow",
  "ark-bn254",
  "ark-groth16",
+ "ark-snark",
  "blst",
  "clap",
  "fd-pl-bitvm2",
