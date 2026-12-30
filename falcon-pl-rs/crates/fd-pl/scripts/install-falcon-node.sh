@@ -614,6 +614,47 @@ PY
   fi
 }
 
+# Add missing v5 keys to an existing keys/lc/bridge.json (network 2300).
+qc_profile_add_v5_keys() {
+  local dest="$1" added="" k v tmp kv
+  for kv in header_mmr_from_height=1514400 checkpoint_epoch_len=1200 header_mmr_base_height=1516800; do
+    k="${kv%%=*}"; v="${kv#*=}"
+    grep -qE "\"$k\"[[:space:]]*:" "$dest" && continue
+    if ! have python3; then
+      warn "$dest has no $k and python3 is missing: add "$k": $v by hand, or this node rejects v5 blocks"
+      return 0
+    fi
+    tmp="$dest.tmp.$$"
+    if python3 - "$dest" "$tmp" "$k" "$v" <<'PY'
+import json, sys
+src, dst, k, v = sys.argv[1:5]
+with open(src) as f:
+    d = json.load(f)
+if not isinstance(d, dict):
+    sys.exit(1)
+if k not in d:
+    d[k] = int(v)
+with open(dst, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+PY
+    then
+      chmod 644 "$tmp" && mv -f "$tmp" "$dest"
+      added="$added $k"
+    else
+      rm -f "$tmp"
+      warn "$dest is not valid JSON; left unchanged (check $k by hand)"
+      return 0
+    fi
+  done
+  if [[ -n "$added" ]]; then
+    if [[ -n "${SVC_USER:-}" && "$SVC_USER" != "root" ]]; then
+      chown "$SVC_USER:$SVC_USER" "$dest" 2>/dev/null || true
+    fi
+    ok "QC profile $dest: added$added (restart to apply)"
+  fi
+}
+
 # Network 2300 QC profile. Same file the seats load from keys/lc/bridge.json.
 # Without it a joiner snapshot leaves qc_start_height at 0 and every v4
 # ledger is rejected ("v4 header before qc_start_height").
@@ -623,6 +664,11 @@ install_qc_profile() {
   [[ "$nid" == "2300" ]] || return 0
   dest="$KEYS/lc/bridge.json"
   if [[ -f "$dest" ]]; then
+    # Existing profile: add the v5 header MMR keys if they are missing.
+    # Without them v5 is unarmed and every v5 block is rejected
+    # ("v5 header_mmr_root before header_mmr_from_height"). Values already
+    # present are never changed.
+    qc_profile_add_v5_keys "$dest"
     return 0
   fi
   mkdir -p "$KEYS/lc"
@@ -632,7 +678,10 @@ install_qc_profile() {
   "network_id": 2300,
   "key_root": "1c2c1bfbca036b7566dd53d7f8ccbeebe371b9d20e15a8dc9c2e720f0ff6091d",
   "qc_header_version": 4,
-  "qc_start_height": 353091
+  "qc_start_height": 353091,
+  "header_mmr_from_height": 1514400,
+  "checkpoint_epoch_len": 1200,
+  "header_mmr_base_height": 1516800
 }
 EOF
   chmod 644 "$dest"

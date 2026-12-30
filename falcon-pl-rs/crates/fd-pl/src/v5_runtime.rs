@@ -725,6 +725,155 @@ impl Node {
         }
     }
 
+    /// True when v5 is armed, the tip is at/after the anchor, and the in-memory
+    /// header MMR does not hold exactly the leaves for `base..=tip`.
+    pub fn header_mmr_short(&self) -> bool {
+        if self.header_mmr_from_height == 0 {
+            return false;
+        }
+        match self.header_mmr_expected_leaves(self.tip_height) {
+            Some(want) => self.header_mmr.leaves != want,
+            None => false,
+        }
+    }
+
+    /// Recompute `mmr_incomplete` from the leaf count so peer backfill runs
+    /// (or stops) without waiting for a restart.
+    pub fn refresh_header_mmr_incomplete(&mut self) {
+        if self.header_mmr_from_height == 0 {
+            return;
+        }
+        let short = self.header_mmr_short();
+        if short && !self.v5.mmr_incomplete {
+            let base = self.header_mmr_base_height;
+            self.v5.backfill_cursor = if base > 0 {
+                base + self.header_mmr.leaves
+            } else {
+                self.header_mmr.leaves.max(1)
+            };
+        }
+        self.v5.mmr_incomplete = short;
+    }
+
+    /// Take the header MMR carried by a peer snapshot (`loaded`, as returned by
+    /// `Node::load_snapshot`) when our own MMR is short for our tip.
+    ///
+    /// A snapshot-joining node adopts the peer state while running, and the
+    /// adopted copy used to drop the snapshot's MMR peaks, leaving the joiner
+    /// with an empty MMR and no journal back to `header_mmr_base_height`.
+    /// The peaks are for the snapshot tip: if that is our tip (same hash) they
+    /// are used as is; if the snapshot tip is older, the gap up to our tip is
+    /// appended from local hashes when we hold all of them. Otherwise the MMR
+    /// is left alone and peer backfill continues. Never rewinds state.
+    /// Returns true when our MMR is complete for our tip afterwards.
+    pub fn import_header_mmr_from_snapshot(&mut self, loaded: &Node) -> bool {
+        self.import_header_mmr_peaks(
+            loaded.v5.snap_loaded.as_ref(),
+            loaded.tip_height,
+            &loaded.tip_hash,
+        )
+    }
+
+    /// As `import_header_mmr_from_snapshot`, from the snapshot's saved peaks.
+    pub fn import_header_mmr_peaks(
+        &mut self,
+        snap: Option<&HeaderMmrSnap>,
+        st: u64,
+        snap_tip_hash: &str,
+    ) -> bool {
+        if !self.header_mmr_short() {
+            return false;
+        }
+        let base = self.header_mmr_base_height;
+        let Some(s) = snap else {
+            return false;
+        };
+        if s.base_height != base {
+            return false;
+        }
+        let Some(m) = Self::mmr_from_snap(s, st, base) else {
+            return false;
+        };
+        if st > self.tip_height {
+            return false;
+        }
+        if st == self.tip_height {
+            if snap_tip_hash != self.tip_hash {
+                return false;
+            }
+        } else if base > 0 && st < base {
+            return false;
+        } else {
+            // Older snapshot: only use it if it sits on our chain.
+            match self.local_ledger_hash(st) {
+                Some(x) if x.eq_ignore_ascii_case(snap_tip_hash) => {}
+                _ => return false,
+            }
+            // Never replace a longer partial MMR with a shorter prefix.
+            if m.leaves <= self.header_mmr.leaves {
+                return false;
+            }
+        }
+        // Fill st+1..=tip from local history; stop at the first height we
+        // do not hold locally and let peer backfill finish the short tail.
+        let mut tail: Vec<(u64, [u8; 32])> = Vec::new();
+        for h in (st + 1)..=self.tip_height {
+            let Some(x) = self.local_ledger_hash(h) else {
+                break;
+            };
+            let Ok(x32) = parse32(&x) else {
+                return false;
+            };
+            if h == self.tip_height
+                && x.trim_start_matches("0x").to_ascii_lowercase()
+                    != self.tip_hash.trim_start_matches("0x").to_ascii_lowercase()
+            {
+                return false;
+            }
+            let Some(idx) = self.header_mmr_leaf_index(h) else {
+                return false;
+            };
+            tail.push((idx, x32));
+        }
+        let mut mmr = m;
+        for (idx, x32) in tail {
+            if mmr.leaves != idx {
+                return false;
+            }
+            mmr.append(idx, &x32);
+        }
+        let Some(want) = self.header_mmr_expected_leaves(self.tip_height) else {
+            return false;
+        };
+        let complete = mmr.leaves == want;
+        if !complete && mmr.leaves <= self.header_mmr.leaves {
+            return false;
+        }
+        self.header_mmr = mmr;
+        if !complete {
+            self.v5.mmr_incomplete = true;
+            self.v5.mmr_source = "peer-snapshot-prefix".into();
+            tracing::info!(
+                "header MMR prefix restored from peer snapshot tip {}: leaves={} want={} (peer backfill continues)",
+                st, self.header_mmr.leaves, want
+            );
+            return false;
+        }
+        self.v5.mmr_incomplete = false;
+        self.v5.mmr_source = "peer-snapshot".into();
+        tracing::info!(
+            "header MMR restored from peer snapshot: base={} leaves={} snap_tip={} root={}",
+            base,
+            self.header_mmr.leaves,
+            st,
+            hex::encode(self.header_mmr.root())
+        );
+        self.rewrite_journal_if_complete();
+        self.write_mmr_sidecar();
+        self.checkpoint_bootstrap_boundaries();
+        true
+    }
+
     pub fn reset_header_mmr_to_genesis(&mut self) {
         self.header_mmr = Mmr::new(MemStore::default());
         if let Ok(g) = parse32(&genesis_hash_hex()) {
@@ -2348,5 +2497,86 @@ mod tests {
 
         let bad = node.resolve_dest20("not-hex");
         assert_eq!(bad["found"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn snapshot_join_keeps_header_mmr_and_repairs_short_mmr_from_peer_snapshot() {
+        let dir = std::env::temp_dir().join(format!("fpl-v5-snapjoin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids: Vec<String> = (1..=6).map(|i| format!("v{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+        let users = vec![
+            ("alice".to_string(), 1_000_000u64),
+            ("bob".to_string(), 1_000_000u64),
+        ];
+        let mut net = Network::bootstrap(&refs, 1_000, &users, cfg(CryptoScheme::Falcon512));
+        for n in net.nodes.values_mut() {
+            n.qc_header_version = 4;
+            n.qc_start_height = 1;
+            n.header_mmr_from_height = 4;
+            n.header_mmr_base_height = 6;
+            n.checkpoint_epoch_len = 4;
+        }
+        for i in 0..20u64 {
+            step(&mut net, i);
+        }
+        let src = &net.nodes["v1"];
+        let tip = src.tip_height;
+        let want = src.header_mmr_expected_leaves(tip).unwrap();
+        assert_eq!(src.header_mmr.leaves, want);
+        let ref_root = hex::encode(src.header_mmr.root());
+        let snap_old = dir.join("snap-old.json");
+        // Older snapshot a few blocks back.
+        let net2_tip_snap = dir.join("snap-tip.json");
+        src.save_snapshot(&net2_tip_snap).unwrap();
+        let keys = src.keys.clone();
+        let load = || Node::load_snapshot(&net2_tip_snap, keys.clone()).unwrap(); let loaded = load();
+        assert!(loaded.v5.snap_loaded.is_some(), "snapshot carries MMR peaks");
+
+        // Fresh joiner: starts at genesis (pre-anchor), then adopts the peer snapshot.
+        let mut joiner = Node::load_snapshot(&net2_tip_snap, keys.clone()).unwrap();
+        joiner.id = "joiner".into();
+        // Fresh process before the join: empty MMR, no journal.
+        joiner.header_mmr = Mmr::new(MemStore::default());
+        joiner.qc_header_version = 4;
+        joiner.qc_start_height = 1;
+        joiner.header_mmr_from_height = 4;
+        joiner.header_mmr_base_height = 6;
+        joiner.checkpoint_epoch_len = 4;
+        let jd = dir.join("joiner");
+        std::fs::create_dir_all(&jd).unwrap();
+        joiner.ensure_header_mmr(&[jd]);
+        joiner.adopt_peer_snapshot(loaded);
+        assert_eq!(joiner.tip_height, tip);
+        assert_eq!(joiner.header_mmr.leaves, want, "adopt must keep the snapshot MMR");
+        assert_eq!(hex::encode(joiner.header_mmr.root()), ref_root);
+        assert!(!joiner.v5.mmr_incomplete);
+
+        // Already-stuck node at tip: MMR lost (as after the old adopt), snapshot
+        // not adoptable because it is not ahead. Import repairs it.
+        joiner.header_mmr = Mmr::new(MemStore::default());
+        joiner.v5.mmr_incomplete = false; // old adopt left the flag clear
+        assert!(joiner.header_mmr_short());
+        let loaded = load(); assert!(!joiner.peer_snapshot_adoptable(loaded.tip_height));
+        assert!(joiner.import_header_mmr_from_snapshot(&loaded));
+        assert_eq!(hex::encode(joiner.header_mmr.root()), ref_root);
+        assert!(!joiner.v5.mmr_incomplete);
+
+        // Wrong base is refused.
+        joiner.header_mmr = Mmr::new(MemStore::default());
+        joiner.header_mmr_base_height = 7;
+        assert!(!joiner.import_header_mmr_from_snapshot(&loaded));
+        joiner.header_mmr_base_height = 6;
+
+        // Snapshot without peaks cannot repair.
+        let mut bare: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&net2_tip_snap).unwrap()).unwrap();
+        bare.as_object_mut().unwrap().remove("header_mmr");
+        let bare_path = dir.join("bare.json");
+        std::fs::write(&bare_path, serde_json::to_vec(&bare).unwrap()).unwrap();
+        let bare_loaded = Node::load_snapshot(&bare_path, keys.clone()).unwrap();
+        assert!(!joiner.import_header_mmr_from_snapshot(&bare_loaded));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
