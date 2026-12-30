@@ -1,6 +1,6 @@
 # Falcon BTC4 Bridge — Post-Quantum Rebuild Plan
 
-Status: **Implementation in progress (draft PRs only; nothing deployed to live nodes, servers, or production site).**
+Status: **Code-complete and switched off (draft PR only; nothing deployed to live nodes, servers, or production site).**
 Date: 29 December 2026
 Target repos: `ScottDog-dev/Falcon-PL` (chain, prover/verifier, graph, operator, intake) and `ScottDog-dev/Falcon-faucet-wallet` (wallet UI).
 
@@ -65,13 +65,14 @@ A bridge is only as quantum-safe as its weakest side. Bitcoin itself does not ye
     9. `statement_digest_hex` equals SHA256 of the domain `fpl-btc-pq-direct-stmt-v1|` plus network 2300, note id, dest, amount, checkpoint height, checkpoint header hash, pegout txid, claim root and operator, binding checkpoint and operator.
     10. Disprove re-checks the stored direct proof against the root recorded at attest time (fix B), so later appends or pruning cannot disprove an honest claim.
   - The legacy circuit also pinned `network_id == 2300` and a `vk_hash` constant; the network id is bound into the digest, and the VK constant has no meaning without Groth16.
-  - **Height-gated activation:** `Bitvm2AttestV2.proof_system` is empty / `groth16-bn254-v1` for legacy heights and `sha256-direct-v1` from the PQ height. `btc_pq_attest_from_height(network_id)` is `u64::MAX` on public testnet 2300 until Scott approves activation. Before activation `sha256-direct-v1` is refused and rail state stays byte-identical. Groth16 attestations remain valid after activation until a separate PQ-only cutoff is chosen.
+  - **Height-gated activation:** `Bitvm2AttestV2.proof_system` is empty / `groth16-bn254-v1` for legacy heights and `sha256-direct-v1` from the PQ height. `btc_pq_attest_from_height(network_id)` is `u64::MAX` on public testnet 2300 until Scott approves activation. Before activation `sha256-direct-v1` is refused and rail state stays byte-identical. From the activation height, mempool admission, relay and block apply refuse Groth16 (`FplWithdrawValid`) and legacy attestation transactions. Claims already attested with Groth16 before activation still settle and can still be disproved under their stored proof. Withdrawals opened before activation but not yet attested move into the SHA-256 tree automatically.
   - **Cheat tests:** honest proof passes; wrong leaf, wrong path/index, wrong root, tampered amount/destination/peg-out, wrong checkpoint, wrong operator, forged digest, replay/double attest, retired `stark-sha256-v1` id, and malformed/oversized input are rejected without panics.
 
 ### Milestone 2 — Custody Hygiene, Key Rotation & Frozen Testnet3 Removal
 - **Single-use address enforcement:**
   - `fd-pl-bitvm2::custody_hygiene` / `fpl-operator` address ledger tracking every used fronting, payout, and peg-out Bitcoin address; refuses to issue or reuse any previously seen address.
-  - `fpl_bridge_intake.py`: enforces unique depositor/deposit addresses per request and rejects any attempt to reuse a previously seen BTC4 deposit address (with unit tests in `test_fpl_bridge_intake.py`).
+  - `fpl_bridge_intake.py`: returning users may reuse their own depositor wallet; a depositor wallet or intake address already bound to a different Falcon account is rejected (with unit tests in `test_fpl_bridge_intake.py`).
+   - Falcon consensus, from the same PQ activation height: `Btc4PegIn` records the bridge-generated custody output (output 0 of the peg-in confirm transaction, Taproot or BIP-360 P2MR) through `RailState::record_and_check_deposit_address` and refuses to mint a reused one, for the same or a different account. Users can deposit any number of times using fresh bridge outputs. The registry starts at activation; earlier deposits are kept only as transaction ids and remain protected against replay by that transaction id.
 - **Operator / committee key rotation:**
   - New `TxBody::OperatorRotateKeys { new_btc_xonly, new_falcon_pk_hex, new_reward_spk_hex }` in `fd-pl/src/bridge_operators.rs` and `lib.rs`.
   - Records `previous_btc_xonly_hex` + `key_rotated_at_epoch` so in-flight BitVM2 graphs signed under the previous key can still settle during the grace window, while new deposits bind to the rotated key. Supports optional Falcon-512 operator identity key for PQ off-chain gossip/admission authentication.
@@ -119,16 +120,26 @@ A bridge is only as quantum-safe as its weakest side. Bitcoin itself does not ye
 ## 5. Rollout Plan (Every Live Step Requires Scott's Explicit OK)
 
 Nothing in this plan touches live servers, nodes, or production. When Scott is ready to roll out:
-1. **Review & merge draft PRs** (Falcon-PL PR + Falcon-faucet-wallet PR) — *requires Scott's OK*.
-2. **Tag & roll out Falcon node binary** with `FPL_BTC_PQ_ATTEST_FROM_HEIGHT` set to a future activation height on testnet (keeping legacy Groth16 replay valid below that height) — *requires Scott's OK*.
-3. **Update `fpl-operatord` and `fpl-bridge-intake` on `falcon1`** to switch attestation to `sha256-direct-v1`, enable single-use address tracking, and enforce deposit address uniqueness (also a good moment to deploy the already-merged PR #82 withdrawal-delay fix and clean up the 1.46 GB `txindex.bad-*` backups if approved) — *requires Scott's OK*.
-4. **Deploy wallet site** to production (`falcon-fpl.com`) with the BTC4 pending-signature prompt — *requires Scott's OK*.
-5. **Run a live Testnet4 peg-in + PQ direct-check peg-out test** and verify end-to-end before announcing — *requires Scott's OK*.
-6. **Future BIP-360 activation (when Bitcoin Testnet4 / Mainnet activates BIP-360):** Flip `Bip360ActivationPolicy::activated = true` at the Bitcoin activation height, route new peg-ins to `V2Bip360P2mr` (`tb1z...` / `bc1z...`), and run the V1->V2 sweep planner to migrate remaining V1 UTXOs — *requires Scott's OK*.
+1. **Merge Falcon-PL PR #97** (wallet PR #226 is already merged).
+2. **Version bump and release.**
+3. **Choose and commit the activation height** in `TESTNET_2300_BTC_PQ_ATTEST_FROM_HEIGHT`. The public testnet ignores `FPL_BTC_PQ_ATTEST_FROM_HEIGHT`; only devnets honor that environment variable.
+4. **Roll out Falcon nodes** to all validators before the activation height.
+5. **Update `fpl-operatord`, `falcon-pl-ctl`, `falcon-pl-bitvm2-attest`, the attest hook and `fpl-bridge-intake` on `falcon1`** before the activation height.
+6. **Deploy wallet site** to production (`falcon-fpl.com`) with the BTC4 pending-signature prompt.
+7. **Run a live Testnet4 peg-in + PQ direct-check peg-out test** and verify end-to-end before announcing.
+8. **Future BIP-360 activation (when Bitcoin activates BIP-360):** Flip `Bip360ActivationPolicy::activated = true` at the Bitcoin activation height, route new peg-ins to `V2Bip360P2mr`, and run the V1->V2 sweep planner to migrate remaining V1 UTXOs.
+
+---
 
 ## 6. Review follow-up (30 Dec 2026)
 
 - STARK wrapper removed; `sha256-direct-v1` is the sole post-quantum Falcon-side attestation path (still gated by `btc_pq_attest_from_height`).
 - Operator single-use registry wired into `fpl-operatord`: fronting payouts use the configured payout address only while unused, otherwise a fresh wallet address (`getnewaddress`); fronting and change outputs are recorded; repeated user peg-out destinations are logged as advisory only.
 - Operator key-rotation grace window wired into live ledger paths via `accepts_btc_key`: operator top-up may name the previous key during grace, peg-in accepts graphs bound under the previous key during grace, and slash / payout credit find the operator by its previous key during grace.
-- Still needed before live activation: operator tooling that builds `sha256-direct-v1` attestations (the operator attest hook still produces Groth16), Scott's choice of activation height, node rollout, falcon1 operator/intake update, site deploy, and a live Testnet4 deposit + withdrawal test. All need Scott's OK.
+
+## 7. Operator tooling and PQ-only cutoff (30 Dec 2026)
+
+- Node status reports `btc_pq_attest.from_height`. The read-only RPC `btc_pq_claim_req` (`falcon-pl-ctl btc-pq-claim --note-id N`) returns the claim leaf and SHA-256 inclusion path only from activation.
+- `fpl-operator-attest.sh`, `falcon-pl-bitvm2-attest direct` and the legacy sidecar `pl-bitvm2-operator.py` build `sha256-direct-v1` attestations from that height and use Groth16 only below it. A failure in the direct path never falls back to Groth16. After activation the operator daemon no longer requires Groth16 proving or verification keys to front or attest payouts.
+- End-to-end test runs deposit, mint, fBTC transfer, burn, operator fronting, the operator hook, direct attestation and finalization, and checks that Groth16 is rejected after activation.
+- Remaining steps are the rollout steps in section 5, all requiring Scott's OK.

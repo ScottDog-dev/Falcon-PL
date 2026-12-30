@@ -282,7 +282,17 @@ pub fn btc_pq_attest_from_height(network_id: u32) -> u64 {
     if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {
         return TESTNET_2300_BTC_PQ_ATTEST_FROM_HEIGHT;
     }
+    #[cfg(test)]
+    if let Some(h) = TEST_BTC_PQ_HEIGHT.with(|c| c.get()) {
+        return h;
+    }
     env_u64("FPL_BTC_PQ_ATTEST_FROM_HEIGHT").unwrap_or(u64::MAX)
+}
+
+// Per-thread devnet override so parallel tests don't mutate process environment.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_BTC_PQ_HEIGHT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn bridge_from_height(network_id: u32) -> u64 {

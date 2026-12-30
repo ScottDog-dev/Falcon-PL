@@ -8065,6 +8065,10 @@ fn process_msg(
             None
         }
         WireMsg::Checkpoint { .. } => None,
+        WireMsg::BtcPqClaimReq { note_id } => Some(WireMsg::BtcPqClaim {
+            body: shared.node.lock().btc_pq_claim_query(&note_id),
+        }),
+        WireMsg::BtcPqClaim { .. } => None,
         WireMsg::SealNow => {
             let mut n = shared.node.lock();
             let me = n.id.clone();

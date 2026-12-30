@@ -49,6 +49,11 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         accounts: bool,
     },
+    /// Read-only SHA-256 claim leaf and inclusion path for a BTC withdrawal.
+    BtcPqClaim {
+        #[arg(long)]
+        note_id: String,
+    },
     /// Read-only health snapshot (`falcon.health.v1`) as JSON.
     Health {
         /// Recent log warnings/errors to include (1-64, default 20).
@@ -4058,6 +4063,10 @@ async fn run() -> Result<()> {
             .await?;
             print_reply(&r)?;
         }
+        Cmd::BtcPqClaim { note_id } => {
+            let r = rpc(&args.addr, WireMsg::BtcPqClaimReq { note_id }).await?;
+            print_reply(&r)?;
+        }
         Cmd::Health { warnings } => {
             let r = rpc_timeout(&args.addr, WireMsg::HealthReq { warnings }, DASH_RPC_TIMEOUT).await?;
             print_reply(&r)?;
@@ -4893,6 +4902,21 @@ async fn run() -> Result<()> {
         }
         Cmd::Operator { account, body, amount, fee, scheme, keys_dir, network_id } => {
             let b: TxBody = serde_json::from_str(&body)?;
+            // Generic operator submissions must not submit Groth16 after PQ activation.
+            if let TxBody::Bitvm2AttestV2 { attest } = &b {
+                if attest.proof_system != fd_pl::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1 {
+                    let st = rpc(&args.addr, WireMsg::StatusReq { include_accounts: false, brief: true }).await?;
+                    match st {
+                        WireMsg::Status { body } => {
+                            if fd_pl::btc_pq::status_uses_direct(&body).map_err(|e| anyhow::anyhow!(e))? {
+                                bail!(fd_pl::btc_pq::GROTH16_REFUSED);
+                            }
+                        }
+                        WireMsg::Err { msg } => bail!(msg),
+                        other => bail!("unexpected status: {other:?}"),
+                    }
+                }
+            }
             if !matches!(
                 b,
                 TxBody::OperatorRegister { .. }

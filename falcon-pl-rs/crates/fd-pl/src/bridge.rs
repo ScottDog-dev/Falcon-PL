@@ -2119,6 +2119,32 @@ impl RailState {
         Ok(())
     }
 
+    /// SHA-256 claim tree used after PQ activation. Before anything has been
+    /// written, derive it from live claims exactly as the first post-activation
+    /// withdrawal backfills it. Read-only.
+    pub fn effective_pq_claim_tree(
+        &self,
+    ) -> (std::borrow::Cow<'_, Vec<String>>, std::borrow::Cow<'_, String>) {
+        use std::borrow::Cow;
+        if !self.bitvm2_pq_claim_leaves.is_empty() {
+            return (
+                Cow::Borrowed(&self.bitvm2_pq_claim_leaves),
+                Cow::Borrowed(&self.bitvm2_pq_claim_root),
+            );
+        }
+        use crate::bitvm2_exit::Bitvm2Status as St;
+        let mut leaves = Vec::new();
+        for c in self.bitvm2_claims.values() {
+            if matches!(c.status, St::AwaitingPegout | St::PegoutPosted | St::ClaimPosted | St::Challenged) {
+                if let Ok(h) = bitvm::dest_h160_from_address(&c.dest) {
+                    leaves.push(crate::bitvm2_exit::sha256_claim_leaf_hex(&c.note_id, &h, c.amount));
+                }
+            }
+        }
+        let root = crate::bitvm2_exit::sha256_claim_root_hex(&leaves).unwrap_or_default();
+        (Cow::Owned(leaves), Cow::Owned(root))
+    }
+
     pub fn bitvm2_claim_tree_check(&self) -> Result<(), String> {
         let cap = fd_pl_bitvm2::leaf::claim_tree_capacity();
         if self.bitvm2_claim_leaves.len() >= cap {
@@ -2343,6 +2369,9 @@ impl RailState {
                 return Err("bitvm2 pq attest: attestation field exceeds size bound".into());
             }
         } else {
+            if pq_attest_active {
+                return Err(crate::btc_pq::GROTH16_REFUSED.into());
+            }
             if !a.proof_system.is_empty() && a.proof_system != crate::bitvm2_exit::BITVM2_PROOF_GROTH16_V1 {
                 let shown: String = a.proof_system.chars().take(64).collect();
                 return Err(format!("bitvm2 v2: unknown proof_system {shown}"));
@@ -2435,10 +2464,11 @@ impl RailState {
         if is_pq_direct {
             // Direct post-quantum check: the claim leaf (note id, dest, amount) and
             // its SHA-256 Merkle path must fold to the active stored PQ claim root.
-            let claim_root = crate::bitvm2_exit::parse_claim_root_hex(&self.bitvm2_pq_claim_root)
+            let (effective_leaves, effective_root) = self.effective_pq_claim_tree();
+            let claim_root = crate::bitvm2_exit::parse_claim_root_hex(&effective_root)
                 .map_err(|_| "bitvm2 pq claim root missing or invalid".to_string())?;
             if a.public_hex.is_empty()
-                || !a.public_hex[0].eq_ignore_ascii_case(&self.bitvm2_pq_claim_root)
+                || !a.public_hex[0].eq_ignore_ascii_case(&effective_root)
             {
                 return Err("bitvm2 pq attest: public_hex[0] must match active bitvm2_pq_claim_root".into());
             }
@@ -2457,6 +2487,13 @@ impl RailState {
                 &a.proof_hex,
                 &a.statement_digest_hex,
             )?;
+            // Carry claims opened before activation into the stored tree, only
+            // after this attestation verified.
+            if self.bitvm2_pq_claim_leaves.is_empty() {
+                let (leaves, root) = (effective_leaves.into_owned(), effective_root.into_owned());
+                self.bitvm2_pq_claim_leaves = leaves;
+                self.bitvm2_pq_claim_root = root;
+            }
         } else {
             crate::bitvm2_exit::verify_withdraw_attest_vk_bytes(
                 vk_bytes,
@@ -2541,7 +2578,9 @@ impl RailState {
             // Re-check the stored direct proof. With `stored_root` (fix B) the root
             // recorded at attest time (public_hex[0]) is used, so later appends or
             // pruning of settled leaves cannot make an honest claim look disproved.
-            let root_src = if stored_root && !c.public_hex.is_empty() {
+            // public_hex[0] was bound to the ledger root when the direct
+            // attestation was accepted.
+            let root_src = if !c.public_hex.is_empty() {
                 c.public_hex[0].as_str()
             } else {
                 self.bitvm2_pq_claim_root.as_str()

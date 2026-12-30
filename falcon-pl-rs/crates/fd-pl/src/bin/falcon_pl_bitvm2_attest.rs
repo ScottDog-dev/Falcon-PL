@@ -7,6 +7,11 @@
 //!        --block-txids txids.json --claim-txid HEX [--vk-hex HEX] --out body.json
 //!       `bitvm2_attest_v2` TxBody (Bitcoin merkle path, statement digest); with --vk-hex the
 //!       proof is checked exactly as the ledger will before anything is submitted.
+//!   falcon-pl-bitvm2-attest mode --status status.json --out mode.json
+//!       selects groth16 below the ledger's BTC PQ height, otherwise sha256-direct-v1
+//!   falcon-pl-bitvm2-attest direct --claim claim.json --operator ACCOUNT --pegout-txid DISPLAY
+//!        --raw-tx HEX --btc-height H --block-txids txids.json --claim-txid HEX [--checkpoint-height H] --out body.json
+//!       sha256-direct-v1 body from ctl btc-pq-claim (read-only node query)
 //! import.json = output of `falcon-pl-bitvm2-setup proof-import` (proof_hex, public_be).
 use fd_pl::bitvm::dest_h160_from_address;
 use fd_pl::bitvm2_exit::{checkpoint_header_hash, pegout_txid_bytes, BITVM2_CHECKPOINT_FINALITY};
@@ -96,6 +101,9 @@ fn btc_rail<'a>(status: &'a Value, note: &str) -> Result<&'a Value, String> {
 
 fn input() -> Result<Value, String> {
     let status = read_json(&req("--status")?)?;
+    if fd_pl::btc_pq::status_uses_direct(&status)? {
+        return Err(fd_pl::btc_pq::GROTH16_REFUSED.into());
+    }
     let note = req("--note-id")?;
     let pegout_display = req("--pegout-txid")?.to_ascii_lowercase();
     let b = status.get("body").unwrap_or(&status);
@@ -160,11 +168,45 @@ fn body() -> Result<Value, String> {
     }}))
 }
 
+fn mode() -> Result<Value, String> {
+    let status = read_json(&req("--status")?)?;
+    let direct = fd_pl::btc_pq::status_uses_direct(&status)?;
+    Ok(json!({"proof_system": if direct { fd_pl::bitvm2_exit::BITVM2_PROOF_SHA256_DIRECT_V1 } else { fd_pl::bitvm2_exit::BITVM2_PROOF_GROTH16_V1 }}))
+}
+
+fn direct() -> Result<Value, String> {
+    let claim = read_json(&req("--claim")?)?;
+    let q = claim.get("body").unwrap_or(&claim);
+    let raw = req("--raw-tx")?;
+    let tx = btc_spv::parse_tx(&btc_spv::hex_decode(raw.trim())?)?;
+    let want = req("--pegout-txid")?;
+    if !tx.txid_display.eq_ignore_ascii_case(want.trim()) {
+        return Err(format!("raw tx is {} not the peg-out {want}", tx.txid_display));
+    }
+    if let Some(note) = arg("--note-id") {
+        if q["note_id"].as_str() != Some(note.as_str()) {
+            return Err("claim response is for a different note".into());
+        }
+    }
+    let txids: Vec<String> = serde_json::from_value(read_json(&req("--block-txids")?)?)
+        .map_err(|e| format!("block txids must be a JSON array: {e}"))?;
+    fd_pl::btc_pq::build_direct_attest_body(&claim, &fd_pl::btc_pq::DirectTxInput {
+        operator: &req("--operator")?,
+        raw_tx_hex: &raw,
+        btc_height: req("--btc-height")?.parse().map_err(|_| "bad --btc-height".to_string())?,
+        block_txids: &txids,
+        claim_txid_hex: &req("--claim-txid")?,
+        checkpoint_height: arg("--checkpoint-height").map(|s| s.parse::<u64>().map_err(|e| e.to_string())).transpose()?,
+    })
+}
+
 fn main() {
     let r = match std::env::args().nth(1).as_deref() {
         Some("input") => input(),
         Some("body") => body(),
-        _ => Err("usage: falcon-pl-bitvm2-attest input|body ... (see source header)".into()),
+        Some("mode") => mode(),
+        Some("direct") => direct(),
+        _ => Err("usage: falcon-pl-bitvm2-attest input|body|mode|direct ... (see source header)".into()),
     };
     match r.and_then(|v| {
         let out = req("--out")?;

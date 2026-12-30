@@ -377,7 +377,14 @@ impl Node {
             .map(|o| o.0)
             .filter(|v| *v > 0)
             .ok_or("btc4 peg-in: confirm tx has no deposit output")?;
+        let pq_active = self.btc_pq_attest_at(h);
         let r = self.bridge.rail_mut(crate::bridge::RAIL_BTC4)?;
+        if pq_active {
+            // Output 0 is the bridge-generated custody output. Users' own wallets
+            // and funding addresses are not tracked: returning users deposit freely.
+            let key = crate::btc_pq::deposit_script_key(&ptx.outputs[0].1)?;
+            r.record_and_check_deposit_address(&key)?;
+        }
         r.spent_deposits.insert(txid);
         r.total_minted = r.total_minted.saturating_add(amount);
         self.defi.credit_asset(&to, crate::bridge::RAIL_BTC4, amount);
@@ -395,7 +402,7 @@ impl Node {
         self.bridge.rail(crate::bridge::RAIL_BTC4)?.bitvm2_claim_tree_check()?;
         self.defi.debit_asset(from, crate::bridge::RAIL_BTC4, amount)?;
         let tip = self.tip_height;
-        let pq_active = self.btc_pq_attest_at(tip);
+        let pq_active = self.btc_pq_attest_at(self.tip_height.saturating_add(1));
         let r = self.bridge.rail_mut(crate::bridge::RAIL_BTC4)?;
         let note = r.withdraw(from, amount, external_to, tip)?;
         r.open_bitvm2_withdraw_ex(&note, from, external_to, amount, tip, pq_active)?;

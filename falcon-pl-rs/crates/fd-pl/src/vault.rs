@@ -333,6 +333,11 @@ pub fn bech32_testnet(witver: u8, prog: &[u8]) -> Result<String, String> {
     bech32_encode_tb(witver, prog, 1)
 }
 
+/// BIP350 testnet witness v1+ address (P2TR v1, BIP-360 P2MR v2).
+pub fn bech32m_testnet(witver: u8, prog: &[u8]) -> Result<String, String> {
+    bech32_encode_tb(witver, prog, BECH32M_CONST)
+}
+
 /// BIP350 P2TR testnet (`tb1p…`).
 pub fn p2tr_testnet_address(xonly32: &[u8]) -> Result<String, String> {
     if xonly32.len() != 32 {

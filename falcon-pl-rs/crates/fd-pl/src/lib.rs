@@ -367,6 +367,7 @@ pub use consensus_rounds::{AppliedRoundQc, RoundRegossip};
 pub mod params_v2;
 pub mod operator_registry;
 pub mod bridge_operators;
+pub mod btc_pq;
 pub use snapshot::{SnapAssembler, SnapInsert, SnapSlowJudge, SnapStash};
 
 use accounts::{AccountMeta, AccountType};
@@ -5718,6 +5719,8 @@ impl Node {
             || self.external_addrs_v2_tx_pre_activation(tx)
             || self.orderbook_tx_pre_activation(tx)
             || self.base_bridge_tx_pre_activation(tx)
+            // Also drops Groth16 attestations relayed or queued across PQ activation.
+            || self.btc_pq_attestation_refusal(tx.tx_body()).is_some()
     }
 
     /// v2.9.62: same treatment for the new v2 tx kinds before `H_act` (not
@@ -8472,7 +8475,7 @@ impl Node {
                     external_to,
                     self.tip_height,
                 )?;
-                let pq_active = self.btc_pq_attest_at(self.tip_height);
+                let pq_active = self.btc_pq_attest_at(self.tip_height.saturating_add(1));
                 self.bridge.rail_mut(asset)?.open_bitvm2_withdraw_ex(
                     &note,
                     from,
@@ -8632,6 +8635,9 @@ impl Node {
         &self,
         note_id: &str,
     ) -> Result<Bitvm2AttestPrepare, String> {
+        if self.btc_pq_attest_at(self.tip_height.saturating_add(1)) {
+            return Err(crate::btc_pq::GROTH16_REFUSED.into());
+        }
         if self.bitvm2_m1_at(self.tip_height.saturating_add(1)) {
             return Err("bitvm2: admin attest is closed from the M1 height (use Bitvm2AttestV2)".into());
         }
@@ -8668,6 +8674,9 @@ impl Node {
         public_hex: &[String],
         statement_digest_hex: &str,
     ) -> Result<(), String> {
+        if self.btc_pq_attest_at(self.tip_height.saturating_add(1)) {
+            return Err(crate::btc_pq::GROTH16_REFUSED.into());
+        }
         if self.bitvm2_m1_at(self.tip_height.saturating_add(1)) {
             return Err("bitvm2: admin attest is closed from the M1 height (use Bitvm2AttestV2)".into());
         }
@@ -8693,6 +8702,9 @@ impl Node {
         statement_digest_hex: &str,
         operator: &str,
     ) -> Result<(), String> {
+        if self.btc_pq_attest_at(self.tip_height.saturating_add(1)) {
+            return Err(crate::btc_pq::GROTH16_REFUSED.into());
+        }
         if self.bitvm2_m1_at(self.tip_height.saturating_add(1)) {
             return Err("bitvm2: use Bitvm2AttestV2 from the M1 height".into());
         }
@@ -9121,6 +9133,9 @@ impl Node {
         if self.base_bridge_tx_pre_activation(&tx) {
             return Err(crate::bridge::BASE_BRIDGE_NOT_ACTIVE.into());
         }
+        if let Some(err) = self.btc_pq_attestation_refusal(&tx.body) {
+            return Err(err.into());
+        }
         if self.v3_deposit_pre_activation(&tx) {
             return Err(crate::bridge::V3_DEPOSITS_NOT_ACTIVE.into());
         }
@@ -9149,6 +9164,9 @@ impl Node {
         ) && !self.bridge_at(self.tip_height.saturating_add(1))
         {
             return Err("operator: bridge not active at this height".into());
+        }
+        if let Some(e) = self.btc_pq_attestation_refusal(&tx.body) {
+            return Err(e);
         }
         // Older nodes cannot decode OperatorRotateKeys: never admit or relay before BTC PQ height.
         if matches!(tx.body, TxBody::OperatorRotateKeys { .. })
@@ -13771,6 +13789,9 @@ impl Node {
         if self.base_bridge_tx_pre_activation(tx) {
             return Err(crate::bridge::BASE_BRIDGE_NOT_ACTIVE.into());
         }
+        if let Some(e) = self.btc_pq_attestation_refusal(&tx.body) {
+            return Err(e);
+        }
         self.note_sender_key(tx)?;
         if self.tx_name_enroll(tx) && !tx.public_key.is_empty() {
             self.enroll_name_key(tx)?;
@@ -17486,6 +17507,9 @@ impl Node {
                 }
             }
         }
+        if let Some(m) = body.as_object_mut() {
+            m.insert("btc_pq_attest".into(), self.btc_pq_status());
+        }
         (body, heavy)
     }
 }
@@ -18355,6 +18379,13 @@ pub enum WireMsg {
     },
     Err {
         msg: String,
+    },
+    /// Read-only BTC PQ claim inclusion query by note id.
+    BtcPqClaimReq {
+        note_id: String,
+    },
+    BtcPqClaim {
+        body: serde_json::Value,
     },
 }
 
