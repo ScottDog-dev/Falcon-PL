@@ -310,14 +310,17 @@ def one_pass(args, state: dict) -> bool:
             log(f"oldest pending epoch {next_pending['epoch']} challenge window closes in {max(left, 0)}s")
 
     # Daily / throttled cadence (used by Ethereum Sepolia to post once a day).
-    if args.min_post_interval > 0 and latest["index"] > 0:
+    if args.min_post_interval > 0:
         elapsed = chain_time(args.rpc) - latest["submitted_at"]
         if elapsed < args.min_post_interval:
             log(f"daily throttle: {args.min_post_interval - elapsed}s until next post window")
             return did_work
 
-    if args.daily_stride > 1 and latest["epoch"] % args.daily_stride == 0:
-        nxt_daily = latest["epoch"] + args.daily_stride
+    if args.daily_stride > 1:
+        # Daily cadence: always the next multiple of the stride above the last posted epoch.
+        # The deploy anchor (e.g. epoch 1316) is not itself a multiple of the stride, so this
+        # must not depend on latest % stride == 0, and must never fall back to hourly epochs.
+        nxt_daily = (latest["epoch"] // args.daily_stride + 1) * args.daily_stride
         try:
             cp = fetch_checkpoint(args.node, nxt_daily, daily=True)
         except Exception:
