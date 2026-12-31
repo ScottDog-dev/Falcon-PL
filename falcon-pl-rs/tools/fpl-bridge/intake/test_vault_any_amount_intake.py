@@ -90,3 +90,24 @@ class TestVaultAnyAmountIntake(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAnyAmountFailClosed(unittest.TestCase):
+    def test_unreadable_status_raises(self):
+        with mock.patch.object(intake, "read_falcon_status_for_any_amount", side_effect=intake.AnyAmountStateUnavailable("down")):
+            with self.assertRaises(intake.AnyAmountStateUnavailable):
+                intake.btc_any_amount_info()
+
+    def test_empty_status_is_unavailable(self):
+        with self.assertRaises(intake.AnyAmountStateUnavailable):
+            intake.btc_any_amount_info({})
+
+    def test_active_without_keys_stays_active(self):
+        st = {"body": {"btc_any_amount": {"active": True}, "bridge_operators": {"operators": {}}}}
+        active, keys = intake.btc_any_amount_info(st)
+        self.assertTrue(active)
+        self.assertEqual(keys, [])
+
+    def test_inactive_status_is_legacy_eligible(self):
+        st = {"body": {"tip_height": 10, "btc_any_amount": {"active": False}}}
+        self.assertEqual(intake.btc_any_amount_info(st), (False, []))

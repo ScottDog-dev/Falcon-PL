@@ -67,13 +67,55 @@ def run(args, **kw):
 VAULT_MIN_SATS = int(E("FPL_VAULT_MIN_SATS", "10000"))
 
 
-def btc_any_amount_info(status=None):
-    """Return (active: bool, sorted_active_xonly_keys: list[str]) from Falcon status."""
-    st = status if status is not None else falcon_ctl_status()
-    if not isinstance(st, dict):
-        return False, []
+class AnyAmountStateUnavailable(Exception):
+    """Falcon status could not be read, so any-amount mode is unknown."""
+
+
+def read_falcon_status_for_any_amount():
+    """Return status JSON, or raise AnyAmountStateUnavailable if it cannot be read."""
+    ctl = E("FPL_FALCON_CTL")
+    if not ctl:
+        raise AnyAmountStateUnavailable("falcon status unavailable")
+    try:
+        args = [ctl] + (["--addr", E("FPL_FALCON_RPC")] if E("FPL_FALCON_RPC") else []) + ["status"]
+        proc = run(args, timeout=8)
+    except Exception as exc:
+        raise AnyAmountStateUnavailable("falcon status unavailable") from exc
+    if proc.returncode != 0:
+        raise AnyAmountStateUnavailable("falcon status unavailable")
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        raise AnyAmountStateUnavailable("falcon status unavailable")
+    try:
+        st = json.loads(raw)
+    except Exception as exc:
+        raise AnyAmountStateUnavailable("falcon status unavailable") from exc
+    if not isinstance(st, dict) or not st:
+        raise AnyAmountStateUnavailable("falcon status unavailable")
     b = st.get("body", st)
+    if not isinstance(b, dict):
+        raise AnyAmountStateUnavailable("falcon status unavailable")
+    # A real status always carries chain position. An empty or error object does not.
+    if not any(k in b for k in ("tip_height", "height", "best_peer_tip", "btc_any_amount")):
+        raise AnyAmountStateUnavailable("falcon status unavailable")
+    return st
+
+
+def btc_any_amount_info(status=None):
+    """Return (active: bool, sorted_active_xonly_keys: list[str]) from Falcon status.
+
+    Raises AnyAmountStateUnavailable when status cannot be read. Callers that create
+    deposits must not treat that as inactive and fall back to a legacy deposit.
+    """
+    st = status if status is not None else read_falcon_status_for_any_amount()
+    if not isinstance(st, dict) or not st:
+        raise AnyAmountStateUnavailable("falcon status unavailable")
+    b = st.get("body", st)
+    if not isinstance(b, dict):
+        raise AnyAmountStateUnavailable("falcon status unavailable")
     aa = b.get("btc_any_amount") or {}
+    if not isinstance(aa, dict):
+        raise AnyAmountStateUnavailable("falcon status unavailable")
     if not aa.get("active"):
         return False, []
     ops = (b.get("bridge_operators") or {}).get("operators") or {}
@@ -82,7 +124,8 @@ def btc_any_amount_info(status=None):
         for rec in ops.values()
         if isinstance(rec, dict) and rec.get("status") == "Active" and len(str(rec.get("btc_xonly_hex", "")).strip()) == 64
     })
-    return (len(keys) > 0), keys
+    # Active with no usable operator keys must not open a legacy deposit.
+    return True, keys
 
 
 def derive_salted_vault_address(active_keys, salt_hex):
@@ -1230,7 +1273,10 @@ class H(BaseHTTPRequestHandler):
         if self.seat_mode:
             return self.seat_get(p)
         if p == "/v1/info":
-            any_active, _ = btc_any_amount_info()
+            try:
+                any_active, _ = btc_any_amount_info()
+            except AnyAmountStateUnavailable:
+                return self.send(503, {"error": "any-amount state unavailable; retry", "retryable": True})
             info_min = VAULT_MIN_SATS if any_active else MIN_SATS
             return self.send(200, {"network": NET, "seats": SEATS.split(","), "peg_in_fee": PEG_IN_FEE, "min_sats": info_min,
                                    "max_sats": MAX_SATS, "testnet_design_test": True})
@@ -1298,7 +1344,12 @@ class H(BaseHTTPRequestHandler):
             open_n = sum(1 for r in all_reqs() if r["state"] == "awaiting_funding")
             if open_n >= 50:
                 return self.send(429, {"error": "too many open requests"})
-            any_active, active_keys = btc_any_amount_info()
+            try:
+                any_active, active_keys = btc_any_amount_info()
+            except AnyAmountStateUnavailable:
+                return self.send(503, {"error": "any-amount state unavailable; retry", "retryable": True})
+            if any_active and not active_keys:
+                return self.send(503, {"error": "any-amount state unavailable; retry", "retryable": True})
             if any_active:
                 salt_hex = secrets.token_hex(32)
                 try:
