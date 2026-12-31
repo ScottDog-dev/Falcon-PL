@@ -373,6 +373,14 @@ pub struct RailState {
     pub bitvm2_pq_claim_root: String,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub seen_deposit_addresses: BTreeSet<String>,
+    /// Any-amount BTC4 bridge: N-of-N vault UTXOs available for multi-input /
+    /// change-returning withdrawals. Empty-omitted before activation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_deposits: BTreeMap<String, crate::btc_any_amount::VaultDeposit>,
+    /// Any-amount BTC4 bridge: co-signed ClaimPlans reserving vault_deposits
+    /// and binding fresh N-of-N change outputs. Empty-omitted before activation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claim_plans: BTreeMap<String, crate::btc_any_amount::ClaimPlan>,
     /// M1: FPL ledger height → ledger hash, recorded every
     /// `BITVM2_CHECKPOINT_INTERVAL` ledgers from the M1 activation height.
     /// `Bitvm2AttestV2` proofs bind to one of these (circuit `header_hash`).
@@ -483,6 +491,8 @@ impl RailState {
             bitvm2_pq_claim_leaves: Vec::new(),
             bitvm2_pq_claim_root: String::new(),
             seen_deposit_addresses: BTreeSet::new(),
+            vault_deposits: BTreeMap::new(),
+            claim_plans: BTreeMap::new(),
             fpl_checkpoints: BTreeMap::new(),
             user_vaults: BTreeMap::new(),
             published_takes: BTreeMap::new(),
@@ -2528,6 +2538,7 @@ impl RailState {
             cl.pegout_btc_height = a.btc_height;
             cl.attest_height = applying_height;
         }
+        crate::btc_any_amount::complete_claim_plan_on_attest(self, &a.note_id, applying_height)?;
         Ok(())
     }
 

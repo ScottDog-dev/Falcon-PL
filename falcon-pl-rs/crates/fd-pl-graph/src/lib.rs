@@ -29,6 +29,7 @@ use bitcoin::{
 use bitcoin::sighash::{Prevouts, SighashCache};
 use serde::{Deserialize, Serialize};
 
+pub mod any_amount;
 pub mod ceremony;
 pub mod graph;
 pub mod migration;

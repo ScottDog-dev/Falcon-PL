@@ -4924,6 +4924,7 @@ async fn run() -> Result<()> {
                     | TxBody::OperatorUnbond
         | TxBody::OperatorRotateKeys { .. }
                     | TxBody::OperatorGraphBind { .. }
+                    | TxBody::OperatorClaimPlan { .. }
                     | TxBody::OperatorSlash { .. }
                     | TxBody::Btc4PegIn { .. }
                     | TxBody::Bitvm2AttestV2 { .. }

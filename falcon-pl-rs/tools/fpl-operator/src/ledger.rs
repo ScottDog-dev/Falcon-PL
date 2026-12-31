@@ -14,6 +14,12 @@
 use serde_json::{json, Value};
 
 /// `bridge_operators.active` from `falcon-pl-ctl status` (wrapped in `body` or not).
+/// `btc_any_amount.active` from `falcon-pl-ctl status`.
+pub fn btc_any_amount_active(status: &Value) -> bool {
+    let b = status.get("body").unwrap_or(status);
+    b["btc_any_amount"]["active"].as_bool().unwrap_or(false)
+}
+
 pub fn bridge_active(status: &Value) -> bool {
     let b = status.get("body").unwrap_or(status);
     b["bridge_operators"]["active"].as_bool().unwrap_or(false)

@@ -367,6 +367,7 @@ pub use consensus_rounds::{AppliedRoundQc, RoundRegossip};
 pub mod params_v2;
 pub mod operator_registry;
 pub mod bridge_operators;
+pub mod btc_any_amount;
 pub mod btc_pq;
 pub use snapshot::{SnapAssembler, SnapInsert, SnapSlowJudge, SnapStash};
 
@@ -1426,6 +1427,24 @@ pub enum TxBody {
     /// PegInConfirm, SPV-included on the `BTC4` rail with >= 6 confirmations;
     /// every active operator must have bound a graph for its txid naming the
     /// same `depositor_account`, which receives output 0's value as `BTC4`.
+    /// BRIDGE (any-amount): propose or co-sign a multi-input Claim + Change
+    /// plan for an open BTC4 withdrawal claim. Height-gated by
+    /// `btc_any_amount_from_height`.
+    OperatorClaimPlan {
+        note_id: String,
+        input_outpoints: Vec<String>,
+        claim_txid: String,
+        payout_txid: String,
+        claim_value_sats: u64,
+        #[serde(default)]
+        change_vout: u32,
+        #[serde(default)]
+        change_amount_sats: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        change_spk_hex: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cosign: bool,
+    },
     Btc4PegIn {
         raw_tx_hex: String,
         btc_height: u64,
@@ -8726,6 +8745,46 @@ impl Node {
         h >= crate::params_v2::btc_pq_attest_from_height(self.cfg.network_id)
     }
 
+    pub fn btc_any_amount_at(&self, h: u64) -> bool {
+        h >= crate::params_v2::btc_any_amount_from_height(self.cfg.network_id)
+    }
+
+    pub fn btc_any_amount_status(&self) -> serde_json::Value {
+        let next = self.tip_height.saturating_add(1);
+        let (free_count, free_sats, reserved_count, active_plans) = self
+            .bridge
+            .rail(crate::bridge::RAIL_BTC4)
+            .map(|r| {
+                let mut fc = 0usize;
+                let mut fs = 0u64;
+                let mut rc = 0usize;
+                for d in r.vault_deposits.values() {
+                    match d.status {
+                        crate::btc_any_amount::VaultDepositStatus::Free => {
+                            fc += 1;
+                            fs = fs.saturating_add(d.amount_sats);
+                        }
+                        crate::btc_any_amount::VaultDepositStatus::Reserved { .. } => {
+                            rc += 1;
+                        }
+                        crate::btc_any_amount::VaultDepositStatus::Spent { .. } => {}
+                    }
+                }
+                (fc, fs, rc, r.claim_plans.len())
+            })
+            .unwrap_or((0, 0, 0, 0));
+        serde_json::json!({
+            "from_height": crate::params_v2::btc_any_amount_from_height(self.cfg.network_id),
+            "active": self.btc_any_amount_at(next),
+            "min_withdraw_sats": crate::btc_any_amount::BTC4_MIN_WITHDRAW_SATS,
+            "min_change_sats": crate::btc_any_amount::BTC4_MIN_CHANGE_SATS,
+            "free_deposits_count": free_count,
+            "free_deposits_sats": free_sats,
+            "reserved_deposits_count": reserved_count,
+            "active_claim_plans": active_plans,
+        })
+    }
+
     pub fn rail_bitvm2_attest_v2(
         &mut self,
         attest: &crate::bridge::Bitvm2AttestV2,
@@ -9173,6 +9232,12 @@ impl Node {
             && !self.btc_pq_attest_at(self.tip_height.saturating_add(1))
         {
             return Err("OperatorRotateKeys before the BTC PQ activation height".into());
+        }
+        // Older nodes cannot decode OperatorClaimPlan: never admit or relay before BTC any-amount height.
+        if matches!(tx.body, TxBody::OperatorClaimPlan { .. })
+            && !self.btc_any_amount_at(self.tip_height.saturating_add(1))
+        {
+            return Err("OperatorClaimPlan before the BTC any-amount activation height".into());
         }
         // First-seen vault/name txs enroll the embedded Falcon key *before*
         // mempool verify — otherwise admit dies with "bad tx crypto".
@@ -14265,6 +14330,7 @@ impl Node {
             | TxBody::OperatorUnbond
             | TxBody::OperatorRotateKeys { .. }
             | TxBody::OperatorGraphBind { .. }
+            | TxBody::OperatorClaimPlan { .. }
             | TxBody::OperatorSlash { .. }
             | TxBody::Btc4PegIn { .. } => self.apply_operator_tx(tx)?,
             TxBody::BtcPoolMove { raw_tx } => {
@@ -17525,6 +17591,7 @@ impl Node {
         }
         if let Some(m) = body.as_object_mut() {
             m.insert("btc_pq_attest".into(), self.btc_pq_status());
+            m.insert("btc_any_amount".into(), self.btc_any_amount_status());
         }
         (body, heavy)
     }
@@ -18658,6 +18725,8 @@ mod bitvm2_m1_node_tests;
 mod bridge_operators_tests;
 #[cfg(test)]
 mod btc4_bridge_tests;
+#[cfg(test)]
+mod btc_any_amount_e2e_tests;
 #[cfg(test)]
 mod btc_pq_e2e_tests;
 #[cfg(test)]

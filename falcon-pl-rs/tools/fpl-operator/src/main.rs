@@ -15,6 +15,7 @@
 //! Keys stay local (0600 file + own bitcoind wallet). Records carry facts, never
 //! keys, never votes over funds: BTC moves only through the presigned graph.
 
+mod any_amount;
 mod deposits;
 mod ledger;
 mod gossip;
@@ -24,6 +25,7 @@ mod prover;
 
 use gossip::{CrossCheck, Record, Signer_, Store};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1150,6 +1152,19 @@ fn operate(n: &Node, st: &mut State, ledger: &[LedgerClaim], h: &mut Health, sta
                 continue;
             }
             let Some(d) = pick_deposit(n, st, &deps, lc) else {
+                if ledger::btc_any_amount_active(status) {
+                    match try_any_amount_claim(n, st, lc, status) {
+                        Ok(msg) => {
+                            let e = st.claims.get_mut(&lc.note_id).unwrap();
+                            e.detail = msg;
+                            e.updated = now();
+                        }
+                        Err(err) => {
+                            st.claims.get_mut(&lc.note_id).unwrap().detail = format!("any-amount: {err}");
+                        }
+                    }
+                    continue;
+                }
                 st.claims.get_mut(&lc.note_id).unwrap().detail = "no free deposit graph of this amount with our peg-out graph".into();
                 continue;
             };
@@ -1463,6 +1478,236 @@ fn feed_json(n: &Node) -> String {
     })).unwrap()
 }
 
+/// Handle an incoming peer `POST /any-amount/sign` request: independently
+/// re-read the Falcon node status, verify the open claim and free vault
+/// deposits, sign with our operator secret if valid, and submit our
+/// `OperatorClaimPlan { cosign: true }` to Falcon.
+/// Any-amount fallback when no legacy exact-match DepositGraph matches `lc`:
+/// selects 1..k free vault deposits, collects N-of-N peer signatures via
+/// `POST /any-amount/sign`, assembles & persists signed Claim+Payout txs,
+/// submits `OperatorClaimPlan`, fronts the payout, and broadcasts `claim_tx`.
+fn try_any_amount_claim(
+    n: &Node,
+    st: &mut State,
+    lc: &LedgerClaim,
+    status: &serde_json::Value,
+) -> Result<String, String> {
+    let b = status.get("body").unwrap_or(status);
+    let ops = b["bridge_operators"]["operators"]
+        .as_object()
+        .ok_or("no operator registry in status")?;
+    let mut active_keys: Vec<String> = ops
+        .values()
+        .filter(|v| v["status"].as_str() == Some("Active"))
+        .filter_map(|v| v["btc_xonly_hex"].as_str().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    active_keys.sort();
+    active_keys.dedup();
+    if active_keys.is_empty() {
+        return Err("no active operators".into());
+    }
+
+    let salts_path = n.cfg.graphs().join("vault-salts.json");
+    let mut salts: BTreeMap<String, String> = std::fs::read_to_string(&salts_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let mut free_vec = Vec::new();
+    let mut free_map = BTreeMap::new();
+    if let Some(deps) = b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object() {
+        for (op, v) in deps {
+            if v["status"].as_str() != Some("Free") {
+                continue;
+            }
+            let op_lc = op.to_ascii_lowercase();
+            let Some(salt_hex) = salts.get(&op_lc).cloned() else {
+                continue;
+            };
+            let amount_sats = v["amount_sats"].as_u64().unwrap_or(0);
+            let spk = v["script_pubkey_hex"].as_str().unwrap_or("").to_string();
+            let view = any_amount::VaultDepositView {
+                outpoint: op_lc.clone(),
+                amount_sats,
+                script_pubkey_hex: spk,
+                salt_hex,
+            };
+            free_map.insert(op_lc, view.clone());
+            free_vec.push(view);
+        }
+    }
+    if free_vec.is_empty() {
+        return Err("no free salted vault deposits indexed locally".into());
+    }
+
+    let claim_view = any_amount::ClaimView {
+        note_id: lc.note_id.clone(),
+        amount_sats: lc.amount,
+        dest: lc.dest.clone(),
+    };
+    let op_spk_hex = ops
+        .get(&n.cfg.falcon_account)
+        .and_then(|v| v["reward_spk_hex"].as_str())
+        .ok_or("operator reward_spk_hex missing in registry")?
+        .to_ascii_lowercase();
+    let equiv_pk0 = hex::encode(sha2::Sha256::digest(format!("fpl-equiv0:{}", lc.note_id).as_bytes()));
+    let equiv_pk1 = hex::encode(sha2::Sha256::digest(format!("fpl-equiv1:{}", lc.note_id).as_bytes()));
+    let (req, graph) = any_amount::plan_for_claim(
+        &claim_view,
+        &free_vec,
+        active_keys,
+        144,
+        equiv_pk0,
+        equiv_pk1,
+        300,
+        op_spk_hex,
+    )?;
+
+    if !n.cfg.live() {
+        return Ok(format!(
+            "dry-run any-amount: {} inputs -> claim {} sats + change {} sats (claim_txid {})",
+            req.inputs.len(),
+            req.claim_value_sats,
+            req.change_sats,
+            req.expected_claim_txid
+        ));
+    }
+
+    // 1. Propose OperatorClaimPlan on Falcon (atomically reserves inputs).
+    let plan_body = any_amount::claim_plan_ledger_body(&req, false);
+    ctl_operator(&n.cfg, &plan_body, 0)?;
+
+    // 2. Collect our own signature + all peer signatures over POST /any-amount/sign.
+    let secret = read_secret(&n.cfg)?;
+    let mut responses = vec![any_amount::verify_and_sign_request(&req, &claim_view, &free_map, &secret)?];
+    let req_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    for (acct, rec) in ops {
+        if acct == &n.cfg.falcon_account || rec["status"].as_str() != Some("Active") {
+            continue;
+        }
+        let Some(peer) = rec["gossip_url"].as_str().filter(|u| !u.is_empty()) else {
+            return Err(format!("active peer {acct} has no gossip_url"));
+        };
+        let resp_body = http("POST", peer, "/any-amount/sign", Some(&req_json))?;
+        let pr: fd_pl_graph::any_amount::OperatorSignResponse =
+            serde_json::from_str(&resp_body).map_err(|e| format!("peer sign decode: {e}"))?;
+        responses.push(pr);
+    }
+
+    // 3. Assemble fully signed Claim + Payout transactions.
+    let (signed_claim, signed_payout) = any_amount::assemble_signed(&graph, &responses)?;
+    let claim_hex = hex::encode(fd_pl_graph::bitcoin::consensus::serialize(&signed_claim));
+    let payout_hex = hex::encode(fd_pl_graph::bitcoin::consensus::serialize(&signed_payout));
+
+    let out_dir = n.cfg.graphs().join(format!("any-amount-{}", lc.note_id));
+    let _ = std::fs::create_dir_all(&out_dir);
+    let _ = std::fs::write(out_dir.join("claim.hex"), &claim_hex);
+    let _ = std::fs::write(out_dir.join("payout.hex"), &payout_hex);
+    let _ = std::fs::write(out_dir.join("request.json"), &req_json);
+
+    // Record change deposit salt so future claims can spend it immediately once confirmed.
+    if let (Some(salt), Some(vout)) = (graph.change_salt, graph.change_vout) {
+        let chg_op = format!("{}:{}", req.expected_claim_txid, vout);
+        salts.insert(chg_op, hex::encode(salt));
+        if let Ok(raw) = serde_json::to_vec_pretty(&salts) {
+            let _ = std::fs::write(&salts_path, raw);
+        }
+    }
+
+    // 4. Front exact withdrawal amount to user's destination address (PEG_OUT), then broadcast Claim tx.
+    if let Some(why) = front_blocked(n.cfg.attest_ready_for(status), n.cfg.allow_unattested) {
+        return Err(why);
+    }
+    let btc_amt = format!("{}.{:08}", lc.amount / 100_000_000, lc.amount % 100_000_000);
+    let outputs = format!("{{\"{}\":{btc_amt}}}", lc.dest);
+    let send_out = btc(
+        &n.cfg,
+        true,
+        &[
+            "-named",
+            "send",
+            &format!("outputs={outputs}"),
+            &format!("fee_rate={}", n.cfg.pegout_fee_rate),
+        ],
+    )?;
+    let send_v: serde_json::Value = serde_json::from_str(&send_out).map_err(|e| e.to_string())?;
+    let pegout_txid = send_v["txid"]
+        .as_str()
+        .ok_or_else(|| format!("any-amount pegout send: {send_out}"))?
+        .to_string();
+    let claim_txid = btc(&n.cfg, true, &["sendrawtransaction", &claim_hex])?.trim().to_string();
+    let _ = std::fs::write(out_dir.join("peg_out.txid"), &pegout_txid);
+    let _ = std::fs::write(out_dir.join("claim.txid"), &claim_txid);
+
+    let e = st.claims.get_mut(&lc.note_id).unwrap();
+    e.phase = "kickoff".into();
+    e.fronted_sats = lc.amount;
+    e.peg_out_txid = pegout_txid.clone();
+    e.deposit_dir = out_dir.to_string_lossy().to_string();
+    e.deposit_outpoint = req
+        .inputs
+        .first()
+        .map(|i| format!("{}:{}", i.txid, i.vout))
+        .unwrap_or_default();
+    Ok(format!(
+        "any-amount paid {pegout_txid} + claim {claim_txid} ({} inputs, change {} sats)",
+        req.inputs.len(),
+        req.change_sats
+    ))
+}
+
+fn handle_any_amount_sign(n: &Node, body: &str) -> Result<String, String> {
+    let req: any_amount::AnyAmountSignRequest =
+        serde_json::from_str(body).map_err(|e| format!("bad sign request: {e}"))?;
+    let status = falcon_status(&n.cfg)?;
+    if !ledger::btc_any_amount_active(&status) {
+        return Err("btc_any_amount not active on this node".into());
+    }
+    let (_, claims) = parse_ledger(&status);
+    let lc = claims
+        .into_iter()
+        .find(|c| c.note_id == req.note_id)
+        .ok_or_else(|| "claim not open on Falcon ledger".to_string())?;
+    let claim_view = any_amount::ClaimView {
+        note_id: lc.note_id,
+        amount_sats: lc.amount,
+        dest: lc.dest,
+    };
+    let mut free_map = BTreeMap::new();
+    let b = status.get("body").unwrap_or(&status);
+    if let Some(deps) = b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object() {
+        for (op, v) in deps {
+            if v["status"].as_str() == Some("Free") {
+                let amount_sats = v["amount_sats"].as_u64().unwrap_or(0);
+                let spk = v["script_pubkey_hex"].as_str().unwrap_or("").to_string();
+                let salt_hex = req
+                    .inputs
+                    .iter()
+                    .find(|i| format!("{}:{}", i.txid.to_ascii_lowercase(), i.vout) == op.to_ascii_lowercase())
+                    .map(|i| i.salt_hex.clone())
+                    .unwrap_or_default();
+                free_map.insert(
+                    op.to_ascii_lowercase(),
+                    any_amount::VaultDepositView {
+                        outpoint: op.to_ascii_lowercase(),
+                        amount_sats,
+                        script_pubkey_hex: spk,
+                        salt_hex,
+                    },
+                );
+            }
+        }
+    }
+    let secret = read_secret(&n.cfg)?;
+    let resp = any_amount::verify_and_sign_request(&req, &claim_view, &free_map, &secret)?;
+    // Co-sign the ClaimPlan on the Falcon ledger when live.
+    if n.cfg.live() {
+        let plan_body = any_amount::claim_plan_ledger_body(&req, true);
+        let _ = ctl_operator(&n.cfg, &plan_body, 0);
+    }
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
 /// Public p2p server: POST /gossip, GET /gossip?since=, GET /feed. No secrets here.
 fn serve_p2p(n: Arc<Node>) {
     let l = match TcpListener::bind(&n.cfg.p2p_listen) {
@@ -1489,6 +1734,12 @@ fn serve_p2p(n: Arc<Node>) {
                         let since = p.split("since=").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
                         let recs: Vec<Record> = n.store.lock().unwrap().since(since).into_iter().take(5000).cloned().collect();
                         respond(&mut s, "200 OK", &serde_json::to_string(&recs).unwrap());
+                    }
+                    ("POST", "/any-amount/sign") => {
+                        match handle_any_amount_sign(&n, &body) {
+                            Ok(resp_json) => respond(&mut s, "200 OK", &resp_json),
+                            Err(reason) => respond(&mut s, "403 Forbidden", &serde_json::json!({"ok": false, "reason": reason}).to_string()),
+                        }
                     }
                     ("GET", "/feed") | ("GET", "/") => respond(&mut s, "200 OK", &feed_json(&n)),
                     _ => respond(&mut s, "404 Not Found", "{}"),

@@ -144,6 +144,41 @@ impl Node {
                     self.bridge.operators.set_graph_depositor(deposit_txid, &x, depositor_account);
                 }
             }
+            TxBody::OperatorClaimPlan {
+                note_id,
+                input_outpoints,
+                claim_txid,
+                payout_txid,
+                claim_value_sats,
+                change_vout,
+                change_amount_sats,
+                change_spk_hex,
+                cosign,
+            } => {
+                if !self.btc_any_amount_at(h) {
+                    return Err("OperatorClaimPlan before the BTC any-amount activation height".into());
+                }
+                let rail = self
+                    .bridge
+                    .rails
+                    .get_mut(crate::bridge::RAIL_BTC4)
+                    .ok_or_else(|| "claim plan: BTC4 rail not configured".to_string())?;
+                crate::btc_any_amount::apply_claim_plan(
+                    rail,
+                    &self.bridge.operators,
+                    &tx.account,
+                    note_id,
+                    input_outpoints,
+                    claim_txid,
+                    payout_txid,
+                    *claim_value_sats,
+                    *change_vout,
+                    *change_amount_sats,
+                    change_spk_hex,
+                    *cosign,
+                    h,
+                )?;
+            }
             TxBody::Btc4PegIn { raw_tx_hex, btc_height, merkle_path, merkle_index } => {
                 self.btc4_peg_in(raw_tx_hex, *btc_height, merkle_path, *merkle_index)?;
             }
@@ -177,22 +212,42 @@ impl Node {
                             .cloned();
                     }
                 }
-                let bind = bind
-                    .ok_or_else(|| "operator slash: no graph binding for (deposit, operator)".to_string())?;
-                if bind.cosign {
-                    return Err("operator slash: co-signer binding; slash the graph's operator".into());
-                }
-                let ptx = self.btc_rail_included_tx(raw_tx_hex, *btc_height, merkle_path, *merkle_index)?;
-                let _kind = classify_disprove(&ptx, &bind)?;
+                let (slash_account, slash_xonly, tag, ptx) = if let Some(bind) = bind {
+                    if bind.cosign {
+                        return Err("operator slash: co-signer binding; slash the graph's operator".into());
+                    }
+                    let ptx = self.btc_rail_included_tx(raw_tx_hex, *btc_height, merkle_path, *merkle_index)?;
+                    let _kind = classify_disprove(&ptx, &bind)?;
+                    let tag = format!("graph:{}:{}", bind.deposit_txid, bind.operator_btc_xonly_hex);
+                    (bind.account, bind.operator_btc_xonly_hex, tag, ptx)
+                } else if self.btc_any_amount_at(h) {
+                    let key_lc = deposit_txid.trim().to_ascii_lowercase();
+                    let op_lc = operator_btc_xonly.trim().to_ascii_lowercase();
+                    let rail = self.bridge.rail(crate::bridge::RAIL_BTC4)?;
+                    let plan = rail
+                        .claim_plans
+                        .values()
+                        .find(|pl| {
+                            (pl.claim_txid == key_lc || pl.note_id.eq_ignore_ascii_case(&key_lc))
+                                && pl.operator_btc_xonly_hex == op_lc
+                        })
+                        .cloned()
+                        .ok_or_else(|| "operator slash: no graph binding for (deposit, operator)".to_string())?;
+                    let ptx = self.btc_rail_included_tx(raw_tx_hex, *btc_height, merkle_path, *merkle_index)?;
+                    crate::btc_any_amount::classify_claim_plan_disprove(&ptx, &plan)?;
+                    let tag = format!("claimplan:{}:{}", plan.claim_txid, plan.operator_btc_xonly_hex);
+                    (plan.operator, plan.operator_btc_xonly_hex, tag, ptx)
+                } else {
+                    return Err("operator slash: no graph binding for (deposit, operator)".to_string());
+                };
                 let reward_to = self
                     .bridge
                     .operators
-                    .account_by_reward_spk(&ptx.outputs[1].1, &bind.account);
-                let tag = format!("graph:{}:{}", bind.deposit_txid, bind.operator_btc_xonly_hex);
+                    .account_by_reward_spk(&ptx.outputs[1].1, &slash_account);
                 let (_cut, bounty, _burned) = self
                     .bridge
                     .operators
-                    .disprove(&p, epoch, &tag, &bind.operator_btc_xonly_hex, reward_to.as_deref())
+                    .disprove(&p, epoch, &tag, &slash_xonly, reward_to.as_deref())
                     .map_err(|e| e.to_string())?;
                 if bounty > 0 {
                     if let Some(w) = reward_to {
@@ -269,13 +324,18 @@ impl Node {
         };
         let from_h = self.bitvm2_m1_from_height;
         let mut refunds = Vec::new();
+        let mut refunded_notes = Vec::new();
         for c in rail.bitvm2_claims.values_mut() {
             if c.status == crate::bitvm2_exit::Bitvm2Status::AwaitingPegout
                 && h >= c.open_height.max(from_h).saturating_add(BITVM2_PEGOUT_REFUND_LEDGERS)
             {
                 c.status = crate::bitvm2_exit::Bitvm2Status::Refunded;
                 refunds.push((c.from.clone(), c.amount));
+                refunded_notes.push(c.note_id.clone());
             }
+        }
+        for note in &refunded_notes {
+            crate::btc_any_amount::release_claim_plan_on_refund(rail, note);
         }
         for (_, amt) in &refunds {
             rail.total_burned = rail.total_burned.saturating_sub(*amt);
@@ -378,12 +438,22 @@ impl Node {
             .filter(|v| *v > 0)
             .ok_or("btc4 peg-in: confirm tx has no deposit output")?;
         let pq_active = self.btc_pq_attest_at(h);
+        let any_amount_active = self.btc_any_amount_at(h);
         let r = self.bridge.rail_mut(crate::bridge::RAIL_BTC4)?;
         if pq_active {
             // Output 0 is the bridge-generated custody output. Users' own wallets
             // and funding addresses are not tracked: returning users deposit freely.
             let key = crate::btc_pq::deposit_script_key(&ptx.outputs[0].1)?;
             r.record_and_check_deposit_address(&key)?;
+        }
+        if any_amount_active {
+            crate::btc_any_amount::register_pegin_vault_deposit(
+                r,
+                &txid,
+                amount,
+                &ptx.outputs[0].1,
+                h,
+            );
         }
         r.spent_deposits.insert(txid);
         r.total_minted = r.total_minted.saturating_add(amount);
@@ -398,6 +468,14 @@ impl Node {
         }
         if amount == 0 {
             return Err("btc4 withdraw: zero amount".into());
+        }
+        if self.btc_any_amount_at(self.tip_height.saturating_add(1))
+            && amount < crate::btc_any_amount::BTC4_MIN_WITHDRAW_SATS
+        {
+            return Err(format!(
+                "btc4 withdraw: amount {amount} sats below minimum {} sats",
+                crate::btc_any_amount::BTC4_MIN_WITHDRAW_SATS
+            ));
         }
         self.bridge.rail(crate::bridge::RAIL_BTC4)?.bitvm2_claim_tree_check()?;
         self.defi.debit_asset(from, crate::bridge::RAIL_BTC4, amount)?;
