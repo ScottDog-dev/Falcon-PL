@@ -286,6 +286,101 @@ pub fn claim_plan_ledger_body(req: &AnyAmountSignRequest, cosign: bool) -> Value
     })
 }
 
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntakeVaultDeposit {
+    pub id: String,
+    pub deposit_txid: String,
+    pub vout: u32,
+    pub funding_sats: u64,
+    pub account: String,
+    pub script_pubkey_hex: String,
+    pub salt_hex: String,
+    pub state: String,
+}
+
+/// Independently verify that an intake-advertised salted vault deposit's
+/// `script_pubkey_hex` matches the deterministic N-of-N Taproot output for the
+/// current active operator keys and `salt_hex`. Prevents a compromised intake
+/// server from tricking operators into binding a rogue script.
+pub fn verify_vault_deposit_feed_item(
+    item: &IntakeVaultDeposit,
+    active_keys_hex: &[String],
+) -> Result<(), String> {
+    if item.deposit_txid.len() != 64 || !item.deposit_txid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid deposit_txid".into());
+    }
+    let salt_bytes = hex::decode(item.salt_hex.trim()).map_err(|_| "bad salt_hex".to_string())?;
+    let salt: [u8; 32] = salt_bytes.try_into().map_err(|_| "salt must be 32 bytes".to_string())?;
+    let mut keys = Vec::with_capacity(active_keys_hex.len());
+    for kh in active_keys_hex {
+        let kb = hex::decode(kh.trim()).map_err(|_| format!("bad xonly key {kh}"))?;
+        let xonly = fd_pl_graph::bitcoin::XOnlyPublicKey::from_slice(&kb).map_err(|e| format!("bad xonly {kh}: {e}"))?;
+        keys.push(xonly);
+    }
+    if keys.is_empty() {
+        return Err("no active operator keys".into());
+    }
+    let derived = fd_pl_graph::any_amount::salted_deposit_output(&keys, &salt)
+        .map_err(|e| format!("salted_deposit_output: {e}"))?;
+    let derived_hex = hex::encode(derived.spk().as_bytes());
+    if derived_hex != item.script_pubkey_hex.trim().to_ascii_lowercase() {
+        return Err(format!(
+            "script_pubkey mismatch: intake={} derived={}",
+            item.script_pubkey_hex, derived_hex
+        ));
+    }
+    Ok(())
+}
+
+/// Build the `operator_vault_deposit_bind` ledger transaction body for an intake item.
+pub fn vault_deposit_bind_ledger_body(item: &IntakeVaultDeposit) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "operator_vault_deposit_bind",
+        "deposit_txid": item.deposit_txid.to_ascii_lowercase(),
+        "depositor_account": item.account,
+        "script_pubkey_hex": item.script_pubkey_hex.to_ascii_lowercase(),
+        "salt_hex": item.salt_hex.to_ascii_lowercase(),
+    })
+}
+
+/// Return deposit_txids from `status.btc_any_amount.vault_deposit_binds` that
+/// have reached full active-operator quorum and are not yet in `minted`.
+pub fn vault_deposits_ready_for_pegin(
+    status: &serde_json::Value,
+    minted: &[String],
+) -> Vec<String> {
+    let b = status.get("body").unwrap_or(status);
+    let active_ops = b["bridge_operators"]["operators"]
+        .as_object()
+        .map(|m| m.values().filter(|v| v["status"].as_str() == Some("Active")).count())
+        .unwrap_or(0);
+    if active_ops == 0 {
+        return Vec::new();
+    }
+    let Some(binds) = b["btc_any_amount"]["vault_deposit_binds"].as_object() else {
+        return Vec::new();
+    };
+    let mut ready = Vec::new();
+    for (txid, rec) in binds {
+        let txid_lc = txid.to_ascii_lowercase();
+        if txid_lc.len() != 64 || minted.contains(&txid_lc) {
+            continue;
+        }
+        let n_bound = rec["operators"].as_array().map(|a| a.len())
+            .or_else(|| rec["operators"].as_object().map(|m| m.len()))
+            .or_else(|| rec["bound_by"].as_array().map(|a| a.len()))
+            .or_else(|| rec["signers"].as_array().map(|a| a.len()))
+            .or_else(|| rec.as_object().map(|m| m.len()))
+            .unwrap_or(0);
+        if n_bound >= active_ops {
+            ready.push(txid_lc);
+        }
+    }
+    ready.sort();
+    ready
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,4 +538,56 @@ mod tests {
         let (signed_claim, _) = assemble_signed(&graph, &resps).unwrap();
         assert_eq!(signed_claim.input.len(), 2);
     }
+
+    #[test]
+    fn verify_vault_deposit_feed_item_checks_salted_spk_and_rejects_tamper() {
+        let secp = fd_pl_graph::bitcoin::secp256k1::Secp256k1::new();
+        let keys: Vec<fd_pl_graph::bitcoin::XOnlyPublicKey> = (1u8..=3).map(|b| {
+            let sk = fd_pl_graph::bitcoin::secp256k1::SecretKey::from_slice(&[b; 32]).unwrap();
+            sk.keypair(&secp).x_only_public_key().0
+        }).collect();
+        let mut key_hexes: Vec<String> = keys.iter().map(|k| hex::encode(k.serialize())).collect();
+        key_hexes.sort();
+        let salt = [0x42u8; 32];
+        let spk = fd_pl_graph::any_amount::salted_deposit_output(&keys, &salt).unwrap().spk();
+        let mut item = IntakeVaultDeposit {
+            id: "0123456789abcdef".into(),
+            deposit_txid: "aa".repeat(32),
+            vout: 0,
+            funding_sats: 73_500,
+            account: "alice".into(),
+            script_pubkey_hex: hex::encode(spk.as_bytes()),
+            salt_hex: hex::encode(salt),
+            state: "peg_in_confirmed".into(),
+        };
+        assert!(verify_vault_deposit_feed_item(&item, &key_hexes).is_ok());
+        item.script_pubkey_hex = format!("5120{}", "ff".repeat(32));
+        assert!(verify_vault_deposit_feed_item(&item, &key_hexes).is_err());
+    }
+
+    #[test]
+    fn vault_deposits_ready_for_pegin_enforces_quorum_and_skips_minted() {
+        let tx_ok = "11".repeat(32);
+        let tx_partial = "22".repeat(32);
+        let tx_minted = "33".repeat(32);
+        let st = serde_json::json!({
+            "bridge_operators": {
+                "operators": {
+                    "op1": { "status": "Active" },
+                    "op2": { "status": "Active" },
+                    "op3": { "status": "Active" }
+                }
+            },
+            "btc_any_amount": {
+                "vault_deposit_binds": {
+                    tx_ok.clone(): { "bound_by": ["op1", "op2", "op3"] },
+                    tx_partial.clone(): { "bound_by": ["op1", "op2"] },
+                    tx_minted.clone(): { "bound_by": ["op1", "op2", "op3"] }
+                }
+            }
+        });
+        let ready = vault_deposits_ready_for_pegin(&st, &[tx_minted]);
+        assert_eq!(ready, vec![tx_ok]);
+    }
+
 }

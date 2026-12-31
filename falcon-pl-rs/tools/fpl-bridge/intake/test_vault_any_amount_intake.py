@@ -60,5 +60,33 @@ class TestVaultAnyAmountIntake(unittest.TestCase):
                 intake.GRAPHS = old_graphs
 
 
+    def test_vault_deposits_feed_exposes_confirmed_vault_deposits(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_state, old_graphs = intake.STATE, intake.GRAPHS
+            intake.STATE, intake.GRAPHS = os.path.join(td, "state"), os.path.join(td, "graphs")
+            os.makedirs(intake.STATE, exist_ok=True); os.makedirs(intake.GRAPHS, exist_ok=True)
+            try:
+                intake.save({
+                    "id": "1111222233334444",
+                    "account": "alice",
+                    "depositor_pubkey": "02" + "11" * 32,
+                    "deposit_mode": "vault_any_amount",
+                    "address": "tb1pfeed",
+                    "script_pubkey_hex": "5120" + "22" * 32,
+                    "salt_hex": "33" * 32,
+                    "deposit_txid": "55" * 32,
+                    "funding": f"{'55'*32}:0",
+                    "funding_sats": 7350000,
+                    "state": "peg_in_confirmed",
+                    "created": int(intake.time.time()),
+                })
+                feed = intake.vault_deposits_feed()
+                self.assertEqual(len(feed), 1)
+                self.assertEqual(feed[0]["deposit_txid"], "55" * 32)
+                self.assertEqual(feed[0]["vault_deposit_bind_body"]["kind"], "operator_vault_deposit_bind")
+            finally:
+                intake.STATE, intake.GRAPHS = old_state, old_graphs
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1147,6 +1147,45 @@ def worker():
         time.sleep(15)
 
 
+
+def vault_deposits_feed():
+    """Return all confirmed vault_any_amount deposits awaiting operator bind / mint."""
+    out = []
+    for r in all_reqs():
+        if r.get("deposit_mode") != "vault_any_amount":
+            continue
+        if r.get("state") not in ("peg_in_confirmed", "awaiting_mint"):
+            continue
+        txid = (r.get("deposit_txid") or "").lower()
+        if len(txid) != 64:
+            continue
+        vout = 0
+        if ":" in (r.get("funding") or ""):
+            try:
+                vout = int(r["funding"].split(":")[1])
+            except ValueError:
+                vout = 0
+        out.append({
+            "id": r["id"],
+            "deposit_txid": txid,
+            "vout": vout,
+            "funding_sats": r.get("funding_sats", 0),
+            "account": r["account"],
+            "address": r["address"],
+            "script_pubkey_hex": r["script_pubkey_hex"],
+            "salt_hex": r["salt_hex"],
+            "state": r["state"],
+            "vault_deposit_bind_body": r.get("vault_deposit_bind_body") or {
+                "kind": "operator_vault_deposit_bind",
+                "deposit_txid": txid,
+                "depositor_account": r["account"],
+                "script_pubkey_hex": r["script_pubkey_hex"],
+                "salt_hex": r["salt_hex"],
+            },
+        })
+    return out
+
+
 def public_view(r):
     v = {k: r.get(k) for k in ("id", "account", "state", "address", "funding", "funding_sats", "deposit_txid",
                                 "peg_in_confirm_txid", "kickoff", "confirmations", "created", "updated", "last_error")}
@@ -1193,6 +1232,8 @@ class H(BaseHTTPRequestHandler):
         if p == "/v1/info":
             return self.send(200, {"network": NET, "seats": SEATS.split(","), "peg_in_fee": PEG_IN_FEE, "min_sats": MIN_SATS,
                                    "max_sats": MAX_SATS, "testnet_design_test": True})
+        if p == "/v1/vault-deposits":
+            return self.send(200, vault_deposits_feed())
         if p == "/v1/deposits":
             a = qs.get("account", "")
             return self.send(200, [public_view(r) for r in all_reqs() if r["account"] == a][-20:])
@@ -1308,6 +1349,8 @@ class H(BaseHTTPRequestHandler):
 
     # ---- seat sync (tailnet listener only) ----
     def seat_get(self, p):
+        if p == "/seat/vault-deposits":
+            return self.send(200, vault_deposits_feed())
         if p == "/seat/requests":
             return self.send(200, [r["id"] for r in all_reqs() if r["state"] in ("ceremony_pubkeys", "awaiting_signature", "signed", "presigned")])
         m = re.fullmatch(r"/seat/([0-9a-f]{16})/files", p)
@@ -1381,7 +1424,11 @@ if __name__ == "__main__":
                 else:
                     print(rid, "not requeued: signed graphs / broadcast / coin spent or bound"); rc = 1
         sys.exit(rc)
-    OP_ADDR, PEG_IN_FEE, PEG_OUT_FEE = funding_info()
+    try:
+        OP_ADDR, PEG_IN_FEE, PEG_OUT_FEE = funding_info()
+    except Exception as _exc:
+        log("funding_info fallback (vault_any_amount mode):", _exc)
+        OP_ADDR, PEG_IN_FEE, PEG_OUT_FEE = "", 1000, 1000
     log("intake", NET, "operator funding", OP_ADDR, "seats", SEATS)
     threading.Thread(target=worker, daemon=True).start()
     if E("FPL_SEAT_LISTEN"):

@@ -8790,6 +8790,16 @@ impl Node {
             "free_deposits_sats": free_sats,
             "reserved_deposits_count": reserved_count,
             "active_claim_plans": active_plans,
+            "vault_deposits": self
+                .bridge
+                .rail(crate::bridge::RAIL_BTC4)
+                .map(|r| serde_json::to_value(&r.vault_deposits).unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!({})),
+            "vault_deposit_binds": self
+                .bridge
+                .rail(crate::bridge::RAIL_BTC4)
+                .map(|r| serde_json::to_value(&r.vault_deposit_binds).unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!({})),
         })
     }
 

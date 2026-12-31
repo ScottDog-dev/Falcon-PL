@@ -101,6 +101,8 @@ struct Config {
     proof_dir: String,
     disprove_vk_sha256: String,
     withdraw_vk_sha256: String,
+    /// Optional bridge intake base URL (FPL_OP_INTAKE_URL) for post-activation vault deposit auto-bind.
+    intake_url: String,
 }
 
 fn parse_env_file(p: &Path) -> BTreeMap<String, String> {
@@ -173,6 +175,7 @@ impl Config {
             proof_dir: g("FPL_OP_PROOF_DIR", ""),
             disprove_vk_sha256: g("FPL_OP_DISPROVE_VK_SHA256", ""),
             withdraw_vk_sha256: g("FPL_OP_WITHDRAW_VK_SHA256", ""),
+            intake_url: g("FPL_OP_INTAKE_URL", ""),
         }
     }
     /// Checked FPL_PROOF_DIR (pinned disprove VK; no mock fallback off regtest).
@@ -431,6 +434,7 @@ fn ledger_duties(n: &Node, st: &mut State, status: &serde_json::Value, cap: u64)
     }
     attest_duties(n, st, status);
     btc4_header_duty(n, st, status);
+    vault_deposit_bind_duty(n, st, status);
     btc4_pegin_duty(n, st, status);
     let pending: Vec<(String, (String, String))> = st.slash_pending.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     for (txid, (op, dep)) in pending {
@@ -495,12 +499,100 @@ fn btc4_header_duty(n: &Node, st: &mut State, status: &serde_json::Value) {
 }
 
 /// BRIDGE BTC4: submit the SPV mint for bound peg-ins once confirmed (>= 6).
+
+/// Post-activation auto-bind loop: poll `{intake_url}/v1/vault-deposits`,
+/// independently verify each salted N-of-N `script_pubkey_hex`, persist its
+/// salt to `graphs/vault-salts.json` (0600), and submit `operator_vault_deposit_bind`
+/// so all 3 operators reach quorum with zero manual `falcon-pl-ctl` steps.
+fn vault_deposit_bind_duty(n: &Node, st: &mut State, status: &serde_json::Value) {
+    let cfg = &n.cfg;
+    if !ledger::btc_any_amount_active(status) || cfg.intake_url.trim().is_empty() {
+        return;
+    }
+    let b = status.get("body").unwrap_or(status);
+    let mut active_keys: Vec<String> = b["bridge_operators"]["operators"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v["status"].as_str() == Some("Active"))
+        .filter_map(|(_, v)| v["btc_xonly_hex"].as_str().map(|s| s.trim().to_ascii_lowercase()))
+        .collect();
+    active_keys.sort();
+    active_keys.dedup();
+    if active_keys.is_empty() {
+        return;
+    }
+    let raw = match http("GET", cfg.intake_url.trim_end_matches('/'), "/v1/vault-deposits", None) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let items: Vec<any_amount::IntakeVaultDeposit> = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let salts_path = cfg.graphs().join("vault-salts.json");
+    let mut salts: BTreeMap<String, String> = std::fs::read_to_string(&salts_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut salts_dirty = false;
+    for item in &items {
+        if let Err(e) = any_amount::verify_vault_deposit_feed_item(item, &active_keys) {
+            log(&format!("vault-bind: refusing invalid intake deposit {}: {e}", item.deposit_txid));
+            continue;
+        }
+        let op = format!("{}:{}", item.deposit_txid.to_ascii_lowercase(), item.vout);
+        if salts.get(&op).map(|s| s.as_str()) != Some(item.salt_hex.as_str()) {
+            salts.insert(op, item.salt_hex.to_ascii_lowercase());
+            salts_dirty = true;
+        }
+        let tk = format!("vbind:{}", item.deposit_txid.to_ascii_lowercase());
+        if now() < st.bind_tried.get(&tk).copied().unwrap_or(0) + 60 {
+            continue;
+        }
+        // Skip if already bound on ledger by us or already in vault_deposits
+        if b["btc_any_amount"]["vault_deposits"].get(&format!("{}:0", item.deposit_txid.to_ascii_lowercase())).is_some() {
+            continue;
+        }
+        st.bind_tried.insert(tk, now());
+        if !cfg.live() {
+            log(&format!("vault-bind: dry-run verified {} ({} sats) for {}", item.deposit_txid, item.funding_sats, item.account));
+            continue;
+        }
+        let body = any_amount::vault_deposit_bind_ledger_body(item);
+        match ctl_operator(cfg, &body, 0) {
+            Ok(_) => log(&format!("vault-bind: submitted operator_vault_deposit_bind for {}", item.deposit_txid)),
+            Err(e) => st.ledger_last_error = format!("vault-bind {}: {}", item.deposit_txid, e.chars().take(160).collect::<String>()),
+        }
+    }
+    if salts_dirty {
+        let _ = std::fs::create_dir_all(cfg.graphs());
+        if let Ok(json_str) = serde_json::to_string_pretty(&salts) {
+            let _ = std::fs::write(&salts_path, json_str);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&salts_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
 fn btc4_pegin_duty(n: &Node, st: &mut State, status: &serde_json::Value) {
     let cfg = &n.cfg;
     let Some((_, minted)) = ledger::btc4_rail(status) else { return };
-    for g in deposits::index(&cfg.graphs()) {
-        let txid = g.confirm_outpoint.split(':').next().unwrap_or("").to_ascii_lowercase();
-        if txid.len() != 64 || minted.contains(&txid) || ledger::request_depositor(&g.dir).is_empty() {
+    let mut candidate_txids: Vec<String> = deposits::index(&cfg.graphs())
+        .into_iter()
+        .filter(|g| !ledger::request_depositor(&g.dir).is_empty())
+        .map(|g| g.confirm_outpoint.split(':').next().unwrap_or("").to_ascii_lowercase())
+        .collect();
+    if ledger::btc_any_amount_active(status) {
+        candidate_txids.extend(any_amount::vault_deposits_ready_for_pegin(status, &minted));
+    }
+    candidate_txids.sort();
+    candidate_txids.dedup();
+    for txid in candidate_txids {
+        if txid.len() != 64 || minted.contains(&txid) {
             continue;
         }
         let tk = format!("pegin:{txid}");
