@@ -134,7 +134,7 @@ Nothing in this plan touches live servers, nodes, or production. When Scott is r
 ## 6. Review follow-up (30 Dec 2026)
 
 - STARK wrapper removed; `sha256-direct-v1` is the sole post-quantum Falcon-side attestation path (still gated by `btc_pq_attest_from_height`).
-- Operator single-use registry wired into `fpl-operatord`: fronting payouts use the configured payout address only while unused, otherwise a fresh wallet address (`getnewaddress`); fronting and change outputs are recorded; repeated user peg-out destinations are logged as advisory only.
+- Operator single-use registry wired into `fpl-operatord`: legacy fronting payouts always use the configured operator P2WSH address, verified against the operator public key before sending, because the legacy coordinator can spend only that script; this legacy address is an explicit exception to single-use addressing, and each funding transaction creates a separate outpoint; the first fronting use and other change outputs are recorded; repeated user peg-out destinations are logged as advisory only.
 - Operator key-rotation grace window wired into live ledger paths via `accepts_btc_key`: operator top-up may name the previous key during grace, peg-in accepts graphs bound under the previous key during grace, and slash / payout credit find the operator by its previous key during grace.
 
 ## 7. Operator tooling and PQ-only cutoff (30 Dec 2026)
