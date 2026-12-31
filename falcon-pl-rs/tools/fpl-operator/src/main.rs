@@ -1202,13 +1202,11 @@ fn front_payout(cfg: &Config, sats: u64) -> Result<String, String> {
     if cfg.payout_address.is_empty() {
         return Err("FPL_OP_PAYOUT_ADDRESS not set".into());
     }
-    // Custody hygiene: bridge/operator payout (fronting) addresses are single-use.
-    let payout_addr = hygiene::fresh_operator_address(&cfg.home, &cfg.payout_address, || {
-        btc(cfg, true, &["getnewaddress", "fpl-fronting", "bech32"]).map(|s| s.trim().to_string())
-    })?;
-    if payout_addr != cfg.payout_address.trim() {
-        log(&format!("hygiene: payout address {} already used; fronting to fresh address {payout_addr}", cfg.payout_address));
-    }
+    // Legacy BitVM2 PEG_OUT can spend only this fixed operator P2WSH script.
+    // Validate before sending; never substitute a wallet address.
+    let payout_addr = hygiene::legacy_fronting_address(
+        &cfg.home, &cfg.payout_address, &cfg.btc_pubkey_hex, &cfg.network,
+    )?;
     let btc_amt = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
     let outputs = format!("{{\"{}\":{btc_amt}}}", payout_addr);
     let out = btc(cfg, true, &["-named", "send", &format!("outputs={outputs}"), &format!("fee_rate={}", cfg.fee_rate)])?;
@@ -1219,9 +1217,9 @@ fn front_payout(cfg: &Config, sats: u64) -> Result<String, String> {
         .find(|d| d["address"].as_str() == Some(payout_addr.as_str()))
         .and_then(|d| d["vout"].as_u64())
         .ok_or("payout vout not found")?;
-    // Record the fronting output (strict) and any change output (strict). The tx is
+    // Record the legacy fronting address once; other tracked outputs remain strict. The tx is
     // already broadcast, so a registry write failure is logged, not fatal.
-    if let Err(e) = hygiene::record_operator_address(&cfg.home, hygiene::AddressRole::OperatorFronting, &payout_addr, &txid) {
+    if let Err(e) = hygiene::record_legacy_fronting(&cfg.home, &payout_addr, &txid) {
         log(&format!("hygiene: could not record fronting address {payout_addr}: {e}"));
     }
     for d in t["details"].as_array().into_iter().flatten() {
@@ -2943,5 +2941,108 @@ mod vault_intake_fetch_tests {
     fn live_https_vault_deposits() {
         let items = fetch_vault_deposits("https://falcon-fpl.com/api/bridge/tn4").unwrap();
         assert!(items.iter().any(|i| i.deposit_txid == "9c4936691a72d263ab85e0be4ce90b2cf9c798a1c353700ea9caacfa90c338ce"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod legacy_fronting_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const FIXED: &str = "tb1qjxjaaxnpphu4e7gyqw7pr73e68gqczvewy6n67f9f3wegsr0j44s2txgpw";
+    const WRONG: &str = "tb1qlq2d94pmg4nx30r7t3akzr9lfrte6aj3tgla9q";
+    const PUBKEY: &str = "0282f3b8c5e0c42a00a5fc34de69069c2c0f8b6425b7b043b153dc006ed010f08f";
+
+    #[test]
+    fn repeated_legacy_fronting_uses_only_the_operator_script() {
+        let dir = std::env::temp_dir().join(format!("fpl-op-legacy-fronting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("mock-bitcoin-cli");
+        let mock = r#"#!/usr/bin/env python3
+import json, os, sys
+d = os.path.dirname(os.path.abspath(__file__))
+a = sys.argv[1:]
+with open(os.path.join(d, "calls"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+last = os.path.join(d, "last")
+if "send" in a:
+    n = int(open(last).read()) + 1 if os.path.exists(last) else 1
+    open(last, "w").write(str(n))
+    out = json.loads(next(x[len("outputs="):] for x in a if x.startswith("outputs=")))
+    json.dump(out, open(os.path.join(d, "out"), "w"))
+    print(json.dumps({"txid": "%064x" % n}))
+elif "gettransaction" in a:
+    out = json.load(open(os.path.join(d, "out")))
+    addr, value = next(iter(out.items()))
+    print(json.dumps({"details": [{"category": "send", "address": addr, "amount": -value, "vout": 1}]}))
+elif "getnewaddress" in a:
+    print("tb1qlq2d94pmg4nx30r7t3akzr9lfrte6aj3tgla9q")
+else:
+    sys.exit(2)
+"#;
+        std::fs::write(&cli, mock).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = Config::load(&dir);
+        cfg.network = "testnet4".into();
+        cfg.bitcoin_cli = cli.to_string_lossy().into();
+        cfg.bitcoin_args.clear();
+        cfg.payout_address = FIXED.into();
+        cfg.btc_pubkey_hex = PUBKEY.into();
+
+        // Reproduce the live registry left by the first successful withdrawal.
+        hygiene::record_operator_address(&dir, hygiene::AddressRole::OperatorFronting, FIXED, "previous").unwrap();
+        hygiene::record_operator_address(&dir, hygiene::AddressRole::OperatorFronting, WRONG, "stranded").unwrap();
+        let registry = std::fs::read_to_string(hygiene::registry_path(&dir)).unwrap();
+
+        let first = front_payout(&cfg, 54654).unwrap();
+        let second = front_payout(&cfg, 54654).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(hygiene::registry_path(&dir)).unwrap(), registry);
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(!calls.contains("getnewaddress"));
+        let sends: Vec<serde_json::Value> = calls.lines()
+            .map(|l| serde_json::from_str::<Vec<String>>(l).unwrap())
+            .filter(|a| a.iter().any(|x| x == "send"))
+            .map(|a| serde_json::from_str(a.iter().find_map(|x| x.strip_prefix("outputs=")).unwrap()).unwrap())
+            .collect();
+        assert_eq!(sends.len(), 2);
+        for out in sends {
+            assert_eq!(out.as_object().unwrap().len(), 1);
+            assert_eq!(out[FIXED].as_f64(), Some(0.00054654));
+        }
+
+        // No wallet call may happen when the configured address is unsafe.
+        for (address, key, network) in [
+            (WRONG, PUBKEY, "testnet4"),
+            (FIXED, PUBKEY, "regtest"),
+            (FIXED, "", "testnet4"),
+            (FIXED, "03ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "testnet4"),
+            ("tb1qy3kg8kpqqmew9sxqytndtlm5qxavsj6rl4dw4klf0jg6395mlv5q726x40", PUBKEY, "testnet4"),
+            ("", PUBKEY, "testnet4"),
+        ] {
+            let mut bad = Config::load(&dir);
+            bad.bitcoin_cli = cfg.bitcoin_cli.clone();
+            bad.bitcoin_args.clear();
+            bad.payout_address = address.into();
+            bad.btc_pubkey_hex = key.into();
+            bad.network = network.into();
+            assert!(front_payout(&bad, 54654).is_err());
+        }
+        std::fs::write(hygiene::registry_path(&dir), "{broken").unwrap();
+        assert!(front_payout(&cfg, 54654).is_err());
+        std::fs::remove_file(hygiene::registry_path(&dir)).unwrap();
+        hygiene::record_operator_address(&dir, hygiene::AddressRole::Deposit, FIXED, "deposit").unwrap();
+        assert!(front_payout(&cfg, 54654).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(), calls);
+
+        // First use records the address; the same validated address works thereafter.
+        std::fs::remove_file(hygiene::registry_path(&dir)).unwrap();
+        front_payout(&cfg, 54654).unwrap();
+        front_payout(&cfg, 54654).unwrap();
+        let reg = hygiene::SingleUseAddressRegistry::load_or_new(&hygiene::registry_path(&dir)).unwrap();
+        assert_eq!(reg.used.len(), 1);
+        assert!(reg.is_used(FIXED));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
