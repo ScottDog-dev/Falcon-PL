@@ -59,6 +59,10 @@ struct InboundSink {
     large_out: Arc<LargeGate>,
     /// 2.11.26: a non-seat session (joiner / observer), set at Hello.
     observer: Arc<std::sync::atomic::AtomicBool>,
+    sess: u64,
+    /// Bytes in this session's dedicated catch-up reply lane, including the
+    /// line currently being written. Independent of the gossip/fan queue.
+    catch_used: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl InboundSink {
@@ -5692,6 +5696,70 @@ impl Drop for SockCount {
 /// Inbound-session catch-up reply lane depth (matches the outbound session).
 const INBOUND_CATCHUP_REPLY_CAP: usize = 512;
 
+/// Pause validator catch-up only when its own reply lane is backed up.
+/// Set FPL_INBOUND_CATCHUP_PAUSE_KIB before starting the node.
+/// Invalid, zero or out-of-range values use the default.
+const INBOUND_CATCHUP_PAUSE_KIB_DEFAULT: usize = 4 * 1024;
+
+fn parse_inbound_catchup_pause(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| (256..=16 * 1024).contains(v))
+        .unwrap_or(INBOUND_CATCHUP_PAUSE_KIB_DEFAULT)
+        * 1024
+}
+
+fn inbound_catchup_pause_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let value = std::env::var("FPL_INBOUND_CATCHUP_PAUSE_KIB").ok();
+        parse_inbound_catchup_pause(value.as_deref())
+    })
+}
+
+fn inbound_catchup_busy(sinks: &[InboundSink], asker: &str, sess: u64, observer: bool, limit: usize) -> bool {
+    !observer
+        && sinks.iter().any(|s| {
+            s.id == asker
+                && (sess == 0 || s.sess == sess)
+                && !s.close.load(std::sync::atomic::Ordering::Relaxed)
+                && s.catch_used.load(std::sync::atomic::Ordering::Relaxed) > limit
+        })
+}
+
+/// Count before enqueueing so the writer cannot dequeue the data first.
+fn inbound_catchup_send(
+    tx: &mpsc::Sender<String>,
+    used: &std::sync::atomic::AtomicUsize,
+    line: String,
+    pieces: Option<Vec<String>>,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let send = |l: String| {
+        let n = l.len();
+        used.fetch_add(n, Relaxed);
+        if tx.try_send(l).is_ok() {
+            true
+        } else {
+            recved(used, n);
+            false
+        }
+    };
+    // The old path falls back to one unsplit line if all pieces do not fit.
+    if let Some(ps) = pieces {
+        if tx.capacity() >= ps.len() {
+            for l in ps {
+                if !send(l) {
+                    warn!("piece reply stream cut short");
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    send(line)
+}
+
 /// 2.11.24: inbound-session lane for snapshot chunk replies only.
 const INBOUND_SNAP_CHUNK_CAP: usize = 64;
 
@@ -5855,6 +5923,8 @@ async fn handle_inbound(
     // "inbound reply dropped"/s), so a restarted seat that dials the hub
     // never got a ledger back and stalled until a second restart.
     let (catch_reply_tx, mut catch_reply_rx) = mpsc::channel::<String>(INBOUND_CATCHUP_REPLY_CAP);
+    let catch_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let catch_used_w = catch_used.clone();
     let (snap_reply_tx, mut snap_reply_rx) = mpsc::channel::<SnapLine>(INBOUND_SNAP_CHUNK_CAP);
     // 2.11.25: this session's number for the snapshot governor.
     let sess_id = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5925,10 +5995,12 @@ async fn handle_inbound(
                             }
                         }
                         Some(line) => {
+                            let line_bytes = line.len();
                             if pace_line_then(&obs_budget, &observer_w, line.as_bytes()).await && emit_or_shed(&mut writer, probe, line.as_bytes(), &remote_w, "inbound", lean_w.load(std::sync::atomic::Ordering::Relaxed)).await.is_err() {
                                 shed_w.store(true, std::sync::atomic::Ordering::Relaxed);
                                 break;
                             }
+                            recved(&catch_used_w, line_bytes);
                         }
                         None => break,
                     }
@@ -6095,6 +6167,8 @@ async fn handle_inbound(
                     close: close_me.clone(),
                     large_out: large_out.clone(),
                     observer: observer.clone(),
+                    sess: sess_id,
+                    catch_used: catch_used.clone(),
                 });
                 inbound_registered = true;
             }
@@ -6125,11 +6199,11 @@ async fn handle_inbound(
                     debug!("inbound snapshot chunk dropped (chunk lane full)");
                 }
             } else if is_catchup_reply(&r) {
-                if !reply_send_pieced(&catch_reply_tx, out, pieces) {
+                if !inbound_catchup_send(&catch_reply_tx, &catch_used, out, pieces) {
                     if matches!(r, WireMsg::LedgersBatch { .. }) {
                         shared.snap_gov.lock().forget_ledgers(&seen_id);
                     }
-                    warn!("inbound catch-up reply dropped (catch-up lane full)");
+                    warn!("inbound catch-up reply dropped (catch-up lane full) peer={}", if seen_id.is_empty() { remote.as_str() } else { seen_id.as_str() });
                 } else if let WireMsg::LedgersBatch { from_height, .. } = &r {
                     // 2.11.26: marker after the batch; the writer notes the
                     // write (never sent). No room: the queued-cap fallback.
@@ -6145,7 +6219,7 @@ async fn handle_inbound(
                 continue;
             } else if pieces.is_some() {
                 if !reply_send_pieced(&reply_tx, out, pieces) {
-                    warn!("inbound pieced reply dropped");
+                    warn!("inbound pieced reply dropped peer={}", if seen_id.is_empty() { remote.as_str() } else { seen_id.as_str() });
                 }
             } else {
                 enqueue(&reply_tx, out);
@@ -6981,6 +7055,24 @@ fn process_msg(
             max_count,
         } => {
             // Directed reply only — never mesh-fan catch-up history.
+            // Check before reading history so refused requests do not take
+            // the node lock twice or load and discard a whole batch.
+            let requester = wire_requester(shared);
+            let requester_observer = !requester.is_empty()
+                && !shared.node.lock().validators.contains_key(&requester);
+            if inbound_catchup_busy(
+                &shared.inbound.lock(),
+                &requester,
+                wire_session(),
+                requester_observer,
+                inbound_catchup_pause_bytes(),
+            ) {
+                warn!(
+                    "pause LedgersBatch to {requester}: inbound catch-up queue high ({} KiB limit)",
+                    inbound_catchup_pause_bytes() / 1024
+                );
+                return None;
+            }
             let n = shared.node.lock();
             let batch = n.ledgers_from(from_height, max_count as usize);
             let nserve = batch.len();
@@ -6990,22 +7082,6 @@ fn process_msg(
             if nserve > 0 {
                 let asker = wire_requester(shared);
                 let observer = !asker.is_empty() && !shared.node.lock().validators.contains_key(&asker);
-                // 2.11.25: an observer's replies have their own catch-up lane,
-                // drained before its (paced) gossip queue, so a high gossip
-                // queue does not delay them. On a paced observer that queue
-                // sits above 256 KiB most of the time: v1 refused 40 batches
-                // to a fresh live joiner in 25 min (3 Dec, "pause LedgersBatch
-                // to obs-beartec-brai-38010a"), each refusal a 10 s strike on
-                // the only peer holding its heights. Seats keep the pause.
-                let busy = !observer
-                    && shared.inbound.lock().iter().any(|s| {
-                        s.id == asker
-                            && s.tx.used.load(std::sync::atomic::Ordering::Relaxed) > PIPE_PAUSE_BYTES
-                    });
-                if busy {
-                    warn!("pause LedgersBatch to {asker}: inbound queue high");
-                    return None;
-                }
                 if !shared.snap_gov.lock().allow_ledgers_for(&asker, from_height, observer, unix_ms()) {
                     debug!(target: "catchup_serve", "NeedLedgers from={asker} from_height={from_height}: batch still in flight, repeat dropped");
                     return None;
@@ -9008,6 +9084,8 @@ mod inbound_ack_tests {
             close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_out: Arc::new(LargeGate::new()),
             observer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sess: 0,
+            catch_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         *sh.ledger_slow.lock() = fd_pl::catchup_slow::LedgerSlowList::default();
         sh.fan_catchup(&fanout, &pull);
@@ -9038,6 +9116,8 @@ mod inbound_ack_tests {
                 close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 large_out: Arc::new(LargeGate::new()),
                 observer: Arc::new(std::sync::atomic::AtomicBool::new(observer)),
+                sess: 0,
+                catch_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             };
             (sink, rx)
         };
@@ -9169,6 +9249,8 @@ mod inbound_ack_tests {
             close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_out: Arc::new(LargeGate::new()),
             observer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sess: 0,
+            catch_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let (p3, mut rx3) = snap_lane("v3", 64);
         let fanout = Arc::new(vec![p3]);
@@ -9211,6 +9293,8 @@ mod inbound_ack_tests {
             close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             large_out: Arc::new(LargeGate::new()),
             observer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sess: 0,
+            catch_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let (p1, mut rx1) = snap_lane("v1", 64);
         let fanout = Arc::new(vec![p1]);
@@ -9324,6 +9408,100 @@ mod inbound_ack_tests {
         let (tx, mut rx) = mpsc::channel::<String>(2);
         assert!(reply_send_pieced(&tx, line.clone(), sh.pieces_for("new", &line)));
         assert_eq!(rx.try_recv().unwrap(), line);
+    }
+
+    #[test]
+    fn validator_catchup_uses_its_own_reply_lane() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let mut net = fd_pl::Network::bootstrap(
+            &["v1", "v2", "v3"],
+            1000,
+            &[("alice".to_string(), 1_000_000), ("bob".to_string(), 1_000_000)],
+            ChainConfig::default(),
+        );
+        net.payment("alice", "bob", 1, 1).unwrap();
+        net.seal_next_height().unwrap();
+        let node = net.nodes.remove("v1").unwrap();
+        let ledgers = node
+            .chain
+            .iter()
+            .find(|l| !node.ledgers_from(l.height, 1).is_empty())
+            .expect("sealed ledger available");
+        let height = ledgers.height;
+        let sh = test_shared("v1");
+        *sh.node.lock() = node;
+        sh.node.lock().register_validator("nodesafe", 1000);
+        let (tx, _rx) = byte_tx(64, WIRE_QUEUE_BYTES);
+        // The old 256 KiB check refused this validator because unrelated
+        // gossip was waiting on the lowest-priority lane.
+        tx.used.store(7 * 1024 * 1024, Relaxed);
+        let caught = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+        sh.inbound.lock().push(InboundSink {
+            id: "nodesafe".into(),
+            tx,
+            close: closed.clone(),
+            large_out: Arc::new(LargeGate::new()),
+            observer: Arc::new(AtomicBool::new(false)),
+            sess: 7,
+            catch_used: caught.clone(),
+        });
+        let ask = |peer: &str, sess: u64| {
+            dispatch_wire_from_sess(
+                &sh,
+                WireMsg::NeedLedgers { from_height: height, max_count: 1 },
+                None,
+                true,
+                false,
+                peer,
+                sess,
+            )
+            .iter()
+            .any(|r| matches!(r, WireMsg::LedgersBatch { ledgers, .. } if !ledgers.is_empty()))
+        };
+        assert!(ask("nodesafe", 7), "gossip backlog must not starve a validator");
+        caught.store(inbound_catchup_pause_bytes(), Relaxed);
+        assert!(ask("nodesafe", 7), "the threshold itself is allowed");
+        caught.store(inbound_catchup_pause_bytes() + 1, Relaxed);
+        assert!(!ask("nodesafe", 7), "a backed-up catch-up lane still pauses");
+        assert!(ask("nodesafe", 8), "another session must not block this one");
+        closed.store(true, Relaxed);
+        assert!(ask("nodesafe", 7), "closed sessions are ignored");
+        closed.store(false, Relaxed);
+        caught.store(0, Relaxed);
+        assert!(ask("nodesafe", 7), "serving resumes after the lane drains");
+    }
+
+    #[test]
+    fn inbound_catchup_accounting_and_configuration() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let used = AtomicUsize::new(0);
+        let (tx, mut rx) = mpsc::channel::<String>(2);
+        assert!(inbound_catchup_send(
+            &tx, &used, "abcdefgh".into(), Some(vec!["abc".into(), "def".into()])
+        ));
+        assert_eq!(used.load(Relaxed), 6);
+        assert!(!inbound_catchup_send(&tx, &used, "full".into(), None));
+        assert_eq!(used.load(Relaxed), 6, "failed sends are not counted");
+        for _ in 0..2 {
+            let line = rx.try_recv().unwrap();
+            recved(&used, line.len());
+        }
+        assert_eq!(used.load(Relaxed), 0);
+        assert!(inbound_catchup_send(
+            &tx,
+            &used,
+            "legacy".into(),
+            Some(vec!["a".into(), "b".into(), "c".into()])
+        ));
+        assert_eq!(rx.try_recv().unwrap(), "legacy");
+        assert_eq!(used.load(Relaxed), 6);
+
+        assert_eq!(parse_inbound_catchup_pause(None), 4 * 1024 * 1024);
+        assert_eq!(parse_inbound_catchup_pause(Some(" 2048 ")), 2048 * 1024);
+        for bad in ["", "bad", "0", "255", "16385", "999999999999999999999"] {
+            assert_eq!(parse_inbound_catchup_pause(Some(bad)), 4 * 1024 * 1024);
+        }
     }
 
     #[test]
