@@ -1445,6 +1445,14 @@ pub enum TxBody {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cosign: bool,
     },
+    /// BRIDGE (any-amount): active operator binds a salted N-of-N vault
+    /// deposit txid + salt + depositor account before `Btc4PegIn`.
+    OperatorVaultDepositBind {
+        deposit_txid: String,
+        depositor_account: String,
+        script_pubkey_hex: String,
+        salt_hex: String,
+    },
     Btc4PegIn {
         raw_tx_hex: String,
         btc_height: u64,
@@ -9233,9 +9241,11 @@ impl Node {
         {
             return Err("OperatorRotateKeys before the BTC PQ activation height".into());
         }
-        // Older nodes cannot decode OperatorClaimPlan: never admit or relay before BTC any-amount height.
-        if matches!(tx.body, TxBody::OperatorClaimPlan { .. })
-            && !self.btc_any_amount_at(self.tip_height.saturating_add(1))
+        // Older nodes cannot decode OperatorClaimPlan / OperatorVaultDepositBind before BTC any-amount height.
+        if matches!(
+            tx.body,
+            TxBody::OperatorClaimPlan { .. } | TxBody::OperatorVaultDepositBind { .. }
+        ) && !self.btc_any_amount_at(self.tip_height.saturating_add(1))
         {
             return Err("OperatorClaimPlan before the BTC any-amount activation height".into());
         }
@@ -14331,6 +14341,7 @@ impl Node {
             | TxBody::OperatorRotateKeys { .. }
             | TxBody::OperatorGraphBind { .. }
             | TxBody::OperatorClaimPlan { .. }
+            | TxBody::OperatorVaultDepositBind { .. }
             | TxBody::OperatorSlash { .. }
             | TxBody::Btc4PegIn { .. } => self.apply_operator_tx(tx)?,
             TxBody::BtcPoolMove { raw_tx } => {

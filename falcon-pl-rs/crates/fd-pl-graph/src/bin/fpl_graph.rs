@@ -80,8 +80,20 @@ fn rand32() -> [u8; 32] { use fd_pl_graph::bitcoin::secp256k1::rand::RngCore; le
 fn sha(b: &[u8]) -> [u8; 32] { use sha2::Digest; sha2::Sha256::digest(b).into() }
 
 fn main() {
-    let cmd = std::env::args().nth(1).unwrap_or_default();
-    if cmd != "regtest-acceptance" { eprintln!("usage: fpl-graph regtest-acceptance"); std::process::exit(2); }
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    if cmd == "vault-address" {
+        cmd_vault_address(&args[2..]);
+        return;
+    }
+    if cmd == "regtest-any-amount" {
+        cmd_regtest_any_amount();
+        return;
+    }
+    if cmd != "regtest-acceptance" {
+        eprintln!("usage: fpl-graph <regtest-acceptance|regtest-any-amount|vault-address>");
+        std::process::exit(2);
+    }
     let op_addr = Address::from_str(&cli(&["-rpcwallet=miner", "getnewaddress", "op", "bech32m"]).unwrap()).unwrap().assume_checked();
     let ch_addr = Address::from_str(&cli(&["-rpcwallet=miner", "getnewaddress", "ch", "bech32m"]).unwrap()).unwrap().assume_checked();
     let mut results = vec![];
@@ -191,4 +203,150 @@ fn main() {
 
     println!("\nACCEPTANCE (regtest):");
     for r in &results { println!("  {r}"); }
+}
+
+fn cmd_vault_address(args: &[String]) {
+    let mut keys_csv = String::new();
+    let mut salt_hex = String::new();
+    let mut net_str = "testnet4".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--keys" if i + 1 < args.len() => { keys_csv = args[i + 1].clone(); i += 2; }
+            "--salt" if i + 1 < args.len() => { salt_hex = args[i + 1].clone(); i += 2; }
+            "--network" if i + 1 < args.len() => { net_str = args[i + 1].clone(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    let mut keys: Vec<fd_pl_graph::bitcoin::secp256k1::XOnlyPublicKey> = keys_csv
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| {
+            let b = hex::decode(h.trim()).expect("bad xonly hex");
+            fd_pl_graph::bitcoin::secp256k1::XOnlyPublicKey::from_slice(&b).expect("invalid xonly pubkey")
+        })
+        .collect();
+    keys.sort_by_key(|k| k.serialize());
+    let salt_b = hex::decode(salt_hex.trim()).expect("bad salt hex");
+    let salt: [u8; 32] = salt_b.try_into().expect("salt must be 32 bytes");
+    let network = match net_str.as_str() {
+        "mainnet" | "bitcoin" => Network::Bitcoin,
+        "regtest" => Network::Regtest,
+        "signet" => Network::Signet,
+        _ => Network::Testnet4,
+    };
+    let tap = fd_pl_graph::any_amount::salted_deposit_output(&keys, &salt).expect("salted_deposit_output");
+    let out = serde_json::json!({
+        "address": tap.address(network).to_string(),
+        "script_pubkey_hex": hex::encode(tap.spk().as_bytes()),
+        "salt_hex": hex::encode(salt),
+        "keys": keys.iter().map(|k| hex::encode(k.serialize())).collect::<Vec<_>>(),
+    });
+    println!("{}", serde_json::to_string(&out).unwrap());
+}
+
+fn cmd_regtest_any_amount() {
+    use fd_pl_graph::any_amount::*;
+    use fd_pl_graph::bitcoin::key::Keypair;
+    use fd_pl_graph::bitcoin::secp256k1::SecretKey;
+
+    let s = secp();
+    let sks: Vec<SecretKey> = [0x11u8, 0x22, 0x33]
+        .iter()
+        .map(|b| SecretKey::from_slice(&[*b; 32]).unwrap())
+        .collect();
+    let mut keys: Vec<_> = sks
+        .iter()
+        .map(|sk| Keypair::from_secret_key(&s, sk).x_only_public_key().0)
+        .collect();
+    keys.sort_by_key(|k| k.serialize());
+    let op_addr = Address::from_str(&cli(&["-rpcwallet=miner", "getnewaddress", "op", "bech32m"]).unwrap()).unwrap().assume_checked();
+    let user_addr = Address::from_str(&cli(&["-rpcwallet=miner", "getnewaddress", "user", "bech32"]).unwrap()).unwrap().assume_checked();
+    let ch_addr = Address::from_str(&cli(&["-rpcwallet=miner", "getnewaddress", "ch", "bech32m"]).unwrap()).unwrap().assume_checked();
+
+    let s0 = rand32();
+    let s1 = rand32();
+    let p = GraphParams {
+        keys: keys.clone(),
+        payout_csv: 6,
+        equiv_pk0: sha(&s0),
+        equiv_pk1: sha(&s1),
+        fee_sats: 1000,
+        truc: false,
+    };
+
+    // 1. Odd deposit X = 7,350,000 sats (0.07350000 BTC) to salted 3-of-3 Taproot vault address.
+    let salt_x = rand32();
+    let dep_x_tap = salted_deposit_output(&keys, &salt_x).unwrap();
+    let dep_x_addr = dep_x_tap.address(Network::Regtest);
+    let dep_x_out = fund(&dep_x_addr, 7_350_000);
+    println!("[1.deposit_X] addr={} outpoint={}:{} sats=7350000", dep_x_addr, dep_x_out.txid, dep_x_out.vout);
+
+    // 2. Odd withdraw Y = 3,120,000 sats (0.03120000 BTC): exact PEG_OUT + Claim+Change mined on regtest.
+    let ux = VaultUtxo { outpoint: dep_x_out, amount_sats: 7_350_000, salt: salt_x };
+    let sel_y = select_deposits(&[ux], 3_120_000, default_claim_fee_sats, BTC4_MIN_CHANGE_SATS).unwrap();
+    let gy = build_any_amount_graph(&p, "regtest-note-Y", 3_120_000, &sel_y, op_addr.script_pubkey()).unwrap();
+    let resps_y: Vec<_> = sks.iter().map(|sk| sign_any_amount_graph(&gy, sk).unwrap()).collect();
+
+    // 2-of-3 partial sigs must fail assembly.
+    assert!(assemble_signed_graph(&gy, &resps_y[..2]).is_err(), "2-of-3 must fail");
+
+    let (claim_y, payout_y) = assemble_signed_graph(&gy, &resps_y).unwrap();
+    let pegout_y_txid = cli(&["-rpcwallet=miner", "sendtoaddress", &user_addr.to_string(), "0.03120000"]).unwrap();
+    let claim_y_txid = send(&claim_y).expect("regtest broadcast Claim+Change Y");
+    mine(1);
+    println!("[2.withdraw_Y] pegout_txid={} claim_txid={} claim_sats={} change_outpoint={}:{} change_sats={}",
+        pegout_y_txid, claim_y_txid, gy.claim_value_sats, claim_y_txid, gy.change_vout.unwrap(), gy.change_sats);
+
+    // Verify CSV Payout refused before 6 blocks, accepted after 6 blocks.
+    let early = send(&payout_y);
+    assert!(early.is_err() && early.unwrap_err().contains("non-BIP68-final"), "CSV must hold");
+    mine(6);
+    let payout_y_txid = send(&payout_y).expect("regtest broadcast Payout Y after CSV");
+    mine(1);
+    println!("[2.payout_Y] payout_txid={} confirmed after CSV=6", payout_y_txid);
+
+    // 3. Withdraw odd Z = 1,577,700 sats (0.01577700 BTC) DIRECTLY from the real Change UTXO of Y!
+    let change_utxo = VaultUtxo {
+        outpoint: OutPoint { txid: claim_y.compute_txid(), vout: gy.change_vout.unwrap() },
+        amount_sats: gy.change_sats,
+        salt: gy.change_salt.unwrap(),
+    };
+    let sel_z = select_deposits(&[change_utxo], 1_577_700, default_claim_fee_sats, BTC4_MIN_CHANGE_SATS).unwrap();
+    let gz = build_any_amount_graph(&p, "regtest-note-Z", 1_577_700, &sel_z, op_addr.script_pubkey()).unwrap();
+    let resps_z: Vec<_> = sks.iter().map(|sk| sign_any_amount_graph(&gz, sk).unwrap()).collect();
+    let (claim_z, _payout_z) = assemble_signed_graph(&gz, &resps_z).unwrap();
+    let pegout_z_txid = cli(&["-rpcwallet=miner", "sendtoaddress", &user_addr.to_string(), "0.01577700"]).unwrap();
+    let claim_z_txid = send(&claim_z).expect("regtest broadcast Claim+Change Z from change UTXO");
+    mine(1);
+    println!("[3.withdraw_Z_from_change] pegout_txid={} claim_txid={} spent_change={}:{} new_change_sats={}",
+        pegout_z_txid, claim_z_txid, claim_y_txid, gy.change_vout.unwrap(), gz.change_sats);
+
+    // 4. Multi-input withdrawal: two odd deposits (3,000,000 + 3,500,000) -> withdraw 5,100,000 + Change!
+    let salt_m1 = rand32();
+    let salt_m2 = rand32();
+    let out_m1 = fund(&salted_deposit_output(&keys, &salt_m1).unwrap().address(Network::Regtest), 3_000_000);
+    let out_m2 = fund(&salted_deposit_output(&keys, &salt_m2).unwrap().address(Network::Regtest), 3_500_000);
+    let um = vec![
+        VaultUtxo { outpoint: out_m1, amount_sats: 3_000_000, salt: salt_m1 },
+        VaultUtxo { outpoint: out_m2, amount_sats: 3_500_000, salt: salt_m2 },
+    ];
+    let sel_m = select_deposits(&um, 5_100_000, default_claim_fee_sats, BTC4_MIN_CHANGE_SATS).unwrap();
+    assert_eq!(sel_m.inputs.len(), 2);
+    let gm = build_any_amount_graph(&p, "regtest-note-MULTI", 5_100_000, &sel_m, op_addr.script_pubkey()).unwrap();
+    let resps_m: Vec<_> = sks.iter().map(|sk| sign_any_amount_graph(&gm, sk).unwrap()).collect();
+    let (claim_m, payout_m) = assemble_signed_graph(&gm, &resps_m).unwrap();
+    let claim_m_txid = send(&claim_m).expect("regtest broadcast multi-input Claim+Change");
+    mine(1);
+    println!("[4.multi_input] inputs=2 claim_txid={} claim_sats={} change_sats={}",
+        claim_m_txid, gm.claim_value_sats, gm.change_sats);
+
+    // 5. Disprove path on real regtest: challenger spends claim_m:0 via equivocation leaf, invalidating Payout!
+    let disp = disprove_tx(&p, &claim_m, ch_addr.script_pubkey(), &s0, &s1).unwrap();
+    let disp_txid = send(&disp).expect("regtest broadcast Disprove");
+    mine(6);
+    assert!(send(&payout_m).is_err(), "payout must fail once disproved on regtest");
+    println!("[5.disprove] disprove_txid={} confirmed; operator payout rejected", disp_txid);
+
+    println!("REGTEST_ANY_AMOUNT_ALL_PASS");
 }

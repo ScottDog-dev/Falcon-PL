@@ -179,6 +179,34 @@ impl Node {
                     h,
                 )?;
             }
+            TxBody::OperatorVaultDepositBind {
+                deposit_txid,
+                depositor_account,
+                script_pubkey_hex,
+                salt_hex,
+            } => {
+                if !self.btc_any_amount_at(h) {
+                    return Err("OperatorVaultDepositBind before the BTC any-amount activation height".into());
+                }
+                if !self.state.accounts.contains_key(depositor_account.trim()) {
+                    return Err("vault deposit bind: depositor_account is not a Falcon account".into());
+                }
+                let rail = self
+                    .bridge
+                    .rails
+                    .get_mut(crate::bridge::RAIL_BTC4)
+                    .ok_or_else(|| "vault deposit bind: BTC4 rail not configured".to_string())?;
+                crate::btc_any_amount::apply_vault_deposit_bind(
+                    rail,
+                    &self.bridge.operators,
+                    &tx.account,
+                    deposit_txid,
+                    depositor_account,
+                    script_pubkey_hex,
+                    salt_hex,
+                    h,
+                )?;
+            }
             TxBody::Btc4PegIn { raw_tx_hex, btc_height, merkle_path, merkle_index } => {
                 self.btc4_peg_in(raw_tx_hex, *btc_height, merkle_path, *merkle_index)?;
             }
@@ -404,41 +432,81 @@ impl Node {
         if active_accounts.is_empty() {
             return Err("btc4 peg-in: no active operators".into());
         }
-        let mut depositor: Option<String> = None;
-        let mut has_graph = false;
+        let any_amount_active = self.btc_any_amount_at(h);
         let epoch = self.current_epoch();
-        for acct in &active_accounts {
-            // Graphs bound under the operator's previous key still count while that
-            // key is inside the rotation grace window.
-            let keys = self.bridge.operators.btc_keys_accepted_at(acct, epoch);
-            let b = keys
-                .iter()
-                .find_map(|x| self.bridge.operators.graph_binding(&txid, x))
-                .ok_or("btc4 peg-in: not every active operator bound a graph for this deposit")?;
-            has_graph |= !b.cosign;
-            if b.depositor_account.is_empty() {
-                return Err("btc4 peg-in: binding names no depositor account".into());
-            }
-            match &depositor {
-                None => depositor = Some(b.depositor_account.clone()),
-                Some(d) if d != &b.depositor_account => {
-                    return Err("btc4 peg-in: operators bound different depositor accounts".into())
-                }
-                _ => {}
-            }
-        }
-        if !has_graph {
-            return Err("btc4 peg-in: only co-signer bindings, no operator graph".into());
-        }
-        let to = depositor.expect("non-empty active set");
         let amount = ptx
             .outputs
             .first()
             .map(|o| o.0)
             .filter(|v| *v > 0)
             .ok_or("btc4 peg-in: confirm tx has no deposit output")?;
+        let out0_spk_hex = hex::encode(&ptx.outputs[0].1);
+
+        // Post-activation: accept either a salted N-of-N OperatorVaultDepositBind quorum
+        // (ceremony-free) OR the legacy OperatorGraphBind quorum (backward compatible).
+        let (to, vault_salt_hex) = if any_amount_active {
+            if let Some(vb) = rail.vault_deposit_binds.get(&txid) {
+                if active_accounts.iter().all(|a| vb.signers.contains(a)) {
+                    if !vb.script_pubkey_hex.eq_ignore_ascii_case(&out0_spk_hex) {
+                        return Err("btc4 peg-in: output 0 scriptPubKey does not match bound vault deposit".into());
+                    }
+                    (vb.depositor_account.clone(), vb.salt_hex.clone())
+                } else {
+                    return Err("btc4 peg-in: not every active operator bound this vault deposit".into());
+                }
+            } else {
+                let mut depositor: Option<String> = None;
+                let mut has_graph = false;
+                for acct in &active_accounts {
+                    let keys = self.bridge.operators.btc_keys_accepted_at(acct, epoch);
+                    let b = keys
+                        .iter()
+                        .find_map(|x| self.bridge.operators.graph_binding(&txid, x))
+                        .ok_or("btc4 peg-in: not every active operator bound a graph for this deposit")?;
+                    has_graph |= !b.cosign;
+                    if b.depositor_account.is_empty() {
+                        return Err("btc4 peg-in: binding names no depositor account".into());
+                    }
+                    match &depositor {
+                        None => depositor = Some(b.depositor_account.clone()),
+                        Some(d) if d != &b.depositor_account => {
+                            return Err("btc4 peg-in: operators bound different depositor accounts".into())
+                        }
+                        _ => {}
+                    }
+                }
+                if !has_graph {
+                    return Err("btc4 peg-in: only co-signer bindings, no operator graph".into());
+                }
+                (depositor.expect("non-empty active set"), String::new())
+            }
+        } else {
+            let mut depositor: Option<String> = None;
+            let mut has_graph = false;
+            for acct in &active_accounts {
+                let keys = self.bridge.operators.btc_keys_accepted_at(acct, epoch);
+                let b = keys
+                    .iter()
+                    .find_map(|x| self.bridge.operators.graph_binding(&txid, x))
+                    .ok_or("btc4 peg-in: not every active operator bound a graph for this deposit")?;
+                has_graph |= !b.cosign;
+                if b.depositor_account.is_empty() {
+                    return Err("btc4 peg-in: binding names no depositor account".into());
+                }
+                match &depositor {
+                    None => depositor = Some(b.depositor_account.clone()),
+                    Some(d) if d != &b.depositor_account => {
+                        return Err("btc4 peg-in: operators bound different depositor accounts".into())
+                    }
+                    _ => {}
+                }
+            }
+            if !has_graph {
+                return Err("btc4 peg-in: only co-signer bindings, no operator graph".into());
+            }
+            (depositor.expect("non-empty active set"), String::new())
+        };
         let pq_active = self.btc_pq_attest_at(h);
-        let any_amount_active = self.btc_any_amount_at(h);
         let r = self.bridge.rail_mut(crate::bridge::RAIL_BTC4)?;
         if pq_active {
             // Output 0 is the bridge-generated custody output. Users' own wallets
@@ -452,6 +520,7 @@ impl Node {
                 &txid,
                 amount,
                 &ptx.outputs[0].1,
+                &vault_salt_hex,
                 h,
             );
         }

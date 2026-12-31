@@ -377,6 +377,10 @@ pub struct RailState {
     /// change-returning withdrawals. Empty-omitted before activation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vault_deposits: BTreeMap<String, crate::btc_any_amount::VaultDeposit>,
+    /// Any-amount BTC4 bridge: operator quorum bindings for salted N-of-N vault
+    /// deposits before `Btc4PegIn`. Empty-omitted before activation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_deposit_binds: BTreeMap<String, crate::btc_any_amount::VaultDepositBind>,
     /// Any-amount BTC4 bridge: co-signed ClaimPlans reserving vault_deposits
     /// and binding fresh N-of-N change outputs. Empty-omitted before activation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -492,6 +496,7 @@ impl RailState {
             bitvm2_pq_claim_root: String::new(),
             seen_deposit_addresses: BTreeSet::new(),
             vault_deposits: BTreeMap::new(),
+            vault_deposit_binds: BTreeMap::new(),
             claim_plans: BTreeMap::new(),
             fpl_checkpoints: BTreeMap::new(),
             user_vaults: BTreeMap::new(),
@@ -2519,6 +2524,7 @@ impl RailState {
                 &a.statement_digest_hex,
             )?;
         }
+        crate::btc_any_amount::check_claim_plan_before_attest(self, &a.note_id, &a.claim_txid_hex)?;
         self.apply_bitvm2_attest(
             &a.note_id,
             operator,
@@ -2538,7 +2544,7 @@ impl RailState {
             cl.pegout_btc_height = a.btc_height;
             cl.attest_height = applying_height;
         }
-        crate::btc_any_amount::complete_claim_plan_on_attest(self, &a.note_id, applying_height)?;
+        crate::btc_any_amount::complete_claim_plan_on_attest(self, &a.note_id, &a.claim_txid_hex, applying_height)?;
         Ok(())
     }
 

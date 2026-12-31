@@ -544,3 +544,170 @@ fn pre_activation_refuses_operator_claim_plan_and_keeps_rail_clean() {
         .unwrap_err();
     assert!(err.contains("before the BTC any-amount activation height"), "{err}");
 }
+
+#[test]
+fn e2e_ceremony_free_vault_deposit_bind_and_attest_security_checks() {
+    let mut env = Env::new(1);
+    let dest = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+
+    // Ceremony-free salted N-of-N vault deposit: 73,500 sats to a P2TR output.
+    let mut spk = vec![0x51, 0x20];
+    spk.extend_from_slice(&[0x66u8; 32]);
+    let spk_hex = hex::encode(&spk);
+    let salt_hex = "99".repeat(32);
+    let (raw_hex, dep_txid) = build_tx(&[([0x66; 32], 0)], &[(73_500, &spk)]);
+    let btc_h = env.mine_btc_tx(&dep_txid);
+
+    // 2 of 3 operators binding is not enough for Btc4PegIn.
+    for op in ["op1", "op2"] {
+        env.send(
+            op,
+            0,
+            TxBody::OperatorVaultDepositBind {
+                deposit_txid: dep_txid.clone(),
+                depositor_account: "alice".into(),
+                script_pubkey_hex: spk_hex.clone(),
+                salt_hex: salt_hex.clone(),
+            },
+        )
+        .unwrap();
+    }
+    let partial_err = env
+        .send(
+            "op1",
+            0,
+            TxBody::Btc4PegIn {
+                raw_tx_hex: raw_hex.clone(),
+                btc_height: btc_h,
+                merkle_path: vec![],
+                merkle_index: 0,
+            },
+        )
+        .unwrap_err();
+    assert!(partial_err.contains("not every active operator"), "{partial_err}");
+
+    // 3rd operator binds -> Btc4PegIn mints 73,500 sats and stores salt_hex on ledger!
+    env.send(
+        "op3",
+        0,
+        TxBody::OperatorVaultDepositBind {
+            deposit_txid: dep_txid.clone(),
+            depositor_account: "alice".into(),
+            script_pubkey_hex: spk_hex.clone(),
+            salt_hex: salt_hex.clone(),
+        },
+    )
+    .unwrap();
+    env.send(
+        "op1",
+        0,
+        TxBody::Btc4PegIn {
+            raw_tx_hex: raw_hex,
+            btc_height: btc_h,
+            merkle_path: vec![],
+            merkle_index: 0,
+        },
+    )
+    .unwrap();
+    let dep_op = format!("{dep_txid}:0");
+    {
+        let r = env.node.bridge.rail(RAIL_BTC4).unwrap();
+        let vd = r.vault_deposits.get(&dep_op).unwrap();
+        assert_eq!(vd.amount_sats, 73_500);
+        assert_eq!(vd.salt_hex, salt_hex);
+    }
+
+    // Withdraw 31,200 sats; propose ClaimPlan (NOT yet cosigned by op2/op3).
+    let note = env.node.btc4_withdraw("alice", 31_200, dest).unwrap();
+    let claim_txid = "cc".repeat(32);
+    let payout_txid = "dd".repeat(32);
+    let chg_spk = format!("5120{}", "77".repeat(32));
+    env.send(
+        "op1",
+        0,
+        TxBody::OperatorClaimPlan {
+            note_id: note.clone(),
+            input_outpoints: vec![dep_op.clone()],
+            claim_txid: claim_txid.clone(),
+            payout_txid: payout_txid.clone(),
+            claim_value_sats: 31_200,
+            change_vout: 1,
+            change_amount_sats: 41_530,
+            change_spk_hex: chg_spk.clone(),
+            cosign: false,
+        },
+    )
+    .unwrap();
+
+    // Attest before all operators cosign ClaimPlan MUST fail!
+    let dest_h160 = bitvm::dest_h160_from_address(dest).unwrap();
+    let mut p2wpkh = vec![0x00, 0x14];
+    p2wpkh.extend_from_slice(&dest_h160);
+    let (po_raw, po_txid) = build_tx(&[([0x88; 32], 0)], &[(31_200, &p2wpkh)]);
+    let po_h = env.mine_btc_tx(&po_txid);
+    let ckpt_h = env.node.tip_height;
+    let ckpt_hash = "ab".repeat(32);
+    env.node.bridge.rail_mut(RAIL_BTC4).unwrap().fpl_checkpoints.insert(ckpt_h, ckpt_hash.clone());
+    env.node.tip_height = ckpt_h + 100;
+    let rail = env.node.bridge.rail(RAIL_BTC4).unwrap();
+    let mut claim_root = [0u8; 32];
+    claim_root.copy_from_slice(&hex::decode(&rail.bitvm2_pq_claim_root).unwrap());
+    let stmt = PqWithdrawStatement {
+        note_id: note.clone(),
+        dest_h160,
+        amount: 31_200,
+        checkpoint_height: ckpt_h,
+        checkpoint_header_hash: checkpoint_header_hash(ckpt_h, &ckpt_hash),
+        pegout_txid: pegout_txid_bytes(&po_txid).unwrap(),
+        claim_root,
+        operator: "op1".into(),
+    };
+    let (proof_hex, public_hex, digest_hex) = prove_withdraw_direct_hex(&stmt, &rail.bitvm2_pq_claim_leaves).unwrap();
+    let unbound_attest = Bitvm2AttestV2 {
+        proof_system: BITVM2_PROOF_SHA256_DIRECT_V1.into(),
+        note_id: note.clone(),
+        claim_txid_hex: claim_txid.clone(),
+        checkpoint_height: ckpt_h,
+        btc_height: po_h,
+        pegout_raw_tx_hex: po_raw.clone(),
+        merkle_path: vec![],
+        merkle_index: 0,
+        dest_lock_abort_commit_hex: String::new(),
+        proof_hex: proof_hex.clone(),
+        public_hex: public_hex.clone(),
+        statement_digest_hex: digest_hex.clone(),
+    };
+    let unbound_err = env.send("op1", 0, TxBody::Bitvm2AttestV2 { attest: unbound_attest.clone() }).unwrap_err();
+    assert!(unbound_err.contains("not yet co-signed"), "{unbound_err}");
+
+    // Cosign with op2 & op3 -> now bound.
+    for op in ["op2", "op3"] {
+        env.send(
+            op,
+            0,
+            TxBody::OperatorClaimPlan {
+                note_id: note.clone(),
+                input_outpoints: vec![dep_op.clone()],
+                claim_txid: claim_txid.clone(),
+                payout_txid: payout_txid.clone(),
+                claim_value_sats: 31_200,
+                change_vout: 1,
+                change_amount_sats: 41_530,
+                change_spk_hex: chg_spk.clone(),
+                cosign: true,
+            },
+        )
+        .unwrap();
+    }
+
+    // Attest with mismatched claim_txid_hex MUST fail!
+    let mut wrong_claim = unbound_attest.clone();
+    wrong_claim.claim_txid_hex = "ee".repeat(32);
+    let mismatch_err = env.send("op1", 0, TxBody::Bitvm2AttestV2 { attest: wrong_claim }).unwrap_err();
+    assert!(mismatch_err.contains("does not match bound ClaimPlan"), "{mismatch_err}");
+
+    // Valid attest succeeds and stores deterministic change salt_hex on ledger!
+    env.send("op1", 0, TxBody::Bitvm2AttestV2 { attest: unbound_attest }).unwrap();
+    let chg_dep = env.node.bridge.rail(RAIL_BTC4).unwrap().vault_deposits.get(&format!("{claim_txid}:1")).unwrap();
+    assert_eq!(chg_dep.salt_hex, crate::btc_any_amount::change_salt_hex_for_claim(&note, &[dep_op]));
+}

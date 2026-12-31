@@ -63,3 +63,23 @@ Height-gated behind `TESTNET_2300_BTC_ANY_AMOUNT_FROM_HEIGHT` (env override `FPL
 2. Arm `TESTNET_2300_BTC_ANY_AMOUNT_FROM_HEIGHT` in a version-bump release PR (2.11.33) once Scott approves.
 3. Upgrade validator seats before activation height; upgrade the 3 operator kits (`fpl-operatord`).
 4. Run live Testnet4 round-trip test through the wallet: deposit odd amount X -> withdraw odd amount Y < X -> verify exact payout + bound change deposit -> withdraw Z from change deposit.
+
+
+## Key Custody & Threat Model
+
+On-demand N-of-N signing for arbitrary-amount withdrawals changes the key-custody model compared to the legacy fixed-size BitVM2 ceremony:
+
+- **Trade-off (blunt):** Legacy fixed-size BitVM2 graphs were pre-signed during each deposit ceremony and the per-ceremony MuSig2 nonces/ephemeral keys could be discarded afterward. Any-amount withdrawals require signing a fresh `Claim + Change` transaction *at withdrawal time* once the user picks an arbitrary amount `Y`. Therefore, each of the 3 active operators retains a **long-lived secp256k1 signing key** (`btc_xonly_hex` registered on-ledger in `bridge_operators`).
+- **What an attacker needs to steal vault funds:** Compromise of **all 3** operator hosts simultaneously (`falcon1`, `falcon2`, and `beartec-brain`). Compromising 1 or 2 operators cannot spend any salted N-of-N vault UTXO (3-of-3 Tapscript `OP_CHECKSIGADD` requires every active operator's signature) and cannot forge a `Claim` without all 3 keys.
+- **Storage & permissions:**
+  - Each operator's long-lived key lives on disk at `/opt/fpl-operator/btc.key` (or the path configured via `FPL_OPERATOR_BTC_KEY` / `--btc-key`), owned by `root:root` with mode **`0600`**.
+  - `fpl-operatord`'s `read_secret()` explicitly checks `mode & 0o077 != 0` on Unix and refuses to start if group/world permissions are open.
+  - Private key material is never printed, returned in HTTP responses, or written to logs.
+- **Overclaim / theft defense even under single-operator misbehavior:**
+  - Every peer verifies `claim_value_sats <= claim.amount` on the ledger before co-signing `POST /any-amount/sign`.
+  - The `Claim` output is locked by a CSV timelock (`OP_CSV`) + `Disprove` equivocation leaf so any watcher can slash and burn an invalid claim before `Payout` matures.
+- **Key Rotation Plan:**
+  1. Generate a new secp256k1 keypair on the rotating operator host (`0600`, `root:root`).
+  2. Submit `OperatorRotateKeys` on-ledger to update the operator's `btc_xonly_hex`.
+  3. New deposits automatically derive salted N-of-N addresses using the rotated active operator set.
+  4. Sweep remaining `Free` vault UTXOs bound under the old key set into fresh salted outputs under the new key set via an operator-signed consolidation transaction (all 3 old keys sign once, then old key is securely shredded).

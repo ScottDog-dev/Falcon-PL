@@ -2,14 +2,15 @@
 //! Any-amount BTC4 bridge consensus state & rules (height-gated by
 //! `params_v2::btc_any_amount_from_height`).
 //!
-//! Pre-activation: `RailState::vault_deposits` and `RailState::claim_plans`
-//! remain empty (and omitted from serialization), so the state root is
-//! byte-identical to v2.11.32 until the activation height is reached.
+//! Pre-activation: `RailState::vault_deposits`, `RailState::vault_deposit_binds`,
+//! and `RailState::claim_plans` remain empty (and omitted from serialization),
+//! so the state root is byte-identical to v2.11.32 until activation.
 
 use crate::bitvm2_exit::Bitvm2Status;
 use crate::bridge::RailState;
 use crate::operator_registry::{bitvm_burn_spk, OperatorRegistry, OperatorStatus};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// Minimum withdrawal amount on BTC4 once any-amount is active (0.0001 BTC).
@@ -49,9 +50,24 @@ pub struct VaultDeposit {
     pub outpoint: String,
     pub amount_sats: u64,
     pub script_pubkey_hex: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub salt_hex: String,
     pub kind: VaultDepositKind,
     pub created_height: u64,
     pub status: VaultDepositStatus,
+}
+
+/// Operator attestation binding a salted N-of-N vault deposit txid to a
+/// depositor account and salt before `Btc4PegIn` mints it (no legacy BitVM2
+/// ceremony required).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultDepositBind {
+    pub deposit_txid: String,
+    pub depositor_account: String,
+    pub script_pubkey_hex: String,
+    pub salt_hex: String,
+    pub bound_height: u64,
+    pub signers: BTreeSet<String>,
 }
 
 /// Co-signed claim plan binding 1..k vault deposits to an open withdrawal claim
@@ -72,6 +88,8 @@ pub struct ClaimPlan {
     pub created_height: u64,
     pub cosigners: BTreeSet<String>,
     pub bound: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completed: bool,
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -92,12 +110,91 @@ fn normalize_outpoint(s: &str) -> Result<String, String> {
     Ok(t)
 }
 
+/// Deterministic salt matching `fd_pl_graph::any_amount::change_salt_for_claim`.
+pub fn change_salt_hex_for_claim(note_id: &str, input_outpoints: &[String]) -> String {
+    let mut pre = Vec::with_capacity(64 + note_id.len() + input_outpoints.len() * 68);
+    pre.extend_from_slice(b"fpl-btc4-change-v1\0");
+    pre.extend_from_slice(note_id.as_bytes());
+    pre.push(0);
+    for op in input_outpoints {
+        pre.extend_from_slice(op.to_ascii_lowercase().as_bytes());
+        pre.push(b',');
+    }
+    hex::encode(Sha256::digest(&pre))
+}
+
+/// Active operator submits `OperatorVaultDepositBind` vouching for a salted
+/// N-of-N vault deposit txid. Once every active operator signs matching fields,
+/// `Btc4PegIn` can mint it without a legacy BitVM2 ceremony.
+pub fn apply_vault_deposit_bind(
+    rail: &mut RailState,
+    operators: &OperatorRegistry,
+    sender: &str,
+    deposit_txid: &str,
+    depositor_account: &str,
+    script_pubkey_hex: &str,
+    salt_hex: &str,
+    height: u64,
+) -> Result<(), String> {
+    let sender_rec = operators
+        .by_account(sender)
+        .ok_or_else(|| "vault deposit bind: sender is not a registered operator".to_string())?;
+    if !matches!(sender_rec.status, OperatorStatus::Active) {
+        return Err("vault deposit bind: sender operator is not active".into());
+    }
+    let txid = deposit_txid.trim().to_ascii_lowercase();
+    let salt = salt_hex.trim().to_ascii_lowercase();
+    let spk = script_pubkey_hex.trim().to_ascii_lowercase();
+    let dep_acct = depositor_account.trim().to_string();
+    if !is_hex64(&txid) {
+        return Err("vault deposit bind: deposit_txid must be 32-byte hex".into());
+    }
+    if !is_hex64(&salt) {
+        return Err("vault deposit bind: salt_hex must be 32-byte hex".into());
+    }
+    if spk.len() != 68 || !spk.starts_with("5120") || hex::decode(&spk).is_err() {
+        return Err("vault deposit bind: script_pubkey_hex must be a 34-byte P2TR script (5120...)".into());
+    }
+    if dep_acct.is_empty() {
+        return Err("vault deposit bind: depositor_account is required".into());
+    }
+
+    if let Some(existing) = rail.vault_deposit_binds.get_mut(&txid) {
+        if existing.signers.contains(sender) {
+            return Err("vault deposit bind: operator already bound this deposit".into());
+        }
+        if existing.depositor_account != dep_acct
+            || existing.script_pubkey_hex != spk
+            || existing.salt_hex != salt
+        {
+            return Err("vault deposit bind: fields disagree with existing operator binding".into());
+        }
+        existing.signers.insert(sender.to_string());
+    } else {
+        let mut signers = BTreeSet::new();
+        signers.insert(sender.to_string());
+        rail.vault_deposit_binds.insert(
+            txid.clone(),
+            VaultDepositBind {
+                deposit_txid: txid,
+                depositor_account: dep_acct,
+                script_pubkey_hex: spk,
+                salt_hex: salt,
+                bound_height: height,
+                signers,
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Register a confirmed user peg-in output as a Free vault deposit.
 pub fn register_pegin_vault_deposit(
     rail: &mut RailState,
     txid: &str,
     amount_sats: u64,
     spk_bytes: &[u8],
+    salt_hex: &str,
     height: u64,
 ) {
     let outpoint = format!("{}:0", txid.trim().to_ascii_lowercase());
@@ -105,6 +202,7 @@ pub fn register_pegin_vault_deposit(
         outpoint,
         amount_sats,
         script_pubkey_hex: hex::encode(spk_bytes),
+        salt_hex: salt_hex.trim().to_ascii_lowercase(),
         kind: VaultDepositKind::UserPegIn,
         created_height: height,
         status: VaultDepositStatus::Free,
@@ -187,8 +285,8 @@ pub fn apply_claim_plan(
                 "claim plan: change_amount_sats {change_amount_sats} below minimum {BTC4_MIN_CHANGE_SATS}"
             ));
         }
-        if chg_spk.is_empty() || chg_spk.len() % 2 != 0 || hex::decode(&chg_spk).is_err() {
-            return Err("claim plan: invalid change_spk_hex".into());
+        if chg_spk.len() != 68 || !chg_spk.starts_with("5120") || hex::decode(&chg_spk).is_err() {
+            return Err("claim plan: change_spk_hex must be a 34-byte P2TR script (5120...)".into());
         }
         if change_vout == 0 {
             return Err("claim plan: change_vout must be >= 1 (vout 0 is the claim output)".into());
@@ -204,7 +302,6 @@ pub fn apply_claim_plan(
         if rail.claim_plans.values().any(|p| p.claim_txid == c_txid || p.payout_txid == p_txid) {
             return Err("claim plan: claim_txid or payout_txid already used by another plan".into());
         }
-        // Single-use custody hygiene check for change output scriptPubKey.
         if change_amount_sats > 0 {
             let spk_bytes = hex::decode(&chg_spk).map_err(|_| "claim plan: bad change_spk_hex")?;
             let key = crate::btc_pq::deposit_script_key(&spk_bytes)?;
@@ -215,7 +312,6 @@ pub fn apply_claim_plan(
             }
         }
 
-        // Verify all inputs exist and are Free, and sum their values.
         let mut total_in = 0u64;
         for op in &norm_inputs {
             let dep = rail
@@ -247,7 +343,6 @@ pub fn apply_claim_plan(
             ));
         }
 
-        // Atomically reserve all input deposits for this note_id.
         for op in &norm_inputs {
             if let Some(dep) = rail.vault_deposits.get_mut(op) {
                 dep.status = VaultDepositStatus::Reserved {
@@ -279,6 +374,7 @@ pub fn apply_claim_plan(
                 created_height: height,
                 cosigners,
                 bound,
+                completed: false,
             },
         );
         Ok(())
@@ -287,6 +383,9 @@ pub fn apply_claim_plan(
             .claim_plans
             .get_mut(&note)
             .ok_or_else(|| "claim plan cosign: no pending plan for this note_id".to_string())?;
+        if plan.completed {
+            return Err("claim plan cosign: plan is already completed".into());
+        }
         if plan.cosigners.contains(sender) {
             return Err("claim plan cosign: operator already signed this plan".into());
         }
@@ -306,16 +405,50 @@ pub fn apply_claim_plan(
     }
 }
 
-/// Called when `Bitvm2AttestV2` succeeds for `note_id`: marks reserved inputs
-/// Spent and promotes any bound change output to a Free `VaultDeposit`.
+/// Called when `Bitvm2AttestV2` succeeds for `note_id`: verifies the plan is
+/// fully bound and matches `claim_txid_hex`, marks reserved inputs Spent, and
+/// promotes any change output to a Free `VaultDeposit` with its deterministic
+/// `salt_hex`.
+/// Pre-mutation check before `apply_bitvm2_attest` so a failed check never
+/// leaves `Bitvm2Claim` partially mutated.
+pub fn check_claim_plan_before_attest(
+    rail: &RailState,
+    note_id: &str,
+    claim_txid_hex: &str,
+) -> Result<(), String> {
+    let Some(plan) = rail.claim_plans.get(note_id) else {
+        return Ok(());
+    };
+    if !plan.bound {
+        return Err("claim plan attest: plan is not yet co-signed by all active operators".into());
+    }
+    if plan.completed {
+        return Err("claim plan attest: plan already completed".into());
+    }
+    if !claim_txid_hex.trim().eq_ignore_ascii_case(&plan.claim_txid) {
+        return Err("claim plan attest: attestation claim_txid_hex does not match bound ClaimPlan".into());
+    }
+    Ok(())
+}
+
 pub fn complete_claim_plan_on_attest(
     rail: &mut RailState,
     note_id: &str,
+    claim_txid_hex: &str,
     height: u64,
 ) -> Result<(), String> {
     let Some(plan) = rail.claim_plans.get(note_id).cloned() else {
         return Ok(());
     };
+    if !plan.bound {
+        return Err("claim plan attest: plan is not yet co-signed by all active operators".into());
+    }
+    if plan.completed {
+        return Err("claim plan attest: plan already completed".into());
+    }
+    if !claim_txid_hex.trim().eq_ignore_ascii_case(&plan.claim_txid) {
+        return Err("claim plan attest: attestation claim_txid_hex does not match bound ClaimPlan".into());
+    }
     for op in &plan.input_outpoints {
         if let Some(dep) = rail.vault_deposits.get_mut(op) {
             dep.status = VaultDepositStatus::Spent {
@@ -323,18 +456,20 @@ pub fn complete_claim_plan_on_attest(
             };
         }
     }
-    if plan.bound && plan.change_amount_sats > 0 && !plan.change_spk_hex.is_empty() {
+    if plan.change_amount_sats > 0 && !plan.change_spk_hex.is_empty() {
         let spk_bytes = hex::decode(&plan.change_spk_hex)
             .map_err(|_| "claim plan complete: bad change_spk_hex")?;
         let key = crate::btc_pq::deposit_script_key(&spk_bytes)?;
         rail.record_and_check_deposit_address(&key)?;
         let outpoint = format!("{}:{}", plan.claim_txid, plan.change_vout);
+        let salt_hex = change_salt_hex_for_claim(note_id, &plan.input_outpoints);
         rail.vault_deposits.insert(
             outpoint.clone(),
             VaultDeposit {
                 outpoint,
                 amount_sats: plan.change_amount_sats,
                 script_pubkey_hex: plan.change_spk_hex.clone(),
+                salt_hex,
                 kind: VaultDepositKind::ChangeOutput {
                     parent_note_id: note_id.to_string(),
                 },
@@ -342,6 +477,9 @@ pub fn complete_claim_plan_on_attest(
                 status: VaultDepositStatus::Free,
             },
         );
+    }
+    if let Some(p) = rail.claim_plans.get_mut(note_id) {
+        p.completed = true;
     }
     Ok(())
 }

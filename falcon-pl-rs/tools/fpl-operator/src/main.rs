@@ -1521,7 +1521,12 @@ fn try_any_amount_claim(
                 continue;
             }
             let op_lc = op.to_ascii_lowercase();
-            let Some(salt_hex) = salts.get(&op_lc).cloned() else {
+            let ledger_salt = v["salt_hex"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let salt_hex = if ledger_salt.len() == 64 {
+                ledger_salt
+            } else if let Some(s) = salts.get(&op_lc).cloned() {
+                s
+            } else {
                 continue;
             };
             let amount_sats = v["amount_sats"].as_u64().unwrap_or(0);
@@ -1680,12 +1685,16 @@ fn handle_any_amount_sign(n: &Node, body: &str) -> Result<String, String> {
             if v["status"].as_str() == Some("Free") {
                 let amount_sats = v["amount_sats"].as_u64().unwrap_or(0);
                 let spk = v["script_pubkey_hex"].as_str().unwrap_or("").to_string();
-                let salt_hex = req
-                    .inputs
-                    .iter()
-                    .find(|i| format!("{}:{}", i.txid.to_ascii_lowercase(), i.vout) == op.to_ascii_lowercase())
-                    .map(|i| i.salt_hex.clone())
-                    .unwrap_or_default();
+                let ledger_salt = v["salt_hex"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                let salt_hex = if ledger_salt.len() == 64 {
+                    ledger_salt
+                } else {
+                    req.inputs
+                        .iter()
+                        .find(|i| format!("{}:{}", i.txid.to_ascii_lowercase(), i.vout) == op.to_ascii_lowercase())
+                        .map(|i| i.salt_hex.clone())
+                        .unwrap_or_default()
+                };
                 free_map.insert(
                     op.to_ascii_lowercase(),
                     any_amount::VaultDepositView {
