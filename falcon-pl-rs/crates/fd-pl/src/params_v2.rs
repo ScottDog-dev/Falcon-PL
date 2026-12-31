@@ -298,8 +298,8 @@ thread_local! {
 
 /// Public testnet (2300) activation height for any-amount BTC4 withdrawals
 /// (`TxBody::OperatorClaimPlan`, vault deposit pool, change outputs, 10,000-sat
-/// dust floor). Unarmed (`u64::MAX`) until Scott approves release + arming height.
-pub const TESTNET_2300_BTC_ANY_AMOUNT_FROM_HEIGHT: u64 = u64::MAX;
+/// dust floor). Armed at Epoch 1322 (1322 * 1200 = 1,586,400; >= 6 h after v2.11.33 release, approved by Scott 31 Dec 2026).
+pub const TESTNET_2300_BTC_ANY_AMOUNT_FROM_HEIGHT: u64 = 1_586_400;
 
 /// Height from which any-amount BTC4 withdrawals and `OperatorClaimPlan` are
 /// active. On public testnet 2300 the environment is ignored. On devnets /
