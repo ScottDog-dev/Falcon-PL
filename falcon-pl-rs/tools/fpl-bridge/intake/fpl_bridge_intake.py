@@ -63,6 +63,53 @@ def run(args, **kw):
     return subprocess.run(args, capture_output=True, text=True, timeout=kw.pop("timeout", 120), **kw)
 
 
+
+VAULT_MIN_SATS = int(E("FPL_VAULT_MIN_SATS", "10000"))
+
+
+def btc_any_amount_info(status=None):
+    """Return (active: bool, sorted_active_xonly_keys: list[str]) from Falcon status."""
+    st = status if status is not None else falcon_ctl_status()
+    if not isinstance(st, dict):
+        return False, []
+    b = st.get("body", st)
+    aa = b.get("btc_any_amount") or {}
+    if not aa.get("active"):
+        return False, []
+    ops = (b.get("bridge_operators") or {}).get("operators") or {}
+    keys = sorted({
+        str(rec.get("btc_xonly_hex", "")).strip().lower()
+        for rec in ops.values()
+        if isinstance(rec, dict) and rec.get("status") == "Active" and len(str(rec.get("btc_xonly_hex", "")).strip()) == 64
+    })
+    return (len(keys) > 0), keys
+
+
+def derive_salted_vault_address(active_keys, salt_hex):
+    """Derive a single-use salted N-of-N Taproot vault deposit address via fpl-graph."""
+    fpl_graph = E("FPL_GRAPH_BIN", EX + "/fpl-graph")
+    out = run([fpl_graph, "vault-address", "--keys", ",".join(active_keys), "--salt", salt_hex, "--network", NET])
+    if out.returncode != 0:
+        raise RuntimeError(f"fpl-graph vault-address failed: {(out.stderr or out.stdout).strip()}")
+    return json.loads(out.stdout.strip())
+
+
+def record_vault_salt(outpoint, salt_hex):
+    """Persist deposit outpoint -> salt_hex in graphs/vault-salts.json (mode 0600)."""
+    p = os.path.join(GRAPHS, "vault-salts.json")
+    os.makedirs(GRAPHS, exist_ok=True)
+    try:
+        cur = json.load(open(p)) if os.path.exists(p) else {}
+    except Exception:
+        cur = {}
+    cur[outpoint.lower()] = salt_hex.lower()
+    tmp = p + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(cur, fh, indent=2, sort_keys=True)
+    os.replace(tmp, p)
+
+
 def utxo_confirmed(u: dict) -> bool:
     if u.get('status', {}).get('confirmed'):
         return True
@@ -964,13 +1011,33 @@ def step(r):
         if lim and time.time() - r["created"] > lim:
             r["state"] = "expired"; return True
         used = reserved_fundings(r["id"])
+        is_vault = r.get("deposit_mode") == "vault_any_amount"
+        min_v = VAULT_MIN_SATS if is_vault else (MIN_SATS + PEG_IN_FEE)
+        max_v = MAX_SATS if is_vault else (MAX_SATS + PEG_IN_FEE)
         for u in esplora(f"address/{r['address']}/utxo"):
             op = f"{u['txid']}:{u['vout']}"
             if op in used:
-                continue  # coin already bound to another request (shared per-pubkey address)
-            if utxo_confirmed(u) and MIN_SATS + PEG_IN_FEE <= u["value"] <= MAX_SATS + PEG_IN_FEE \
-                    and outpoint_unspent(u["txid"], u["vout"]):
-                r.update(state="funded", funding=f"{u['txid']}:{u['vout']}", funding_sats=u["value"], queued_at=int(time.time())); return True
+                continue  # coin already bound to another request
+            if utxo_confirmed(u) and min_v <= u["value"] <= max_v and outpoint_unspent(u["txid"], u["vout"]):
+                if is_vault:
+                    record_vault_salt(op, r["salt_hex"])
+                    r.update(
+                        state="peg_in_confirmed",
+                        funding=op,
+                        funding_sats=u["value"],
+                        deposit_txid=u["txid"],
+                        peg_in_confirm_txid=u["txid"],
+                        vault_deposit_bind_body={
+                            "kind": "operator_vault_deposit_bind",
+                            "deposit_txid": u["txid"].lower(),
+                            "depositor_account": r["account"],
+                            "script_pubkey_hex": r["script_pubkey_hex"],
+                            "salt_hex": r["salt_hex"],
+                        },
+                        queued_at=int(time.time()),
+                    )
+                    return True
+                r.update(state="funded", funding=op, funding_sats=u["value"], queued_at=int(time.time())); return True
         return False
     if s in ("funded", "waiting_operator_liquidity"):
         ahead = queued_ahead(r)
@@ -1080,6 +1147,45 @@ def worker():
         time.sleep(15)
 
 
+
+def vault_deposits_feed():
+    """Return all confirmed vault_any_amount deposits awaiting operator bind / mint."""
+    out = []
+    for r in all_reqs():
+        if r.get("deposit_mode") != "vault_any_amount":
+            continue
+        if r.get("state") not in ("peg_in_confirmed", "awaiting_mint"):
+            continue
+        txid = (r.get("deposit_txid") or "").lower()
+        if len(txid) != 64:
+            continue
+        vout = 0
+        if ":" in (r.get("funding") or ""):
+            try:
+                vout = int(r["funding"].split(":")[1])
+            except ValueError:
+                vout = 0
+        out.append({
+            "id": r["id"],
+            "deposit_txid": txid,
+            "vout": vout,
+            "funding_sats": r.get("funding_sats", 0),
+            "account": r["account"],
+            "address": r["address"],
+            "script_pubkey_hex": r["script_pubkey_hex"],
+            "salt_hex": r["salt_hex"],
+            "state": r["state"],
+            "vault_deposit_bind_body": r.get("vault_deposit_bind_body") or {
+                "kind": "operator_vault_deposit_bind",
+                "deposit_txid": txid,
+                "depositor_account": r["account"],
+                "script_pubkey_hex": r["script_pubkey_hex"],
+                "salt_hex": r["salt_hex"],
+            },
+        })
+    return out
+
+
 def public_view(r):
     v = {k: r.get(k) for k in ("id", "account", "state", "address", "funding", "funding_sats", "deposit_txid",
                                 "peg_in_confirm_txid", "kickoff", "confirmations", "created", "updated", "last_error")}
@@ -1126,6 +1232,8 @@ class H(BaseHTTPRequestHandler):
         if p == "/v1/info":
             return self.send(200, {"network": NET, "seats": SEATS.split(","), "peg_in_fee": PEG_IN_FEE, "min_sats": MIN_SATS,
                                    "max_sats": MAX_SATS, "testnet_design_test": True})
+        if p == "/v1/vault-deposits":
+            return self.send(200, vault_deposits_feed())
         if p == "/v1/deposits":
             a = qs.get("account", "")
             return self.send(200, [public_view(r) for r in all_reqs() if r["account"] == a][-20:])
@@ -1188,6 +1296,30 @@ class H(BaseHTTPRequestHandler):
             open_n = sum(1 for r in all_reqs() if r["state"] == "awaiting_funding")
             if open_n >= 50:
                 return self.send(429, {"error": "too many open requests"})
+            any_active, active_keys = btc_any_amount_info()
+            if any_active:
+                salt_hex = secrets.token_hex(32)
+                try:
+                    va = derive_salted_vault_address(active_keys, salt_hex)
+                except Exception as exc:
+                    return self.send(503, {"error": f"vault address unavailable: {exc}"})
+                r = {
+                    "id": secrets.token_hex(8),
+                    "account": acct,
+                    "depositor_pubkey": pk,
+                    "deposit_mode": "vault_any_amount",
+                    "address": va["address"],
+                    "script_pubkey_hex": va["script_pubkey_hex"],
+                    "salt_hex": salt_hex,
+                    "state": "awaiting_funding",
+                    "created": int(time.time()),
+                }
+                save(r); log("new vault req", r["id"], acct, va["address"])
+                v = public_view(r)
+                v["deposit_mode"] = "vault_any_amount"
+                v["send_sats_min"] = VAULT_MIN_SATS
+                v["send_sats_max"] = MAX_SATS
+                return self.send(201, v)
             out = run([EX + "/fpl_depositor_ext", "address", "--network", NET, "--depositor-pubkey", pk])
             if out.returncode:
                 return self.send(400, {"error": "bad pubkey"})
@@ -1217,6 +1349,8 @@ class H(BaseHTTPRequestHandler):
 
     # ---- seat sync (tailnet listener only) ----
     def seat_get(self, p):
+        if p == "/seat/vault-deposits":
+            return self.send(200, vault_deposits_feed())
         if p == "/seat/requests":
             return self.send(200, [r["id"] for r in all_reqs() if r["state"] in ("ceremony_pubkeys", "awaiting_signature", "signed", "presigned")])
         m = re.fullmatch(r"/seat/([0-9a-f]{16})/files", p)
@@ -1290,7 +1424,11 @@ if __name__ == "__main__":
                 else:
                     print(rid, "not requeued: signed graphs / broadcast / coin spent or bound"); rc = 1
         sys.exit(rc)
-    OP_ADDR, PEG_IN_FEE, PEG_OUT_FEE = funding_info()
+    try:
+        OP_ADDR, PEG_IN_FEE, PEG_OUT_FEE = funding_info()
+    except Exception as _exc:
+        log("funding_info fallback (vault_any_amount mode):", _exc)
+        OP_ADDR, PEG_IN_FEE, PEG_OUT_FEE = "", 1000, 1000
     log("intake", NET, "operator funding", OP_ADDR, "seats", SEATS)
     threading.Thread(target=worker, daemon=True).start()
     if E("FPL_SEAT_LISTEN"):

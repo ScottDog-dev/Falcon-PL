@@ -293,6 +293,26 @@ pub fn btc_pq_attest_from_height(network_id: u32) -> u64 {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_BTC_PQ_HEIGHT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_BTC_ANY_AMOUNT_HEIGHT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Public testnet (2300) activation height for any-amount BTC4 withdrawals
+/// (`TxBody::OperatorClaimPlan`, vault deposit pool, change outputs, 10,000-sat
+/// dust floor). Unarmed (`u64::MAX`) until Scott approves release + arming height.
+pub const TESTNET_2300_BTC_ANY_AMOUNT_FROM_HEIGHT: u64 = u64::MAX;
+
+/// Height from which any-amount BTC4 withdrawals and `OperatorClaimPlan` are
+/// active. On public testnet 2300 the environment is ignored. On devnets /
+/// regtest / tests set `FPL_BTC_ANY_AMOUNT_FROM_HEIGHT`.
+pub fn btc_any_amount_from_height(network_id: u32) -> u64 {
+    if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return TESTNET_2300_BTC_ANY_AMOUNT_FROM_HEIGHT;
+    }
+    #[cfg(test)]
+    if let Some(h) = TEST_BTC_ANY_AMOUNT_HEIGHT.with(|c| c.get()) {
+        return h;
+    }
+    env_u64("FPL_BTC_ANY_AMOUNT_FROM_HEIGHT").unwrap_or(u64::MAX)
 }
 
 pub fn bridge_from_height(network_id: u32) -> u64 {

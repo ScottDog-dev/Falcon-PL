@@ -373,6 +373,18 @@ pub struct RailState {
     pub bitvm2_pq_claim_root: String,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub seen_deposit_addresses: BTreeSet<String>,
+    /// Any-amount BTC4 bridge: N-of-N vault UTXOs available for multi-input /
+    /// change-returning withdrawals. Empty-omitted before activation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_deposits: BTreeMap<String, crate::btc_any_amount::VaultDeposit>,
+    /// Any-amount BTC4 bridge: operator quorum bindings for salted N-of-N vault
+    /// deposits before `Btc4PegIn`. Empty-omitted before activation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_deposit_binds: BTreeMap<String, crate::btc_any_amount::VaultDepositBind>,
+    /// Any-amount BTC4 bridge: co-signed ClaimPlans reserving vault_deposits
+    /// and binding fresh N-of-N change outputs. Empty-omitted before activation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claim_plans: BTreeMap<String, crate::btc_any_amount::ClaimPlan>,
     /// M1: FPL ledger height → ledger hash, recorded every
     /// `BITVM2_CHECKPOINT_INTERVAL` ledgers from the M1 activation height.
     /// `Bitvm2AttestV2` proofs bind to one of these (circuit `header_hash`).
@@ -483,6 +495,9 @@ impl RailState {
             bitvm2_pq_claim_leaves: Vec::new(),
             bitvm2_pq_claim_root: String::new(),
             seen_deposit_addresses: BTreeSet::new(),
+            vault_deposits: BTreeMap::new(),
+            vault_deposit_binds: BTreeMap::new(),
+            claim_plans: BTreeMap::new(),
             fpl_checkpoints: BTreeMap::new(),
             user_vaults: BTreeMap::new(),
             published_takes: BTreeMap::new(),
@@ -524,7 +539,11 @@ impl RailState {
     /// Fresh testnet4 rail anchored at the hard-coded checkpoint.
     pub fn new_btc4() -> Self {
         let mut r = RailState::new(RAIL_BTC4);
-        r.btc_checkpoint = Some((BTC4_CHECKPOINT_HEIGHT, BTC4_CHECKPOINT_HASH.to_string()));
+        let dev_ckpt = std::env::var("FPL_DEV_BTC4_CHECKPOINT_HEIGHT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .zip(std::env::var("FPL_DEV_BTC4_CHECKPOINT_HASH").ok().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() == 64));
+        r.btc_checkpoint = Some(dev_ckpt.unwrap_or_else(|| (BTC4_CHECKPOINT_HEIGHT, BTC4_CHECKPOINT_HASH.to_string())));
         r
     }
 
@@ -2509,6 +2528,7 @@ impl RailState {
                 &a.statement_digest_hex,
             )?;
         }
+        crate::btc_any_amount::check_claim_plan_before_attest(self, &a.note_id, &a.claim_txid_hex)?;
         self.apply_bitvm2_attest(
             &a.note_id,
             operator,
@@ -2528,6 +2548,7 @@ impl RailState {
             cl.pegout_btc_height = a.btc_height;
             cl.attest_height = applying_height;
         }
+        crate::btc_any_amount::complete_claim_plan_on_attest(self, &a.note_id, &a.claim_txid_hex, applying_height)?;
         Ok(())
     }
 

@@ -14,6 +14,12 @@
 use serde_json::{json, Value};
 
 /// `bridge_operators.active` from `falcon-pl-ctl status` (wrapped in `body` or not).
+/// `btc_any_amount.active` from `falcon-pl-ctl status`.
+pub fn btc_any_amount_active(status: &Value) -> bool {
+    let b = status.get("body").unwrap_or(status);
+    b["btc_any_amount"]["active"].as_bool().unwrap_or(false)
+}
+
 pub fn bridge_active(status: &Value) -> bool {
     let b = status.get("body").unwrap_or(status);
     b["bridge_operators"]["active"].as_bool().unwrap_or(false)
@@ -193,6 +199,12 @@ pub fn disprove_txid_in(out: &str) -> Option<String> {
 
 /// testnet4 rail checkpoint (must match fd-pl `BTC4_CHECKPOINT_HEIGHT`).
 pub const BTC4_CHECKPOINT_HEIGHT: u64 = 155_232;
+pub fn btc4_checkpoint_height() -> u64 {
+    std::env::var("FPL_DEV_BTC4_CHECKPOINT_HEIGHT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(BTC4_CHECKPOINT_HEIGHT)
+}
 /// Headers relayed per poll per operator.
 pub const BTC4_HEADER_BURST: u64 = 24;
 
