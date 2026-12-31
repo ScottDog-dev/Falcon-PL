@@ -1298,6 +1298,56 @@ enum Cmd {
         #[arg(long, default_value_t = NETWORK_ID_PRIVATE_V22)]
         network_id: u32,
     },
+    /// Ethereum Sepolia PQ bridge (v2.11.34): burn fETH or fUSDC and emit an eth-wd-v2| leaf.
+    SubmitEthPqWithdraw {
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value = "ETH")]
+        asset: String,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long)]
+        external_to: String,
+        #[arg(long, default_value_t = 2)]
+        fee: u64,
+        #[arg(long, default_value = "hmac")]
+        scheme: String,
+        #[arg(long, default_value = "")]
+        keys_dir: String,
+        #[arg(long, default_value_t = NETWORK_ID_PRIVATE_V22)]
+        network_id: u32,
+    },
+    /// Ethereum Sepolia PQ bridge (v2.11.34): watcher-submitted FalconEthVault Deposit.
+    SubmitEthPqDeposit {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        deposit_id: String,
+        #[arg(long)]
+        sender: String,
+        #[arg(long)]
+        dest20: String,
+        #[arg(long, default_value = "")]
+        credit_to: String,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long)]
+        deposit_timestamp: u64,
+        #[arg(long)]
+        eth_block: u64,
+        #[arg(long, default_value = "")]
+        tx_hash: String,
+        #[arg(long, default_value_t = 2)]
+        fee: u64,
+        #[arg(long, default_value = "hmac")]
+        scheme: String,
+        #[arg(long, default_value = "")]
+        keys_dir: String,
+        #[arg(long, default_value_t = NETWORK_ID_PRIVATE_V22)]
+        network_id: u32,
+    },
     /// Signed RailWithdraw including optional BIP143 vault tx.
     SubmitRailWithdraw {
         #[arg(long)]
@@ -6089,6 +6139,76 @@ async fn run() -> Result<()> {
             )
             .await?;
             println!("submit-base-deposit tx={} {}", tx.tx_id, serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::SubmitEthPqWithdraw {
+            account,
+            asset,
+            amount,
+            external_to,
+            fee,
+            scheme,
+            keys_dir,
+            network_id,
+        } => {
+            let (tx, r) = submit_body(
+                &args.addr,
+                &account,
+                "",
+                amount,
+                fee,
+                0,
+                &scheme,
+                &keys_dir,
+                network_id,
+                TxBody::EthPqWithdraw {
+                    asset,
+                    amount,
+                    external_to,
+                },
+            )
+            .await?;
+            println!("submit-eth-pq-withdraw tx={} {}", tx.tx_id, serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::SubmitEthPqDeposit {
+            account,
+            asset,
+            deposit_id,
+            sender,
+            dest20,
+            credit_to,
+            amount,
+            deposit_timestamp,
+            eth_block,
+            tx_hash,
+            fee,
+            scheme,
+            keys_dir,
+            network_id,
+        } => {
+            let (tx, r) = submit_body(
+                &args.addr,
+                &account,
+                "",
+                0,
+                fee,
+                0,
+                &scheme,
+                &keys_dir,
+                network_id,
+                TxBody::EthPqDeposit {
+                    asset,
+                    deposit_id,
+                    sender,
+                    dest20,
+                    credit_to,
+                    amount,
+                    deposit_timestamp,
+                    eth_block,
+                    tx_hash,
+                },
+            )
+            .await?;
+            println!("submit-eth-pq-deposit tx={} {}", tx.tx_id, serde_json::to_string_pretty(&r)?);
         }
         Cmd::SubmitRailWithdraw {
             account,

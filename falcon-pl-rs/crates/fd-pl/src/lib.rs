@@ -395,7 +395,7 @@ use thiserror::Error;
 
 pub const NETWORK_NAME: &str = "falcon-pl-private-v22";
 /// Product release line. One number on crate, status, Hello, and binaries.
-pub const PRODUCT_VERSION: &str = "2.11.33";
+pub const PRODUCT_VERSION: &str = "2.11.34";
 
 /// Version string a node puts in its Hello (`WireMsg::Hello::product_version`).
 ///
@@ -640,6 +640,8 @@ fn account_tx_json(tx: &Tx, led: &Ledger) -> serde_json::Value {
             TxBody::CancelOrder { .. } => "cancel_order",
             TxBody::BaseWithdraw { .. } => "base_withdraw",
             TxBody::BaseDeposit { .. } => "base_deposit",
+            TxBody::EthPqWithdraw { .. } => "eth_pq_withdraw",
+            TxBody::EthPqDeposit { .. } => "eth_pq_deposit",
             _ => "tx",
         },
         "account": tx.account,
@@ -1534,6 +1536,29 @@ pub enum TxBody {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         tx_hash: String,
     },
+    /// Ethereum Sepolia PQ bridge (v2.11.34): burn fETH or fUSDC on Falcon and
+    /// append an `eth-wd-v2|` withdrawal leaf to `claim_root`.
+    /// Appended last: earlier serde / bincode indexes stay.
+    EthPqWithdraw {
+        asset: String,
+        amount: u64,
+        external_to: String,
+    },
+    /// Ethereum Sepolia PQ bridge (v2.11.34): watcher-submitted `FalconEthVault`
+    /// `Deposit` resolution (mint `ETH`/`USDC` or commit `eth-wd-v2|` refund).
+    /// Appended last: earlier serde / bincode indexes stay.
+    EthPqDeposit {
+        asset: String,
+        deposit_id: String,
+        sender: String,
+        dest20: String,
+        credit_to: String,
+        amount: u64,
+        deposit_timestamp: u64,
+        eth_block: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tx_hash: String,
+    },
 }
 
 /// Alias for [`TxBody`] used by callers referring to transaction payloads.
@@ -1891,6 +1916,8 @@ impl Tx {
                 | TxBody::SetExternalAddrsBatch { .. }
                 | TxBody::BaseWithdraw { .. }
                 | TxBody::BaseDeposit { .. }
+                | TxBody::EthPqWithdraw { .. }
+                | TxBody::EthPqDeposit { .. }
         )
     }
 }
@@ -5172,11 +5199,35 @@ impl Node {
         self.header_mmr_at(self.tip_height.saturating_add(1))
     }
 
+    fn separate_evm_ledger_hook(
+        &self,
+        bridge: &mut crate::bridge::BridgeState,
+        defi: &mut DefiState,
+        height: u64,
+    ) {
+        if self.separate_evm_bridges_at(height) {
+            bridge.migrate_separate_evm_balances(defi);
+        }
+    }
+
+    pub fn separate_evm_bridges_at(&self, h: u64) -> bool {
+        h >= crate::params_v2::separate_evm_bridges_from_height(self.cfg.network_id)
+    }
+
+    pub fn separate_evm_bridges_open(&self) -> bool {
+        self.separate_evm_bridges_at(self.tip_height.saturating_add(1))
+    }
+
     pub fn base_bridge_tx_pre_activation<T: TxView + ?Sized>(&self, tx: &T) -> bool {
-        matches!(
+        let base_pre = matches!(
             tx.tx_body(),
             TxBody::BaseWithdraw { .. } | TxBody::BaseDeposit { .. }
-        ) && !self.base_bridge_open()
+        ) && !self.base_bridge_open();
+        let eth_pq_pre = matches!(
+            tx.tx_body(),
+            TxBody::EthPqWithdraw { .. } | TxBody::EthPqDeposit { .. }
+        ) && !(self.base_bridge_open() && self.separate_evm_bridges_open());
+        base_pre || eth_pq_pre
     }
 
     pub fn effective_base_watcher(&self) -> &str {
@@ -8350,20 +8401,36 @@ impl Node {
         if !self.header_mmr_at(height) {
             return Err(crate::bridge::BASE_BRIDGE_NOT_ACTIVE.into());
         }
-        if asset != crate::bridge::RAIL_ETH && asset != crate::bridge::RAIL_USDC {
-            return Err(format!("base withdraw supports ETH or USDC, got {asset}"));
+        let separate = self.separate_evm_bridges_at(height);
+        let valid_asset = if separate {
+            asset == crate::bridge::RAIL_BASE_ETH || asset == crate::bridge::RAIL_BASE_USDC
+        } else {
+            asset == crate::bridge::RAIL_ETH || asset == crate::bridge::RAIL_USDC
+        };
+        if !valid_asset {
+            return Err(if separate {
+                format!("base withdraw supports BASE_ETH or BASE_USDC, got {asset}")
+            } else {
+                format!("base withdraw supports ETH or USDC, got {asset}")
+            });
         }
         if amount == 0 {
             return Err("amount must be > 0".into());
         }
         let dest20 = crate::evm_spv::parse_eth_addr(external_to)?;
         let dest_hex = hex::encode(dest20);
+        if separate {
+            self.bridge
+                .rails
+                .entry(asset.to_string())
+                .or_insert_with(|| crate::bridge::RailState::new(asset));
+        }
         self.defi.debit_asset(from, asset, amount)?;
         let note = self
             .bridge
             .rail_mut(asset)?
             .withdraw(from, amount, &format!("0x{dest_hex}"), self.tip_height)?;
-        let usdc = asset == crate::bridge::RAIL_USDC;
+        let usdc = asset == crate::bridge::RAIL_USDC || asset == crate::bridge::RAIL_BASE_USDC;
         let leaf = self
             .bridge
             .rail_mut(asset)?
@@ -8426,6 +8493,7 @@ impl Node {
         let view = crate::bridge::V3CreditView {
             balance_of: &balance_of,
         };
+        let separate = self.separate_evm_bridges_at(height);
         let outcome = self.bridge.resolve_base_deposit(
             asset,
             deposit_id,
@@ -8435,6 +8503,121 @@ impl Node {
             amount,
             deposit_timestamp,
             base_block,
+            tx_hash,
+            now_secs,
+            height,
+            separate,
+            &view,
+        )?;
+        if let crate::bridge::V3Outcome::Mint {
+            asset,
+            amount,
+            credit_to,
+        } = outcome
+        {
+            self.defi.credit_asset(&credit_to, &asset, amount);
+        }
+        Ok(())
+    }
+
+    /// Ethereum Sepolia PQ bridge (v2.11.34): burn fETH or fUSDC and append an
+    /// `eth-wd-v2|` leaf to `claim_root`.
+    pub fn eth_pq_withdraw(
+        &mut self,
+        asset: &str,
+        from: &str,
+        amount: u64,
+        external_to: &str,
+    ) -> Result<String, String> {
+        let height = self.tip_height.saturating_add(1);
+        if !(self.header_mmr_at(height) && self.separate_evm_bridges_at(height)) {
+            return Err(crate::bridge::ETH_PQ_BRIDGE_NOT_ACTIVE.into());
+        }
+        if asset != crate::bridge::RAIL_ETH && asset != crate::bridge::RAIL_USDC {
+            return Err(format!("eth pq withdraw supports ETH or USDC, got {asset}"));
+        }
+        if amount == 0 {
+            return Err("amount must be > 0".into());
+        }
+        let dest20 = crate::evm_spv::parse_eth_addr(external_to)?;
+        let dest_hex = hex::encode(dest20);
+        self.defi.debit_asset(from, asset, amount)?;
+        let note = self
+            .bridge
+            .rail_mut(asset)?
+            .withdraw(from, amount, &format!("0x{dest_hex}"), self.tip_height)?;
+        let usdc = asset == crate::bridge::RAIL_USDC;
+        let leaf = self
+            .bridge
+            .rail_mut(asset)?
+            .record_eth_pq_withdraw(&note, &dest_hex, amount, usdc)?;
+        self.bridge.eth_pq_claims.insert(
+            note.clone(),
+            crate::bridge::BaseClaimEntry {
+                note_id: note.clone(),
+                asset: asset.to_string(),
+                from: from.to_string(),
+                dest: dest_hex,
+                amount,
+                is_usdc: usdc,
+                height,
+                leaf_hex: hex::encode(leaf),
+                is_refund: false,
+                deposit_id: String::new(),
+            },
+        );
+        Ok(note)
+    }
+
+    /// Ethereum Sepolia PQ bridge (v2.11.34): watcher-submitted `FalconEthVault`
+    /// deposit resolution (mint `ETH`/`USDC` or 3-day-expired `eth-wd-v2|` refund).
+    #[allow(clippy::too_many_arguments)]
+    pub fn eth_pq_deposit(
+        &mut self,
+        submitter: &str,
+        asset: &str,
+        deposit_id: &str,
+        sender: &str,
+        dest20: &str,
+        credit_to: &str,
+        amount: u64,
+        deposit_timestamp: u64,
+        eth_block: u64,
+        tx_hash: &str,
+    ) -> Result<(), String> {
+        let height = self.tip_height.saturating_add(1);
+        if !(self.header_mmr_at(height) && self.separate_evm_bridges_at(height)) {
+            return Err(crate::bridge::ETH_PQ_BRIDGE_NOT_ACTIVE.into());
+        }
+        let want_watcher = self.effective_base_watcher();
+        if !submitter.eq_ignore_ascii_case(want_watcher) {
+            return Err(format!("eth pq deposit requires watcher account {want_watcher}"));
+        }
+        let now_secs = self
+            .chain
+            .last()
+            .map(|l| {
+                if l.sealed_utc_ms > 0 {
+                    l.sealed_utc_ms / 1000
+                } else {
+                    l.sealed_at_ms / 1000
+                }
+            })
+            .unwrap_or(0);
+        let defi = &self.defi;
+        let balance_of = |acct: &str, a: &str| defi.asset_bal(acct, a);
+        let view = crate::bridge::V3CreditView {
+            balance_of: &balance_of,
+        };
+        let outcome = self.bridge.resolve_eth_pq_deposit(
+            asset,
+            deposit_id,
+            sender,
+            dest20,
+            credit_to,
+            amount,
+            deposit_timestamp,
+            eth_block,
             tx_hash,
             now_secs,
             height,
@@ -13988,7 +14171,9 @@ impl Node {
                 let asset = asset.trim().to_ascii_uppercase();
                 let btc4_ok = asset == "BTC4"
                     && self.tip_height.saturating_add(1) >= network_asset_pay_btc4_from_height(self.cfg.network_id);
-                if !(matches!(asset.as_str(), "BTC" | "ETH" | "USDC") || btc4_ok) {
+                let base_ok = matches!(asset.as_str(), "BASE_ETH" | "BASE_USDC")
+                    && self.separate_evm_bridges_open();
+                if !(matches!(asset.as_str(), "BTC" | "ETH" | "USDC") || btc4_ok || base_ok) {
                     return Err("asset pay: only BTC, ETH, USDC (BTC4 after activation)".into());
                 }
                 if tx.destination.is_empty() || tx.destination == tx.account {
@@ -14526,6 +14711,40 @@ impl Node {
                     self.watcher_credit(&tx.account, 1, true);
                 }
             }
+            TxBody::EthPqWithdraw {
+                asset,
+                amount,
+                external_to,
+            } => {
+                let _ = self.eth_pq_withdraw(asset, &tx.account, *amount, external_to)?;
+            }
+            TxBody::EthPqDeposit {
+                asset,
+                deposit_id,
+                sender,
+                dest20,
+                credit_to,
+                amount,
+                deposit_timestamp,
+                eth_block,
+                tx_hash,
+            } => {
+                self.eth_pq_deposit(
+                    &tx.account,
+                    asset,
+                    deposit_id,
+                    sender,
+                    dest20,
+                    credit_to,
+                    *amount,
+                    *deposit_timestamp,
+                    *eth_block,
+                    tx_hash,
+                )?;
+                if self.rv2_epoch(self.current_epoch()) {
+                    self.watcher_credit(&tx.account, 1, true);
+                }
+            }
             TxBody::SetExternalAddrs { chain, address } => {
                 let (chain_key, addr_val) = self.validate_single_external_addr(chain, address)?;
                 let mut sender = self.state.get(&tx.account);
@@ -14892,6 +15111,7 @@ impl Node {
         // so the activation block prunes even when it carries no ETH tx.
         let t_hook = std::time::Instant::now();
         self.prune_eth_exec_for_ledger(&mut draft.bridge, height);
+        self.separate_evm_ledger_hook(&mut draft.bridge, &mut draft.defi, height);
         let hook_us = t_hook.elapsed().as_micros() as u64;
         let t_apply = std::time::Instant::now();
         let r0 = self.rv2_round0(height);
@@ -16200,6 +16420,7 @@ impl Node {
         let mut draft_claim = self.claimable.clone();
         let mut draft_work = self.epoch_work.clone();
         self.prune_eth_exec_for_ledger(&mut draft_bridge, ledger.height);
+        self.separate_evm_ledger_hook(&mut draft_bridge, &mut draft_defi, ledger.height);
         let r0 = self.rv2_round0(ledger.height);
         let voters = ledger
             .parent_cert
@@ -16570,6 +16791,7 @@ impl Node {
         let mut draft_claim = self.claimable.clone();
         let mut draft_work = self.epoch_work.clone();
         self.prune_eth_exec_for_ledger(&mut draft_bridge, ledger.height);
+        self.separate_evm_ledger_hook(&mut draft_bridge, &mut draft_defi, ledger.height);
         let r0 = self.rv2_round0(ledger.height);
         let voters = ledger
             .parent_cert
@@ -17613,6 +17835,16 @@ impl Node {
         if let Some(m) = body.as_object_mut() {
             m.insert("btc_pq_attest".into(), self.btc_pq_status());
             m.insert("btc_any_amount".into(), self.btc_any_amount_status());
+        let next_h = self.tip_height.saturating_add(1);
+        m.insert(
+            "separate_evm_bridges".into(),
+            serde_json::json!({
+                "from_height": crate::params_v2::separate_evm_bridges_from_height(self.cfg.network_id),
+                "active": self.separate_evm_bridges_at(next_h),
+                "eth_assets": [crate::bridge::RAIL_ETH, crate::bridge::RAIL_USDC],
+                "base_assets": [crate::bridge::RAIL_BASE_ETH, crate::bridge::RAIL_BASE_USDC],
+            }),
+        );
         }
         (body, heavy)
     }
@@ -19192,8 +19424,8 @@ mod tests {
 
     #[test]
     fn product_version_is_locked_to_crate() {
-        assert_eq!(PRODUCT_VERSION, "2.11.33");
-        assert_eq!(env!("CARGO_PKG_VERSION"), "2.11.33");
+        assert_eq!(PRODUCT_VERSION, "2.11.34");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "2.11.34");
         assert_eq!(NodeRole::from_exe_name("/opt/bin/falcon-pl-val"), Some(NodeRole::Val));
         assert_eq!(NodeRole::from_exe_name("falcon-pl-archive"), Some(NodeRole::Archive));
         assert_eq!(NodeRole::VAL_MAX_CHAIN, 128);

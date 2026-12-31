@@ -194,13 +194,34 @@ def parse_deposit_log(lg: dict, usdc_addr: str) -> dict | None:
     }
 
 
-def submit_base_deposit(dep: dict, credit_to: str, dry_run: bool = False) -> tuple[bool, str]:
+def base_mint_asset(asset: str, checkpoint_http: str) -> str:
+    if asset not in ("ETH", "USDC"):
+        return asset
+    url = checkpoint_http.rstrip("/") + "/separate-evm-bridges"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("active") is True:
+            return "BASE_" + asset
+    except urllib.error.HTTPError as e:
+        if e.code != 404:  # older nodes do not have this endpoint
+            raise
+    return asset
+
+
+def submit_base_deposit(
+    dep: dict, credit_to: str, dry_run: bool = False, checkpoint_http: str = CHECKPOINT_HTTP
+) -> tuple[bool, str]:
+    try:
+        asset = base_mint_asset(dep["asset"], checkpoint_http or CHECKPOINT_HTTP)
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
+        return False, f"could not read bridge activation status: {e}"
     cmd = [
         str(CTL),
         "--addr", RPC,
         "submit-base-deposit",
         "--account", WATCHER,
-        "--asset", dep["asset"],
+        "--asset", asset,
         "--deposit-id", dep["deposit_id"],
         "--sender", dep["sender"],
         "--dest20", dep["dest20"],
@@ -275,7 +296,7 @@ def process_deposit(
             return True
         return False
 
-    ok, msg = submit_base_deposit(dep, credit_to, dry_run=dry_run)
+    ok, msg = submit_base_deposit(dep, credit_to, dry_run=dry_run, checkpoint_http=checkpoint_http)
     print(
         f"[base-mint] id={dep_id[:12]} asset={dep['asset']} amt={dep['amount']} "
         f"to={credit_to or 'REFUND'} ok={ok} {msg}",

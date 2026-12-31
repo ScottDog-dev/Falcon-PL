@@ -1,0 +1,12 @@
+--- a/pl-walletd-gateway.py
++++ b/pl-walletd-gateway.py
+@@ -87,6 +87,7 @@
+ ).rstrip("/")
+ CHECKPOINT_GET_RE = re.compile(
+-    r"^/(?:checkpoints/latest|checkpoint/(?:latest|[0-9]{1,12})|base-claims"
+-    r"|base-withdrawal-proof(?:/(?:0x)?[0-9a-fA-F]{64})?|withdrawal-proof)$"
++    r"^/(?:checkpoints/latest|checkpoint/(?:latest|[0-9]{1,12})|base-claims|eth-claims"
++    r"|base-withdrawal-proof(?:/(?:0x)?[0-9a-fA-F]{64})?"
++    r"|eth-withdrawal-proof(?:/(?:0x)?[0-9a-fA-F]{64})?|withdrawal-proof)$"
+ )
+ CHECKPOINT_QUERY_KEYS = frozenset({"note_id", "epoch", "cp_index", "account", "height"})

@@ -211,6 +211,10 @@ pub struct BaseHeaderOpening {
     pub header_mmr_root: String,
     pub eth_leaf_count: usize,
     pub usdc_leaf_count: usize,
+    #[serde(default)]
+    pub base_eth_leaf_count: usize,
+    #[serde(default)]
+    pub base_usdc_leaf_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -223,6 +227,10 @@ pub struct CheckpointState {
     pub checkpoints: BTreeMap<u64, CheckpointRecord>,
     #[serde(default)]
     pub base_openings: BTreeMap<u64, BaseHeaderOpening>,
+    /// Daily checkpoints (every DAILY_CHECKPOINT_STRIDE = 20 epochs ≈ 24h)
+    /// chained k-20 -> k so Ethereum Sepolia posts one STARK proof per day.
+    #[serde(default)]
+    pub daily_checkpoints: BTreeMap<u64, CheckpointRecord>,
 }
 
 /// Runtime-only v5 state on the node (not consensus).
@@ -594,7 +602,8 @@ impl Node {
             }
         }
         if !ledger.header_mmr_root.is_empty()
-            && self.bridge.base_claims.values().any(|c| c.height == ledger.height)
+            && (self.bridge.base_claims.values().any(|c| c.height == ledger.height)
+                || self.bridge.eth_pq_claims.values().any(|c| c.height == ledger.height))
             && !self.v5.state.base_openings.contains_key(&ledger.height)
         {
             let eth_n = self
@@ -609,6 +618,18 @@ impl Node {
                 .get(crate::bridge::RAIL_USDC)
                 .map(|r| r.claim_leaves.len())
                 .unwrap_or(0);
+            let base_eth_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_BASE_ETH)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
+            let base_usdc_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_BASE_USDC)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
             self.v5.state.base_openings.insert(
                 ledger.height,
                 BaseHeaderOpening {
@@ -620,6 +641,8 @@ impl Node {
                     header_mmr_root: ledger.header_mmr_root.clone(),
                     eth_leaf_count: eth_n,
                     usdc_leaf_count: usdc_n,
+                    base_eth_leaf_count: base_eth_n,
+                    base_usdc_leaf_count: base_usdc_n,
                 },
             );
             self.save_checkpoint_state();
@@ -1022,7 +1045,7 @@ impl Node {
                     height: ledger.height,
                     mmr_size: cp_mmr_size,
                     ledger_hash: hex32(&ledger.ledger_hash),
-                    header_mmr_root: cp_mmr_root,
+                    header_mmr_root: cp_mmr_root.clone(),
                     next_checkpoint_committee_root: hex32(&next.committee_root),
                 };
                 if let Ok(digest) = cp.digest_hex() {
@@ -1054,6 +1077,64 @@ impl Node {
                     );
                     self.v5.state.checkpoints.insert(k, rec);
                     changed = true;
+                }
+                // Daily checkpoint cadence (stride = 20 epochs ≈ 24h) for Ethereum Sepolia:
+                // chained from boundary (k - 20) -> boundary k so Ethereum posts 1 STARK/day.
+                const DAILY_STRIDE: u64 = 20;
+                if self.separate_evm_bridges_at(ledger.height)
+                    && k >= DAILY_STRIDE
+                    && k % DAILY_STRIDE == 0
+                    && (self.cfg.network_id != crate::NETWORK_ID_PUBLIC_TESTNET_2300 || k > 1316)
+                    && !self.v5.state.daily_checkpoints.contains_key(&k)
+                {
+                    let mut prev_dk = k - DAILY_STRIDE;
+                    // The deployed Ethereum bridge starts from the committee at epoch 1316.
+                    // Only the first daily checkpoint after activation is signed by it.
+                    // Later daily checkpoints use the committee drawn 20 epochs earlier.
+                    if self.cfg.network_id == crate::NETWORK_ID_PUBLIC_TESTNET_2300
+                        && (prev_dk <= 1316
+                            || !self.separate_evm_bridges_at(prev_dk.saturating_mul(el)))
+                    {
+                        prev_dk = 1316;
+                    }
+                    let daily_signer = self.v5.state.boundaries.get(&prev_dk).cloned().or_else(|| {
+                        let prev_h = prev_dk * el;
+                        self.local_ledger_hash(prev_h)
+                            .and_then(|h| self.draw_boundary(prev_dk, prev_h, &h))
+                    });
+                    if let Some(dsigner) = daily_signer {
+                        let dcp = DailyCheckpoint {
+                            epoch: k,
+                            height: ledger.height,
+                            mmr_size: cp_mmr_size,
+                            ledger_hash: hex32(&ledger.ledger_hash),
+                            header_mmr_root: cp_mmr_root.clone(),
+                            next_checkpoint_committee_root: hex32(&next.committee_root),
+                        };
+                        if let Ok(ddigest) = dcp.digest_hex() {
+                            let dpks = dsigner
+                                .committee
+                                .iter()
+                                .map(|id| self.validator_public(id, &self.validators))
+                                .collect();
+                            let mut drec = CheckpointRecord {
+                                checkpoint: dcp,
+                                network_id: self.cfg.network_id,
+                                digest: hex32(&ddigest),
+                                committee: dsigner.committee.clone(),
+                                committee_root: dsigner.committee_root.clone(),
+                                committee_public_keys: dpks,
+                                next_committee: next.committee.clone(),
+                                inner_hash: ledger.inner_hash.clone(),
+                                seal_next_committee_root: ledger.next_committee_root.clone(),
+                                claim_root: ledger.claim_root.clone(),
+                                signatures: Vec::new(),
+                            };
+                            self.checkpoint_sign_own(&mut drec);
+                            self.v5.state.daily_checkpoints.insert(k, drec);
+                            changed = true;
+                        }
+                    }
                 }
             } else {
                 tracing::warn!(
@@ -1111,6 +1192,43 @@ impl Node {
         validator_id: &str,
         signature: &str,
     ) -> bool {
+        // Both checkpoints sign the same payload but may have different committees.
+        // Accept the signature into the daily record only if its own committee
+        // contains the signer and the signature verifies with that member's key.
+        let mut daily_added = false;
+        if let Some(d) = self.v5.state.daily_checkpoints.get_mut(&epoch) {
+            if hex32(&d.digest) == hex32(digest)
+                && !d.signatures.iter().any(|s| s.validator_id == validator_id)
+            {
+                if let Some(slot) = d.committee.iter().position(|c| c == validator_id) {
+                    if let (Some(msg), Some(pk)) = (d.statement(), d.committee_public_keys.get(slot)) {
+                        if verify_falcon_raw(pk, &msg, signature) {
+                            d.signatures.push(CheckpointStmtSig {
+                                validator_id: validator_id.to_string(),
+                                slot,
+                                signature: signature.to_string(),
+                            });
+                            daily_added = true;
+                        }
+                    }
+                }
+            }
+        }
+        if daily_added {
+            self.save_checkpoint_state();
+        }
+        let regular_added =
+            self.ingest_regular_checkpoint_sig(epoch, digest, validator_id, signature);
+        daily_added || regular_added
+    }
+
+    fn ingest_regular_checkpoint_sig(
+        &mut self,
+        epoch: u64,
+        digest: &str,
+        validator_id: &str,
+        signature: &str,
+    ) -> bool {
         let Some(rec) = self.v5.state.checkpoints.get_mut(&epoch) else {
             return false;
         };
@@ -1148,7 +1266,15 @@ impl Node {
     pub fn checkpoint_reannounce(&mut self) -> Vec<WireMsg> {
         let me = self.id.clone();
         let mut out = Vec::new();
-        for (e, rec) in self.v5.state.checkpoints.iter().rev().take(3) {
+        for (e, rec) in self
+            .v5
+            .state
+            .checkpoints
+            .iter()
+            .rev()
+            .take(3)
+            .chain(self.v5.state.daily_checkpoints.iter().rev().take(2))
+        {
             if let Some(s) = rec.signatures.iter().find(|s| s.validator_id == me) {
                 out.push(WireMsg::CheckpointSig {
                     epoch: *e,
@@ -1277,9 +1403,109 @@ impl Node {
         serde_json::json!({
             "schema": "falcon.base_claims.v1",
             "tip_height": self.tip_height,
+            "separate_evm_active": self.separate_evm_bridges_open(),
             "latest_checkpoint_epoch": self.v5.state.checkpoints.keys().next_back().copied(),
             "claims": claims,
         })
+    }
+
+    /// Query a daily checkpoint (stride 20 epochs ≈ 24h) for Ethereum Sepolia.
+    pub fn daily_checkpoint_query(&self, epoch: Option<u64>) -> serde_json::Value {
+        let rec = match epoch {
+            Some(e) => self.v5.state.daily_checkpoints.get(&e),
+            None => self.v5.state.daily_checkpoints.values().next_back(),
+        };
+        let first = self.v5.state.daily_checkpoints.keys().next().copied();
+        let latest = self.v5.state.daily_checkpoints.keys().next_back().copied();
+        match rec {
+            Some(r) => {
+                let mut v = r.to_json();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("found".into(), serde_json::json!(true));
+                    o.insert("first_daily_epoch".into(), serde_json::json!(first));
+                    o.insert("latest_daily_epoch".into(), serde_json::json!(latest));
+                }
+                v
+            }
+            None => serde_json::json!({
+                "found": false,
+                "error": "daily checkpoint not found",
+                "first_daily_epoch": first,
+                "latest_daily_epoch": latest,
+                "next_daily_epoch": epoch.and_then(|e| {
+                    self.v5.state.daily_checkpoints.range(e..).next().map(|(k, _)| *k)
+                }),
+            }),
+        }
+    }
+
+    /// List recorded Ethereum Sepolia `eth-wd-v2|` withdrawal and refund notes.
+    pub fn eth_claims_query(&self, account: Option<&str>) -> serde_json::Value {
+        let latest_mmr_size = self
+            .v5
+            .state
+            .checkpoints
+            .values()
+            .next_back()
+            .map(|c| c.checkpoint.mmr_size)
+            .unwrap_or(0);
+        let acct_filter = account.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let mut claims: Vec<serde_json::Value> = self
+            .bridge
+            .eth_pq_claims
+            .values()
+            .filter(|c| match acct_filter {
+                Some(a) => c.from.eq_ignore_ascii_case(a),
+                None => true,
+            })
+            .map(|c| {
+                let leaf_idx = self.header_mmr_leaf_index(c.height);
+                let cp_epoch = leaf_idx.and_then(|idx| {
+                    self.v5
+                        .state
+                        .daily_checkpoints
+                        .values()
+                        .find(|cp| cp.checkpoint.height > c.height && cp.checkpoint.mmr_size > idx)
+                        .map(|cp| cp.checkpoint.epoch)
+                });
+                let ready = leaf_idx.is_some_and(|idx| cp_epoch.is_some() && latest_mmr_size > idx);
+                serde_json::json!({
+                    "noteId": hex32(&c.note_id),
+                    "asset": c.asset,
+                    "from": c.from,
+                    "dest": format!("0x{}", c.dest.trim_start_matches("0x")),
+                    "amount": c.amount.to_string(),
+                    "isUsdc": c.is_usdc,
+                    "height": c.height,
+                    "isRefund": c.is_refund,
+                    "depositId": if c.deposit_id.is_empty() { serde_json::Value::Null } else { serde_json::json!(hex32(&c.deposit_id)) },
+                    "ready": ready,
+                    "checkpointEpoch": cp_epoch,
+                })
+            })
+            .collect();
+        claims.sort_by(|a, b| {
+            let ha = a["height"].as_u64().unwrap_or(0);
+            let hb = b["height"].as_u64().unwrap_or(0);
+            hb.cmp(&ha)
+        });
+        serde_json::json!({
+            "schema": "falcon.eth_claims.v1",
+            "tip_height": self.tip_height,
+            "latest_checkpoint_epoch": self.v5.state.checkpoints.keys().next_back().copied(),
+            "latest_daily_checkpoint_epoch": self.v5.state.daily_checkpoints.keys().next_back().copied(),
+            "claims": claims,
+        })
+    }
+
+    /// Build the exact JSON claim proof bundle expected by `FalconEthVault.claimWithdrawal`.
+    pub fn eth_withdrawal_proof(
+        &self,
+        note_id: &str,
+        epoch: Option<u64>,
+        cp_index: Option<u64>,
+    ) -> serde_json::Value {
+        self.evm_withdrawal_proof_inner(true, note_id, epoch, cp_index)
     }
 
     /// Build the exact JSON claim proof bundle expected by
@@ -1291,15 +1517,30 @@ impl Node {
         epoch: Option<u64>,
         cp_index: Option<u64>,
     ) -> serde_json::Value {
+        self.evm_withdrawal_proof_inner(false, note_id, epoch, cp_index)
+    }
+
+    fn evm_withdrawal_proof_inner(
+        &self,
+        is_eth: bool,
+        note_id: &str,
+        epoch: Option<u64>,
+        cp_index: Option<u64>,
+    ) -> serde_json::Value {
         let norm_note = note_id
             .trim()
             .trim_start_matches("0x")
             .trim_start_matches("0X")
             .to_ascii_lowercase();
-        let Some(entry) = self.bridge.base_claims.get(&norm_note) else {
+        let claims_map = if is_eth {
+            &self.bridge.eth_pq_claims
+        } else {
+            &self.bridge.base_claims
+        };
+        let Some(entry) = claims_map.get(&norm_note) else {
             return serde_json::json!({
                 "found": false,
-                "error": "unknown base withdrawal note_id",
+                "error": if is_eth { "unknown eth withdrawal note_id" } else { "unknown base withdrawal note_id" },
                 "noteId": note_id,
             });
         };
@@ -1319,6 +1560,18 @@ impl Node {
         // Pick the requested checkpoint epoch, or the earliest checkpoint whose
         // header MMR commits `entry.height` (`height > entry.height && mmr_size > leaf_idx`).
         let cp_rec = match epoch {
+            Some(e) if is_eth => self
+                .v5
+                .state
+                .daily_checkpoints
+                .get(&e)
+                .or_else(|| self.v5.state.checkpoints.get(&e)),
+            None if is_eth => self
+                .v5
+                .state
+                .daily_checkpoints
+                .values()
+                .find(|cp| cp.checkpoint.height > entry.height && cp.checkpoint.mmr_size > leaf_idx),
             Some(e) => self.v5.state.checkpoints.get(&e),
             None => self
                 .v5
@@ -1369,6 +1622,18 @@ impl Node {
                 .get(crate::bridge::RAIL_USDC)
                 .map(|r| r.claim_leaves.len())
                 .unwrap_or(0);
+            let base_eth_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_BASE_ETH)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
+            let base_usdc_n = self
+                .bridge
+                .rails
+                .get(crate::bridge::RAIL_BASE_USDC)
+                .map(|r| r.claim_leaves.len())
+                .unwrap_or(0);
             BaseHeaderOpening {
                 height: l.height,
                 ledger_hash: l.ledger_hash.clone(),
@@ -1378,6 +1643,8 @@ impl Node {
                 header_mmr_root: l.header_mmr_root.clone(),
                 eth_leaf_count: eth_n,
                 usdc_leaf_count: usdc_n,
+                base_eth_leaf_count: base_eth_n,
+                base_usdc_leaf_count: base_usdc_n,
             }
         } else {
             return serde_json::json!({
@@ -1392,6 +1659,8 @@ impl Node {
         for (asset, cap) in [
             (crate::bridge::RAIL_ETH, opening.eth_leaf_count),
             (crate::bridge::RAIL_USDC, opening.usdc_leaf_count),
+            (crate::bridge::RAIL_BASE_ETH, opening.base_eth_leaf_count),
+            (crate::bridge::RAIL_BASE_USDC, opening.base_usdc_leaf_count),
         ] {
             let Some(r) = self.bridge.rails.get(asset) else { continue };
             for h in r.claim_leaves.iter().take(cap) {
@@ -2038,12 +2307,12 @@ mod tests {
             // Before 3 days with empty credit_to -> rejected
             assert!(bs.resolve_base_deposit(
                 "ETH", &"dd".repeat(32), sender_hex, &format!("0x{}", "22".repeat(20)),
-                "", 1000, 1_700_000_000, 10, "0x04", 1_700_000_000 + 3 * 86_400, 10, &view
+                "", 1000, 1_700_000_000, 10, "0x04", 1_700_000_000 + 3 * 86_400, 10, false, &view
             ).is_err());
             // After 3 days with empty credit_to -> refund leaf committed
             let out = bs.resolve_base_deposit(
                 "ETH", &"dd".repeat(32), sender_hex, &format!("0x{}", "22".repeat(20)),
-                "", 1000, 1_700_000_000, 10, "0x04", 1_700_000_000 + 3 * 86_400 + 1, 10, &view
+                "", 1000, 1_700_000_000, 10, "0x04", 1_700_000_000 + 3 * 86_400 + 1, 10, false, &view
             ).unwrap();
             assert!(matches!(out, crate::bridge::V3Outcome::Refund { .. }));
         }
@@ -2579,4 +2848,150 @@ mod tests {
         assert!(!joiner.import_header_mmr_from_snapshot(&bare_loaded));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn separate_evm_bridges_eth_pq_and_base_isolation() {
+        // Activate separate EVM bridges at height 2 for this test thread.
+        crate::params_v2::TEST_SEPARATE_EVM_BRIDGES_HEIGHT.with(|c| c.set(Some(2)));
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::params_v2::TEST_SEPARATE_EVM_BRIDGES_HEIGHT.with(|c| c.set(None));
+            }
+        }
+        let _g = Guard;
+
+        let mut cfg = crate::ChainConfig::default();
+        cfg.network_id = 9101;
+        let mut node = Node::new("n0", cfg, crate::crypto::KeyRing::default(), &[]);
+        node.qc_header_version = 4;
+        node.qc_start_height = 1;
+        node.header_mmr_from_height = 1;
+        node.tip_height = 1; // next height = 2 (active)
+
+        let alice_dest = hex::encode(crate::btc_spv::dest_id20("alice"));
+        let sender = "0x1111111111111111111111111111111111111111";
+
+        // 1. Base deposit must mint BASE_ETH / BASE_USDC.
+        // A legacy-named deposit from the Base watcher (e.g. queued across activation)
+        // is mapped to the Base-only asset, never to Ethereum-backed ETH.
+        let bob_dest = hex::encode(crate::btc_spv::dest_id20("bob"));
+        node.base_deposit("watcher-eth", "ETH", &"11".repeat(32), sender, &bob_dest, "bob", 500, 100, 10, "0x01")
+            .expect("legacy-named Base deposit maps to BASE_ETH");
+        assert_eq!(node.defi.asset_bal("bob", "BASE_ETH"), 500);
+        assert_eq!(node.defi.asset_bal("bob", "ETH"), 0);
+        assert!(node
+            .base_deposit("watcher-eth", "BTC", &"13".repeat(32), sender, &alice_dest, "alice", 500, 100, 10, "0x01")
+            .is_err());
+        node.base_deposit("watcher-eth", "BASE_ETH", &"12".repeat(32), sender, &alice_dest, "alice", 500, 100, 10, "0x02")
+            .expect("BASE_ETH deposit mints");
+        node.base_deposit("watcher-eth", "BASE_USDC", &"13".repeat(32), sender, &alice_dest, "alice", 250, 100, 11, "0x03")
+            .expect("BASE_USDC deposit mints");
+        assert_eq!(node.defi.asset_bal("alice", "BASE_ETH"), 500);
+        assert_eq!(node.defi.asset_bal("alice", "BASE_USDC"), 250);
+        assert_eq!(node.defi.asset_bal("alice", "ETH"), 0);
+
+        // 2. Ethereum PQ deposit must mint ETH / USDC (and reject BASE_ETH)
+        assert!(node
+            .eth_pq_deposit("watcher-eth", "BASE_ETH", &"21".repeat(32), sender, &alice_dest, "alice", 700, 100, 20, "0x04")
+            .is_err());
+        node.eth_pq_deposit("watcher-eth", "ETH", &"22".repeat(32), sender, &alice_dest, "alice", 700, 100, 20, "0x05")
+            .expect("ETH pq deposit mints");
+        node.eth_pq_deposit("watcher-eth", "USDC", &"23".repeat(32), sender, &alice_dest, "alice", 300, 100, 21, "0x06")
+            .expect("USDC pq deposit mints");
+        assert_eq!(node.defi.asset_bal("alice", "ETH"), 700);
+        assert_eq!(node.defi.asset_bal("alice", "USDC"), 300);
+
+        // 3. Withdrawals stay strictly isolated: BaseWithdraw burns only BASE_ETH/BASE_USDC,
+        //    EthPqWithdraw burns only ETH/USDC, and their claim leaves carry distinct prefixes.
+        assert!(node.base_withdraw("ETH", "alice", 100, sender).is_err());
+        assert!(node.eth_pq_withdraw("BASE_ETH", "alice", 100, sender).is_err());
+
+        let base_note = node.base_withdraw("BASE_ETH", "alice", 200, sender).expect("base withdraw BASE_ETH");
+        let eth_note = node.eth_pq_withdraw("ETH", "alice", 400, sender).expect("eth pq withdraw ETH");
+
+        assert_eq!(node.defi.asset_bal("alice", "BASE_ETH"), 300);
+        assert_eq!(node.defi.asset_bal("alice", "ETH"), 300);
+        assert!(node.bridge.base_claims.contains_key(&base_note));
+        assert!(node.bridge.eth_pq_claims.contains_key(&eth_note));
+        assert_ne!(
+            node.bridge.base_claims[&base_note].leaf_hex,
+            node.bridge.eth_pq_claims[&eth_note].leaf_hex
+        );
+
+        // Verify claim leaves in evm_claim_leaves include both ETH and BASE_ETH rails!
+        let leaves = crate::lc::evm_claim_leaves(&node.bridge);
+        assert_eq!(leaves.len(), 2);
+    }
+
+    #[test]
+    fn separate_evm_activation_migrates_outstanding_base_balances_once() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::params_v2::TEST_SEPARATE_EVM_BRIDGES_HEIGHT.with(|c| c.set(None));
+            }
+        }
+        let _g = Guard;
+        crate::params_v2::TEST_SEPARATE_EVM_BRIDGES_HEIGHT.with(|c| c.set(Some(100)));
+        let mut cfg = crate::ChainConfig::default();
+        cfg.network_id = 9101;
+        let mut node = Node::new("n0", cfg, crate::crypto::KeyRing::default(), &[]);
+        node.qc_header_version = 4;
+        node.qc_start_height = 1;
+        node.header_mmr_from_height = 1;
+        node.tip_height = 10;
+
+        let alice_dest = hex::encode(crate::btc_spv::dest_id20("alice"));
+        let sender = "0x1111111111111111111111111111111111111111";
+        let unit = 100_000_000_000_000u64; // 0.0001 ETH
+        // Independent Ethereum-backed balance must remain ETH.
+        node.defi.credit_asset("alice", "ETH", 20 * unit);
+        for id in ["31", "32"] {
+            node.base_deposit("watcher-eth", "ETH", &id.repeat(32), sender, &alice_dest, "alice", 5 * unit, 100, 10, "0x01").unwrap();
+        }
+        node.base_deposit("watcher-eth", "USDC", &"33".repeat(32), sender, &alice_dest, "alice", 900, 100, 10, "0x03").unwrap();
+        node.base_withdraw("ETH", "alice", 5 * unit, sender).unwrap();
+        node.base_withdraw("ETH", "alice", 2 * unit, sender).unwrap();
+        node.base_withdraw("USDC", "alice", 100, sender).unwrap();
+        let old_claims = node.bridge.base_claims.clone();
+
+        let mut bridge = node.bridge.clone();
+        let mut defi = node.defi.clone();
+        node.separate_evm_ledger_hook(&mut bridge, &mut defi, 99);
+        assert!(!bridge.separate_evm_migrated);
+        assert_eq!(defi.asset_bal("alice", "BASE_ETH"), 0);
+
+        node.separate_evm_ledger_hook(&mut bridge, &mut defi, 100);
+        assert_eq!(defi.asset_bal("alice", "BASE_ETH"), 3 * unit);
+        assert_eq!(defi.asset_bal("alice", "ETH"), 20 * unit);
+        assert_eq!(defi.asset_bal("alice", "BASE_USDC"), 800);
+        assert_eq!(defi.asset_bal("alice", "USDC"), 0);
+        assert_eq!(bridge.base_claims, old_claims);
+
+        // Later blocks must not convert newly deposited Ethereum funds.
+        defi.credit_asset("alice", "ETH", 7 * unit);
+        defi.debit_asset("alice", "BASE_ETH", unit).unwrap();
+        node.separate_evm_ledger_hook(&mut bridge, &mut defi, 101);
+        assert_eq!(defi.asset_bal("alice", "ETH"), 27 * unit);
+        assert_eq!(defi.asset_bal("alice", "BASE_ETH"), 2 * unit);
+    }
+
+    #[test]
+    fn separate_evm_migration_caps_transferred_balances() {
+        use crate::bridge::{BaseDepositResolution, BridgeState};
+        let mut bridge = BridgeState::default();
+        let mut defi = crate::defi::DefiState::default();
+        bridge.base_deposits.insert("01".repeat(32), BaseDepositResolution::Mint {
+            asset: "ETH".into(), amount: 100, credit_to: "alice".into(),
+            base_block: 1, tx_hash: String::new(),
+        });
+        defi.credit_asset("alice", "ETH", 40);
+        defi.credit_asset("bob", "ETH", 60);
+        bridge.migrate_separate_evm_balances(&mut defi);
+        assert_eq!(defi.asset_bal("alice", "ETH"), 0);
+        assert_eq!(defi.asset_bal("alice", "BASE_ETH"), 40);
+        assert_eq!(defi.asset_bal("bob", "ETH"), 60);
+    }
+
 }

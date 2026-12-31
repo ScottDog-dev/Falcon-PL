@@ -16,6 +16,10 @@ pub const RAIL_BTC: &str = "BTC";
 pub const RAIL_ETH: &str = "ETH";
 pub const RAIL_BNB: &str = "BNB";
 pub const RAIL_USDC: &str = "USDC";
+/// Base Sepolia separate wrapped assets (created lazily at
+/// `separate_evm_bridges_from_height`, so pre-activation roots stay unchanged).
+pub const RAIL_BASE_ETH: &str = "BASE_ETH";
+pub const RAIL_BASE_USDC: &str = "BASE_USDC";
 /// BRIDGE: Bitcoin testnet4 rail for the BitVM2 operator bridge. Created at
 /// `TESTNET_2300_BRIDGE_FROM_HEIGHT` (not a genesis rail, so snapshots/roots
 /// before the bridge height are unchanged). The legacy `BTC` rail follows
@@ -2941,6 +2945,47 @@ impl RailState {
         Ok(leaf)
     }
 
+    /// Ethereum Sepolia PQ bridge: append an `eth-wd-v2|` withdraw/refund leaf
+    /// (matching FalconEthVault.withdrawalLeaf) to claim_leaves / claim_root.
+    pub fn record_eth_pq_withdraw(
+        &mut self,
+        note_id: &str,
+        dest_eth: &str,
+        amount: u64,
+        usdc: bool,
+    ) -> Result<[u8; 32], String> {
+        let dest20 = crate::evm_spv::parse_eth_addr(dest_eth)?;
+        let mut note = [0u8; 32];
+        let nb = hex::decode(note_id.trim().trim_start_matches("0x").trim_start_matches("0X"))
+            .map_err(|e| e.to_string())?;
+        if nb.len() != 32 {
+            return Err("note_id must be 32-byte hex".into());
+        }
+        note.copy_from_slice(&nb);
+        let leaf = crate::evm_spv::eth_pq_withdraw_leaf(&note, &dest20, amount, usdc);
+        self.claim_leaves.push(hex::encode(leaf));
+        let leaves: Vec<[u8; 32]> = self
+            .claim_leaves
+            .iter()
+            .filter_map(|h| {
+                let b = hex::decode(h).ok()?;
+                if b.len() != 32 {
+                    return None;
+                }
+                let mut a = [0u8; 32];
+                a.copy_from_slice(&b);
+                Some(a)
+            })
+            .collect();
+        if !leaves.is_empty() {
+            let idx = leaves.len() - 1;
+            if let Ok((root, _)) = crate::evm_spv::build_tree(&leaves, idx) {
+                self.claim_root = root;
+            }
+        }
+        Ok(leaf)
+    }
+
     pub fn finalize_claims(&mut self, tip: u64, window: u64) {
         for c in self.bitvm_claims.values_mut() {
             if c.status == ClaimStatus::Pending && tip.saturating_sub(c.open_height) >= window {
@@ -3032,6 +3077,17 @@ pub struct BridgeState {
     /// -> mint or refund. Omitted while empty so pre-v5 state roots stay identical.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_deposits: BTreeMap<String, BaseDepositResolution>,
+    /// Ethereum Sepolia PQ bridge: withdrawal and refund leaves (`eth-wd-v2|`)
+    /// keyed by lowercase 64-char note_id hex. Omitted while empty so earlier
+    /// state roots and snapshots stay byte-identical.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub eth_pq_claims: BTreeMap<String, BaseClaimEntry>,
+    /// Ethereum Sepolia PQ bridge: resolved deposit_id -> mint or refund.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub eth_pq_deposits: BTreeMap<String, BaseDepositResolution>,
+    /// Set once when pre-split Base balances have been converted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub separate_evm_migrated: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -3081,6 +3137,9 @@ pub const BASE_BRIDGE_NOT_ACTIVE: &str = "base bridge not active yet";
 pub const BASE_DEPOSIT_ALREADY_RESOLVED: &str = "base deposit already resolved";
 pub const BASE_DEPOSIT_DEST_UNRESOLVED: &str = "base deposit dest unresolved";
 pub const BASE_DEPOSIT_NOT_EXPIRED: &str = "base deposit refund not expired yet";
+pub const ETH_PQ_BRIDGE_NOT_ACTIVE: &str = "eth pq bridge not active yet";
+pub const ETH_PQ_DEPOSIT_ALREADY_RESOLVED: &str = "eth pq deposit already resolved";
+pub const ETH_PQ_DEPOSIT_DEST_UNRESOLVED: &str = "eth pq deposit dest unresolved";
 
 /// Metadata for a Base Sepolia `base-wd-v1|` withdrawal or refund leaf committed
 /// in Falcon's `claim_root`.
@@ -3803,10 +3862,29 @@ impl BridgeState {
         tx_hash: &str,
         now_secs: u64,
         ledger_height: u64,
+        separate_active: bool,
         view: &V3CreditView<'_>,
     ) -> Result<V3Outcome, String> {
-        if asset != RAIL_ETH && asset != RAIL_USDC {
+        // The authorized Base watcher only observes the Base vault. Accept its
+        // pre-split asset names after activation so deposits already queued when
+        // the upgrade activates are not lost, but always credit the Base-only asset.
+        let asset = match (separate_active, asset) {
+            (true, RAIL_ETH) => RAIL_BASE_ETH,
+            (true, RAIL_USDC) => RAIL_BASE_USDC,
+            _ => asset,
+        };
+        let valid_asset = if separate_active {
+            asset == RAIL_BASE_ETH || asset == RAIL_BASE_USDC
+        } else {
+            asset == RAIL_ETH || asset == RAIL_USDC
+        };
+        if !valid_asset {
             return Err(format!("base deposit unsupported asset {asset}"));
+        }
+        if separate_active {
+            self.rails
+                .entry(asset.to_string())
+                .or_insert_with(|| RailState::new(asset));
         }
         if amount == 0 {
             return Err("base deposit amount 0".into());
@@ -3858,7 +3936,7 @@ impl BridgeState {
         // Refund path: either expired (> 3 days) or non-creditable / overflowing account.
         let note = crate::evm_spv::base_refund_note_id(&id);
         let note_hex = hex::encode(note);
-        let usdc = asset == RAIL_USDC;
+        let usdc = asset == RAIL_USDC || asset == RAIL_BASE_USDC;
         let leaf = {
             let rail_st = self.rail_mut(asset)?;
             rail_st.record_base_withdraw(&note_hex, &sender_hex, amount, usdc)?
@@ -3895,6 +3973,163 @@ impl BridgeState {
             refund_to: sender_hex,
             note_id: note,
         })
+    }
+
+    /// Resolve one Ethereum Sepolia `FalconEthVault` deposit to a mint
+    /// (`ETH` / `USDC`) or an `eth-wd-v2|` refund leaf.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_eth_pq_deposit(
+        &mut self,
+        asset: &str,
+        deposit_id: &str,
+        sender: &str,
+        dest20_hex: &str,
+        credit_to: &str,
+        amount: u64,
+        deposit_timestamp: u64,
+        eth_block: u64,
+        tx_hash: &str,
+        now_secs: u64,
+        ledger_height: u64,
+        view: &V3CreditView<'_>,
+    ) -> Result<V3Outcome, String> {
+        if asset != RAIL_ETH && asset != RAIL_USDC {
+            return Err(format!("eth pq deposit unsupported asset {asset}"));
+        }
+        if amount == 0 {
+            return Err("eth pq deposit amount 0".into());
+        }
+        let id = parse_v3_deposit_id(deposit_id)?;
+        let id_hex = v3_deposit_id_hex(&id);
+        if self.eth_pq_deposits.contains_key(&id_hex) {
+            return Err(ETH_PQ_DEPOSIT_ALREADY_RESOLVED.into());
+        }
+        let sender20 = crate::evm_spv::parse_eth_addr(sender)?;
+        let dest20 = crate::evm_spv::parse_eth_addr(dest20_hex)?;
+        let sender_hex = hex::encode(sender20);
+        let tx_norm = tx_hash.trim().trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+        let expired = now_secs > deposit_timestamp.saturating_add(ETH_V3_DEPOSIT_EXPIRY_SECS);
+        let credit_trim = credit_to.trim();
+
+        let minted_to = if !expired {
+            if credit_trim.is_empty() || crate::btc_spv::dest_id20(credit_trim) != dest20 {
+                return Err(ETH_PQ_DEPOSIT_DEST_UNRESOLVED.into());
+            }
+            v3_creditable_account(credit_trim)
+                .filter(|name| (view.balance_of)(name, asset).checked_add(amount).is_some())
+        } else {
+            None
+        };
+
+        if let Some(name) = minted_to {
+            {
+                let rail_st = self.rail_mut(asset)?;
+                rail_st.total_minted = rail_st.total_minted.saturating_add(amount);
+            }
+            self.eth_pq_deposits.insert(
+                id_hex,
+                BaseDepositResolution::Mint {
+                    asset: asset.to_string(),
+                    amount,
+                    credit_to: name.clone(),
+                    base_block: eth_block,
+                    tx_hash: tx_norm,
+                },
+            );
+            return Ok(V3Outcome::Mint {
+                asset: asset.to_string(),
+                amount,
+                credit_to: name,
+            });
+        }
+
+        let note = crate::evm_spv::base_refund_note_id(&id);
+        let note_hex = hex::encode(note);
+        let usdc = asset == RAIL_USDC;
+        let leaf = {
+            let rail_st = self.rail_mut(asset)?;
+            rail_st.record_eth_pq_withdraw(&note_hex, &sender_hex, amount, usdc)?
+        };
+        self.eth_pq_claims.insert(
+            note_hex.clone(),
+            BaseClaimEntry {
+                note_id: note_hex.clone(),
+                asset: asset.to_string(),
+                from: String::new(),
+                dest: sender_hex.clone(),
+                amount,
+                is_usdc: usdc,
+                height: ledger_height,
+                leaf_hex: hex::encode(leaf),
+                is_refund: true,
+                deposit_id: id_hex.clone(),
+            },
+        );
+        self.eth_pq_deposits.insert(
+            id_hex,
+            BaseDepositResolution::Refund {
+                asset: asset.to_string(),
+                amount,
+                refund_to: sender_hex.clone(),
+                note_id: note_hex,
+                base_block: eth_block,
+                tx_hash: tx_norm,
+            },
+        );
+        Ok(V3Outcome::Refund {
+            asset: asset.to_string(),
+            amount,
+            refund_to: sender_hex,
+            note_id: note,
+        })
+    }
+
+    /// One-time activation migration. Each account's outstanding legacy Base
+    /// credit is its Base mints in ETH/USDC less its Base withdrawals in that
+    /// asset. Convert that amount to the separate Base asset, capped by the
+    /// account's current balance. Refunds never minted and are not subtracted.
+    /// Existing Base claims remain unchanged and claimable.
+    pub fn migrate_separate_evm_balances(&mut self, defi: &mut crate::defi::DefiState) {
+        if self.separate_evm_migrated {
+            return;
+        }
+        let mut net: BTreeMap<(String, String), i128> = BTreeMap::new();
+        for d in self.base_deposits.values() {
+            if let BaseDepositResolution::Mint { asset, amount, credit_to, .. } = d {
+                if asset == RAIL_ETH || asset == RAIL_USDC {
+                    *net.entry((credit_to.clone(), asset.clone())).or_default() += *amount as i128;
+                }
+            }
+        }
+        for c in self.base_claims.values() {
+            if !c.is_refund && (c.asset == RAIL_ETH || c.asset == RAIL_USDC) {
+                if let Some(n) = net.get_mut(&(c.from.clone(), c.asset.clone())) {
+                    *n -= c.amount as i128;
+                }
+            }
+        }
+        for ((account, asset), n) in net {
+            if n <= 0 {
+                continue;
+            }
+            let target = if asset == RAIL_ETH { RAIL_BASE_ETH } else { RAIL_BASE_USDC };
+            let amount = (n.min(u64::MAX as i128) as u64)
+                .min(defi.asset_bal(&account, &asset))
+                .min(u64::MAX - defi.asset_bal(&account, target));
+            if amount == 0 || defi.debit_asset(&account, &asset, amount).is_err() {
+                continue;
+            }
+            defi.credit_asset(&account, target, amount);
+            if let Some(old) = self.rails.get_mut(&asset) {
+                old.total_minted = old.total_minted.saturating_sub(amount);
+            }
+            let new = self
+                .rails
+                .entry(target.to_string())
+                .or_insert_with(|| RailState::new(target));
+            new.total_minted = new.total_minted.saturating_add(amount);
+        }
+        self.separate_evm_migrated = true;
     }
 
     pub fn rail_mut(&mut self, asset: &str) -> Result<&mut RailState, String> {

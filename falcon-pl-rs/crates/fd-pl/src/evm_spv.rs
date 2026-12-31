@@ -267,6 +267,20 @@ pub fn withdraw_leaf(note32: &[u8; 32], dest20: &[u8; 20], amount: u64, usdc: bo
 
 /// Base Sepolia chain ID (OP-Stack testnet).
 pub const BASE_SEPOLIA_CHAIN_ID: u64 = 84532;
+/// Ethereum Sepolia chain ID.
+pub const ETH_SEPOLIA_CHAIN_ID: u64 = 11155111;
+
+/// Must match FalconEthVault.withdrawalLeaf:
+/// sha256("eth-wd-v2|" || note32 || dest20 || uint64_be || flag).
+pub fn eth_pq_withdraw_leaf(note32: &[u8; 32], dest20: &[u8; 20], amount: u64, usdc: bool) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(10 + 32 + 20 + 8 + 1);
+    buf.extend_from_slice(b"eth-wd-v2|");
+    buf.extend_from_slice(note32);
+    buf.extend_from_slice(dest20);
+    buf.extend_from_slice(&amount.to_be_bytes());
+    buf.push(if usdc { 1 } else { 0 });
+    Sha256::digest(&buf).into()
+}
 
 /// Must match FalconBaseVault.withdrawalLeaf:
 /// sha256("base-wd-v1|" || note32 || dest20 || uint64_be || flag).

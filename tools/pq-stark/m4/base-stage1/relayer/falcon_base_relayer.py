@@ -57,8 +57,11 @@ def cast(*args, rpc=None):
 
 # ---------------------------------------------------------------- Falcon node
 
-def fetch_http(base: str, epoch: int | None):
-    path = "/checkpoints/latest" if epoch is None else f"/checkpoint/{epoch}"
+def fetch_http(base: str, epoch: int | None, daily: bool = False):
+    if daily:
+        path = "/daily-checkpoints/latest" if epoch is None else f"/daily-checkpoint/{epoch}"
+    else:
+        path = "/checkpoints/latest" if epoch is None else f"/checkpoint/{epoch}"
     with urllib.request.urlopen(base.rstrip("/") + path, timeout=20) as r:
         return json.loads(r.read().decode())
 
@@ -90,9 +93,9 @@ def fetch_rpc(addr: str, epoch: int | None):
     raise RuntimeError(f"no checkpoint reply from {addr}")
 
 
-def fetch_checkpoint(node: str, epoch: int | None):
+def fetch_checkpoint(node: str, epoch: int | None, daily: bool = False):
     if node.startswith("http://") or node.startswith("https://"):
-        return fetch_http(node, epoch)
+        return fetch_http(node, epoch, daily=daily)
     if node.startswith("file://"):  # offline fixture for tests
         base = Path(node[7:])
         p = base / ("latest.json" if epoch is None else f"epoch{epoch}.json")
@@ -201,7 +204,9 @@ def export_prover_dir(cp: dict, out: Path) -> None:
 def prove(args, hdr_dir: Path, work: Path, epoch: int) -> Path:
     work.mkdir(parents=True, exist_ok=True)
     inner = work / f"inner_epoch{epoch}.txt"
-    proof = STAGE1 / "proofs" / f"relayer_epoch{epoch}.json"
+    # Daily Ethereum and hourly Base proofs for the same epoch have different signers.
+    prefix = "eth_daily_relayer_epoch" if args.daily_stride > 1 else "relayer_epoch"
+    proof = STAGE1 / "proofs" / f"{prefix}{epoch}.json"
     if args.reuse_proof and proof.exists():
         log(f"reusing existing proof {proof}")
         return proof
@@ -306,18 +311,55 @@ def one_pass(args, state: dict) -> bool:
             left = next_pending["submitted_at"] + win - now_chain
             log(f"oldest pending epoch {next_pending['epoch']} challenge window closes in {max(left, 0)}s")
 
-    # Pipelined submission: do not wait for earlier pending checkpoints to finalize.
-    nxt = latest["epoch"] + 1
-    cp = fetch_checkpoint(args.node, nxt)
-    if not cp.get("found"):
-        log(f"epoch {nxt} not available on the Falcon node yet (latest there: {cp.get('latest_epoch')})")
-        return did_work
+    # Daily / throttled cadence (used by Ethereum Sepolia to post once a day).
+    if args.min_post_interval > 0:
+        elapsed = chain_time(args.rpc) - latest["submitted_at"]
+        if elapsed < args.min_post_interval:
+            log(f"daily throttle: {args.min_post_interval - elapsed}s until next post window")
+            return did_work
+
+    if args.daily_stride > 1:
+        # Daily cadence: always the next multiple of the stride above the last posted epoch.
+        # The deploy anchor (e.g. epoch 1316) is not itself a multiple of the stride, so this
+        # must not depend on latest % stride == 0, and must never fall back to hourly epochs.
+        nxt_daily = (latest["epoch"] // args.daily_stride + 1) * args.daily_stride
+        try:
+            cp = fetch_checkpoint(args.node, nxt_daily, daily=True)
+        except Exception:
+            cp = {}
+        # Before activation no daily checkpoints exist. Start at the first one the
+        # node created after activation, without ever switching to hourly checkpoints.
+        later = cp.get("next_daily_epoch")
+        if not cp.get("found") and later is not None and int(later) > nxt_daily:
+            later = int(later)
+            if later % args.daily_stride == 0:
+                nxt_daily = later
+                cp = fetch_checkpoint(args.node, nxt_daily, daily=True)
+        if cp.get("found"):
+            nxt = nxt_daily
+        else:
+            log(f"daily epoch {nxt_daily} not available yet (latest daily: {cp.get('latest_daily_epoch')})")
+            return did_work
+    else:
+        # Pipelined submission: do not wait for earlier pending checkpoints to finalize.
+        nxt = latest["epoch"] + 1
+        cp = fetch_checkpoint(args.node, nxt)
+        if not cp.get("found"):
+            log(f"epoch {nxt} not available on the Falcon node yet (latest there: {cp.get('latest_epoch')})")
+            return did_work
     if int(cp["epoch"]) != nxt:
         raise RuntimeError(f"node returned epoch {cp['epoch']} for requested {nxt}")
     if not cp.get("threshold_met"):
         log(f"epoch {nxt}: {cp.get('signature_count')} signatures, waiting for 4-of-6")
         return False
     log(f"epoch {nxt} h={cp['height']} sigs={cp['signature_count']} committee_root={cp['committee_root']}")
+    if args.daily_stride > 1:
+        raw_cp = cast("call", args.bridge, "checkpoint(uint256)((uint64,uint64,uint64,bytes32,bytes32,bytes32,uint64,bool,bool))", str(latest["index"]), rpc=args.rpc)
+        expected = raw_cp.replace("(", "").replace(")", "").split(",")[5].strip().lower()
+        actual = "0x" + str(cp["committee_root"]).lower().removeprefix("0x")
+        if actual != expected:
+            log(f"daily epoch {nxt}: committee root {actual} does not match bridge {expected}; not proving")
+            return did_work
     hdr = Path(args.work) / f"epoch{nxt}" / f"h{cp['height']}"
     export_prover_dir(cp, hdr)
     proof = prove(args, hdr, Path(args.work) / "proofs", nxt)
@@ -360,6 +402,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="simulate only; broadcast nothing")
     ap.add_argument("--once", action="store_true", help="one pass, then exit")
     ap.add_argument("--interval", type=int, default=60, help="loop sleep seconds")
+    ap.add_argument("--daily-stride", type=int, default=1, help="epoch stride for daily checkpoints (20 for Ethereum Sepolia)")
+    ap.add_argument("--min-post-interval", type=int, default=0, help="minimum seconds between checkpoint posts (86400 for daily Ethereum)")
     ap.add_argument("--reuse-proof", action="store_true", help="reuse proofs/relayer_epoch<N>.json if present")
     ap.add_argument("--summary", default="", help="write a JSON summary of transactions")
     args = ap.parse_args()
