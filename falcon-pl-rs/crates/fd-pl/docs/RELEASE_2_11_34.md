@@ -1,4 +1,4 @@
-# Falcon PL v2.11.34 (Draft — Unarmed Activation Height)
+# Falcon PL v2.11.34
 
 ## Summary
 Separates Ethereum Sepolia and Base Sepolia bridge assets on Falcon so both post-quantum bridges run independently side by side, each backed exclusively by its own non-custodial vault:
@@ -8,8 +8,7 @@ Separates Ethereum Sepolia and Base Sepolia bridge assets on Falcon so both post
 
 ## Consensus & Activation
 - Height-gated by `TESTNET_2300_SEPARATE_EVM_BRIDGES_FROM_HEIGHT` in `params_v2.rs`.
-- **Currently unarmed (`u64::MAX`)** in this draft PR so it does not interfere with the `v2.11.33` (`TESTNET_2300_BTC_ANY_AMOUNT_FROM_HEIGHT = 1_586_400`) rollout.
-- Set `TESTNET_2300_SEPARATE_EVM_BRIDGES_FROM_HEIGHT` to an approved future epoch boundary (e.g. >= 18–24h after release) before tagging `v2.11.34`.
+- **Armed at `1_588_800`** (epoch 1324), 2,400 blocks after BTC any-amount activation at `1_586_400` (epoch 1322). Approved by Scott on 31 Dec 2026.
 
 ## New Endpoints & CLI
 - Node read-only HTTP: `/eth-claims`, `/eth-withdrawal-proof/<note_id>`, `/daily-checkpoints/latest`, `/daily-checkpoint/<epoch>`.

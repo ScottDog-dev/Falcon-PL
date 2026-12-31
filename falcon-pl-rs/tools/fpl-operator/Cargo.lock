@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "fd-pl-bitvm2"
-version = "2.11.33"
+version = "2.11.34"
 dependencies = [
  "ark-bn254",
  "ark-crypto-primitives",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "fd-pl-graph"
-version = "2.11.33"
+version = "2.11.34"
 dependencies = [
  "bitcoin",
  "hex",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "fd-pl-snark"
-version = "2.11.33"
+version = "2.11.34"
 dependencies = [
  "anyhow",
  "ark-bn254",

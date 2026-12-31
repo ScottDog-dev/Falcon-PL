@@ -319,9 +319,9 @@ pub fn btc_any_amount_from_height(network_id: u32) -> u64 {
 /// Public testnet (2300) activation height for separate Ethereum/Base bridge
 /// tokens (`ETH`/`USDC` backed by Ethereum Sepolia `FalconEthVault` with
 /// `eth-wd-v2|` leaves; `BASE_ETH`/`BASE_USDC` backed by Base Sepolia
-/// `FalconBaseVault` with `base-wd-v1|` leaves). Unarmed draft until Scott
-/// picks a go-live height for v2.11.34.
-pub const TESTNET_2300_SEPARATE_EVM_BRIDGES_FROM_HEIGHT: u64 = u64::MAX;
+/// `FalconBaseVault` with `base-wd-v1|` leaves). Armed at epoch 1324
+/// (1324 * 1200 = 1,588,800), after BTC any-amount activation at 1,586,400, approved by Scott 31 Dec 2026.
+pub const TESTNET_2300_SEPARATE_EVM_BRIDGES_FROM_HEIGHT: u64 = 1_588_800;
 
 /// Height from which `BASE_ETH` / `BASE_USDC` separate Base rails and
 /// `TxBody::EthPqWithdraw` / `TxBody::EthPqDeposit` (`eth-wd-v2|`) are active.
