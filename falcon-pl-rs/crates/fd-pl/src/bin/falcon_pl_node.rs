@@ -10962,6 +10962,20 @@ async fn checkpoint_http_serve(shared: Arc<Shared>, listen: String) {
                 }
             } else if let Some(rest) = path.strip_prefix("/resolve-dest20/") {
                 (200, shared.node.lock().resolve_dest20(rest))
+            } else if path == "/daily-checkpoints/latest" || path == "/daily-checkpoint/latest" {
+                (200, shared.node.lock().daily_checkpoint_query(None))
+            } else if let Some(rest) = path.strip_prefix("/daily-checkpoint/") {
+                match rest.parse::<u64>() {
+                    Ok(e) => (200, shared.node.lock().daily_checkpoint_query(Some(e))),
+                    Err(_) => (400, serde_json::json!({"error": "epoch must be an integer"})),
+                }
+            } else if path == "/eth-claims" {
+                let acct = qparam("account");
+                (200, shared.node.lock().eth_claims_query(acct.as_deref()))
+            } else if let Some(rest) = path.strip_prefix("/eth-withdrawal-proof/") {
+                let epoch = qparam("epoch").and_then(|s| s.parse::<u64>().ok());
+                let cp_index = qparam("cp_index").and_then(|s| s.parse::<u64>().ok());
+                (200, shared.node.lock().eth_withdrawal_proof(rest, epoch, cp_index))
             } else if path == "/base-claims" {
                 let acct = qparam("account");
                 (200, shared.node.lock().base_claims_query(acct.as_deref()))

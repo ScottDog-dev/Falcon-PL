@@ -57,8 +57,11 @@ def cast(*args, rpc=None):
 
 # ---------------------------------------------------------------- Falcon node
 
-def fetch_http(base: str, epoch: int | None):
-    path = "/checkpoints/latest" if epoch is None else f"/checkpoint/{epoch}"
+def fetch_http(base: str, epoch: int | None, daily: bool = False):
+    if daily:
+        path = "/daily-checkpoints/latest" if epoch is None else f"/daily-checkpoint/{epoch}"
+    else:
+        path = "/checkpoints/latest" if epoch is None else f"/checkpoint/{epoch}"
     with urllib.request.urlopen(base.rstrip("/") + path, timeout=20) as r:
         return json.loads(r.read().decode())
 
@@ -90,9 +93,9 @@ def fetch_rpc(addr: str, epoch: int | None):
     raise RuntimeError(f"no checkpoint reply from {addr}")
 
 
-def fetch_checkpoint(node: str, epoch: int | None):
+def fetch_checkpoint(node: str, epoch: int | None, daily: bool = False):
     if node.startswith("http://") or node.startswith("https://"):
-        return fetch_http(node, epoch)
+        return fetch_http(node, epoch, daily=daily)
     if node.startswith("file://"):  # offline fixture for tests
         base = Path(node[7:])
         p = base / ("latest.json" if epoch is None else f"epoch{epoch}.json")
@@ -306,12 +309,31 @@ def one_pass(args, state: dict) -> bool:
             left = next_pending["submitted_at"] + win - now_chain
             log(f"oldest pending epoch {next_pending['epoch']} challenge window closes in {max(left, 0)}s")
 
-    # Pipelined submission: do not wait for earlier pending checkpoints to finalize.
-    nxt = latest["epoch"] + 1
-    cp = fetch_checkpoint(args.node, nxt)
-    if not cp.get("found"):
-        log(f"epoch {nxt} not available on the Falcon node yet (latest there: {cp.get('latest_epoch')})")
-        return did_work
+    # Daily / throttled cadence (used by Ethereum Sepolia to post once a day).
+    if args.min_post_interval > 0 and latest["index"] > 0:
+        elapsed = chain_time(args.rpc) - latest["submitted_at"]
+        if elapsed < args.min_post_interval:
+            log(f"daily throttle: {args.min_post_interval - elapsed}s until next post window")
+            return did_work
+
+    if args.daily_stride > 1 and latest["epoch"] % args.daily_stride == 0:
+        nxt_daily = latest["epoch"] + args.daily_stride
+        try:
+            cp = fetch_checkpoint(args.node, nxt_daily, daily=True)
+        except Exception:
+            cp = {}
+        if cp.get("found"):
+            nxt = nxt_daily
+        else:
+            log(f"daily epoch {nxt_daily} not available yet (latest daily: {cp.get('latest_daily_epoch')})")
+            return did_work
+    else:
+        # Pipelined submission: do not wait for earlier pending checkpoints to finalize.
+        nxt = latest["epoch"] + 1
+        cp = fetch_checkpoint(args.node, nxt)
+        if not cp.get("found"):
+            log(f"epoch {nxt} not available on the Falcon node yet (latest there: {cp.get('latest_epoch')})")
+            return did_work
     if int(cp["epoch"]) != nxt:
         raise RuntimeError(f"node returned epoch {cp['epoch']} for requested {nxt}")
     if not cp.get("threshold_met"):
@@ -360,6 +382,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="simulate only; broadcast nothing")
     ap.add_argument("--once", action="store_true", help="one pass, then exit")
     ap.add_argument("--interval", type=int, default=60, help="loop sleep seconds")
+    ap.add_argument("--daily-stride", type=int, default=1, help="epoch stride for daily checkpoints (20 for Ethereum Sepolia)")
+    ap.add_argument("--min-post-interval", type=int, default=0, help="minimum seconds between checkpoint posts (86400 for daily Ethereum)")
     ap.add_argument("--reuse-proof", action="store_true", help="reuse proofs/relayer_epoch<N>.json if present")
     ap.add_argument("--summary", default="", help="write a JSON summary of transactions")
     args = ap.parse_args()

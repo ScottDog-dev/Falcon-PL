@@ -165,7 +165,12 @@ pub fn qc_cfg_digest(cfg: &LcBridgeCfg) -> String {
 
 pub fn evm_claim_leaves(bridge: &BridgeState) -> Vec<[u8; 32]> {
     let mut leaves = Vec::new();
-    for asset in [crate::bridge::RAIL_ETH, crate::bridge::RAIL_USDC] {
+    for asset in [
+        crate::bridge::RAIL_ETH,
+        crate::bridge::RAIL_USDC,
+        crate::bridge::RAIL_BASE_ETH,
+        crate::bridge::RAIL_BASE_USDC,
+    ] {
         let Some(r) = bridge.rails.get(asset) else { continue };
         for h in &r.claim_leaves {
             if let Ok(b) = hex::decode(h.trim()) {

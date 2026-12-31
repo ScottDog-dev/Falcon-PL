@@ -294,6 +294,7 @@ pub fn btc_pq_attest_from_height(network_id: u32) -> u64 {
 thread_local! {
     pub(crate) static TEST_BTC_PQ_HEIGHT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_BTC_ANY_AMOUNT_HEIGHT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_SEPARATE_EVM_BRIDGES_HEIGHT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Public testnet (2300) activation height for any-amount BTC4 withdrawals
@@ -313,6 +314,28 @@ pub fn btc_any_amount_from_height(network_id: u32) -> u64 {
         return h;
     }
     env_u64("FPL_BTC_ANY_AMOUNT_FROM_HEIGHT").unwrap_or(u64::MAX)
+}
+
+/// Public testnet (2300) activation height for separate Ethereum/Base bridge
+/// tokens (`ETH`/`USDC` backed by Ethereum Sepolia `FalconEthVault` with
+/// `eth-wd-v2|` leaves; `BASE_ETH`/`BASE_USDC` backed by Base Sepolia
+/// `FalconBaseVault` with `base-wd-v1|` leaves). Unarmed draft until Scott
+/// picks a go-live height for v2.11.34.
+pub const TESTNET_2300_SEPARATE_EVM_BRIDGES_FROM_HEIGHT: u64 = u64::MAX;
+
+/// Height from which `BASE_ETH` / `BASE_USDC` separate Base rails and
+/// `TxBody::EthPqWithdraw` / `TxBody::EthPqDeposit` (`eth-wd-v2|`) are active.
+/// On public testnet 2300 the environment is ignored. On devnets / tests set
+/// `FPL_SEPARATE_EVM_BRIDGES_FROM_HEIGHT`.
+pub fn separate_evm_bridges_from_height(network_id: u32) -> u64 {
+    if network_id == NETWORK_ID_PUBLIC_TESTNET_2300 {
+        return TESTNET_2300_SEPARATE_EVM_BRIDGES_FROM_HEIGHT;
+    }
+    #[cfg(test)]
+    if let Some(h) = TEST_SEPARATE_EVM_BRIDGES_HEIGHT.with(|c| c.get()) {
+        return h;
+    }
+    env_u64("FPL_SEPARATE_EVM_BRIDGES_FROM_HEIGHT").unwrap_or(u64::MAX)
 }
 
 pub fn bridge_from_height(network_id: u32) -> u64 {
