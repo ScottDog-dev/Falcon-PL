@@ -37,6 +37,16 @@ use crate::{Node, Tx, TxBody};
 /// 6 confirmations and be attested.
 pub const BITVM2_PEGOUT_REFUND_LEDGERS: u64 = 43_200;
 
+/// Refund timeout in ledgers: always `BITVM2_PEGOUT_REFUND_LEDGERS` (43,200) on
+/// testnet 2300; devnets / regtest clusters may set `FPL_DEV_PEGOUT_REFUND_LEDGERS`.
+pub fn pegout_refund_ledgers() -> u64 {
+    std::env::var("FPL_DEV_PEGOUT_REFUND_LEDGERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(BITVM2_PEGOUT_REFUND_LEDGERS)
+}
+
 /// Ledgers after a successful `Bitvm2AttestV2` before the claim counts as a
 /// finished payout for operator rewards (~24 h at ~4 s/ledger). The user
 /// payment itself is SPV-proven at attest time; this window lets a BTC-side
@@ -355,7 +365,7 @@ impl Node {
         let mut refunded_notes = Vec::new();
         for c in rail.bitvm2_claims.values_mut() {
             if c.status == crate::bitvm2_exit::Bitvm2Status::AwaitingPegout
-                && h >= c.open_height.max(from_h).saturating_add(BITVM2_PEGOUT_REFUND_LEDGERS)
+                && h >= c.open_height.max(from_h).saturating_add(pegout_refund_ledgers())
             {
                 c.status = crate::bitvm2_exit::Bitvm2Status::Refunded;
                 refunds.push((c.from.clone(), c.amount));

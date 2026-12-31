@@ -134,18 +134,28 @@ where
         return Err("no free vault deposits available".into());
     }
 
+    // Conservation rule: Claim tx L1 fee + CPFP anchor are paid out of the
+    // burned `withdraw_sats` slice (operator reimbursement = withdraw_sats -
+    // fee - ANCHOR_SATS), NOT out of the vault change output, so that
+    // `sum(vault_deposits) == total_fbtc_supply` holds to the exact satoshi
+    // across every deposit, withdrawal, and change-output promotion.
     let fee1 = fee_for_inputs(1);
-    let need1 = withdraw_sats
-        .checked_add(fee1)
-        .and_then(|v| v.checked_add(ANCHOR_SATS))
-        .ok_or("overflow computing required sats")?;
+    let claim1 = withdraw_sats
+        .checked_sub(fee1.saturating_add(ANCHOR_SATS))
+        .filter(|&v| v > 1_000)
+        .ok_or_else(|| {
+            format!(
+                "withdrawal {} sats too small to cover Claim fee {} + anchor {}",
+                withdraw_sats, fee1, ANCHOR_SATS
+            )
+        })?;
 
     // 1. Exact single-input match (0 change).
-    if let Some(u) = utxos.iter().find(|u| u.amount_sats == need1) {
+    if let Some(u) = utxos.iter().find(|u| u.amount_sats == withdraw_sats) {
         return Ok(CoinSelection {
             inputs: vec![u.clone()],
             total_in_sats: u.amount_sats,
-            claim_value_sats: withdraw_sats,
+            claim_value_sats: claim1,
             change_sats: 0,
             fee_sats: fee1,
         });
@@ -154,18 +164,18 @@ where
     // 2. Smallest single input leaving valid change >= min_change_sats.
     let mut best_single: Option<&VaultUtxo> = None;
     for u in utxos {
-        if u.amount_sats >= need1.saturating_add(min_change_sats) {
+        if u.amount_sats >= withdraw_sats.saturating_add(min_change_sats) {
             if best_single.map_or(true, |b| u.amount_sats < b.amount_sats) {
                 best_single = Some(u);
             }
         }
     }
     if let Some(u) = best_single {
-        let change = u.amount_sats - need1;
+        let change = u.amount_sats - withdraw_sats;
         return Ok(CoinSelection {
             inputs: vec![u.clone()],
             total_in_sats: u.amount_sats,
-            claim_value_sats: withdraw_sats,
+            claim_value_sats: claim1,
             change_sats: change,
             fee_sats: fee1,
         });
@@ -184,18 +194,21 @@ where
         total = total.saturating_add(u.amount_sats);
         let k = chosen.len();
         let fee_k = fee_for_inputs(k);
-        let need_k = withdraw_sats
-            .saturating_add(fee_k)
-            .saturating_add(ANCHOR_SATS);
-        if total < need_k {
+        let Some(claim_k) = withdraw_sats
+            .checked_sub(fee_k.saturating_add(ANCHOR_SATS))
+            .filter(|&v| v > 1_000)
+        else {
+            break;
+        };
+        if total < withdraw_sats {
             continue;
         }
-        let leftover = total - need_k;
+        let leftover = total - withdraw_sats;
         if leftover == 0 || leftover >= min_change_sats {
             return Ok(CoinSelection {
                 inputs: chosen,
                 total_in_sats: total,
-                claim_value_sats: withdraw_sats,
+                claim_value_sats: claim_k,
                 change_sats: leftover,
                 fee_sats: fee_k,
             });
@@ -206,7 +219,7 @@ where
             dust_fallback = Some(CoinSelection {
                 inputs: chosen.clone(),
                 total_in_sats: total,
-                claim_value_sats: withdraw_sats,
+                claim_value_sats: claim_k,
                 change_sats: 0,
                 fee_sats: fee_k + leftover,
             });
@@ -215,13 +228,13 @@ where
 
     // Also check single-input dust absorb if multi-input didn't find a clean split.
     if let Some(u) = utxos.iter().find(|u| {
-        u.amount_sats >= need1 && (u.amount_sats - need1) <= MAX_DUST_ABSORB_SATS
+        u.amount_sats >= withdraw_sats && (u.amount_sats - withdraw_sats) <= MAX_DUST_ABSORB_SATS
     }) {
-        let extra = u.amount_sats - need1;
+        let extra = u.amount_sats - withdraw_sats;
         return Ok(CoinSelection {
             inputs: vec![u.clone()],
             total_in_sats: u.amount_sats,
-            claim_value_sats: withdraw_sats,
+            claim_value_sats: claim1,
             change_sats: 0,
             fee_sats: fee1 + extra,
         });
@@ -233,7 +246,7 @@ where
 
     Err(format!(
         "insufficient vault deposit liquidity: need >= {} sats, total free {} sats",
-        need1, total
+        withdraw_sats, total
     ))
 }
 
@@ -601,8 +614,8 @@ mod tests {
         let sel = select_deposits(&utxos, 25_000, default_claim_fee_sats, BTC4_MIN_CHANGE_SATS).unwrap();
         assert_eq!(sel.inputs.len(), 1);
         assert_eq!(sel.inputs[0].amount_sats, 42_000);
-        assert_eq!(sel.claim_value_sats, 25_000);
-        assert_eq!(sel.change_sats, 42_000 - 25_000 - default_claim_fee_sats(1) - ANCHOR_SATS);
+        assert_eq!(sel.claim_value_sats, 25_000 - default_claim_fee_sats(1) - ANCHOR_SATS);
+        assert_eq!(sel.change_sats, 42_000 - 25_000);
         assert!(sel.change_sats >= BTC4_MIN_CHANGE_SATS);
     }
 
@@ -613,8 +626,8 @@ mod tests {
         let sel = select_deposits(&utxos, 51_000, default_claim_fee_sats, BTC4_MIN_CHANGE_SATS).unwrap();
         assert_eq!(sel.inputs.len(), 2);
         assert_eq!(sel.total_in_sats, 65_000);
-        assert_eq!(sel.claim_value_sats, 51_000);
-        assert_eq!(sel.change_sats, 65_000 - 51_000 - default_claim_fee_sats(2) - ANCHOR_SATS);
+        assert_eq!(sel.claim_value_sats, 51_000 - default_claim_fee_sats(2) - ANCHOR_SATS);
+        assert_eq!(sel.change_sats, 65_000 - 51_000);
         assert!(sel.change_sats >= BTC4_MIN_CHANGE_SATS);
     }
 

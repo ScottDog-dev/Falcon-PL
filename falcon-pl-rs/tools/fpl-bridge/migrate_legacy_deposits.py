@@ -134,15 +134,11 @@ def execute_migration_step(args_ns, item: dict, depositor_pubkey: str) -> dict:
             args_ns.falcon_ctl,
             "--addr", args_ns.falcon_rpc.replace("http://", "").replace("https://", ""),
             "rail-withdraw",
-            "--account", acct,
+            "--from", acct,
             "--asset", "BTC4",
             "--amount", str(amt),
-            "--dest", transit_addr,
-            "--scheme", args_ns.scheme,
-            "--network-id", args_ns.network_id,
+            "--external-to", transit_addr,
         ]
-        if args_ns.falcon_keys_dir:
-            ctl_cmd += ["--keys-dir", args_ns.falcon_keys_dir]
         pegout_ctl_out = run_cmd(ctl_cmd)
 
     # 3. Request a fresh salted N-of-N vault deposit address from intake

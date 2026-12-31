@@ -471,7 +471,7 @@ fn btc4_header_duty(n: &Node, st: &mut State, status: &serde_json::Value) {
     let cfg = &n.cfg;
     let Some((rail_tip, _)) = ledger::btc4_rail(status) else { return };
     let Ok(node_tip) = btc(cfg, false, &["getblockcount"]).map(|s| s.trim().parse::<u64>().unwrap_or(0)) else { return };
-    let start = if rail_tip == 0 { ledger::BTC4_CHECKPOINT_HEIGHT } else { rail_tip + 1 };
+    let start = if rail_tip == 0 { ledger::btc4_checkpoint_height() } else { rail_tip + 1 };
     if node_tip < start || now() < st.btc4_hdr_tried + 20 {
         return;
     }
@@ -681,7 +681,8 @@ fn attest_duties(n: &Node, st: &mut State, status: &serde_json::Value) {
         }
     }
     for (note, pegout, k1) in attest_due(&ledger, &ours) {
-        if now() < st.attest_tried.get(&note).copied().unwrap_or(0) + 600 {
+        let retry_secs: u64 = std::env::var("FPL_OP_ATTEST_RETRY_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        if now() < st.attest_tried.get(&note).copied().unwrap_or(0) + retry_secs {
             continue;
         }
         st.attest_tried.insert(note.clone(), now());
@@ -1607,7 +1608,7 @@ fn try_any_amount_claim(
 
     let mut free_vec = Vec::new();
     let mut free_map = BTreeMap::new();
-    if let Some(deps) = b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object() {
+    if let Some(deps) = b["btc_any_amount"]["vault_deposits"].as_object().or_else(|| b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object()) {
         for (op, v) in deps {
             if v["status"].as_str() != Some("Free") {
                 continue;
@@ -1735,6 +1736,7 @@ fn try_any_amount_claim(
     let claim_txid = btc(&n.cfg, true, &["sendrawtransaction", &claim_hex])?.trim().to_string();
     let _ = std::fs::write(out_dir.join("peg_out.txid"), &pegout_txid);
     let _ = std::fs::write(out_dir.join("claim.txid"), &claim_txid);
+    let _ = std::fs::write(out_dir.join("kick_off_1.txid"), &claim_txid);
 
     let e = st.claims.get_mut(&lc.note_id).unwrap();
     e.phase = "kickoff".into();
@@ -1772,9 +1774,11 @@ fn handle_any_amount_sign(n: &Node, body: &str) -> Result<String, String> {
     };
     let mut free_map = BTreeMap::new();
     let b = status.get("body").unwrap_or(&status);
-    if let Some(deps) = b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object() {
+    if let Some(deps) = b["btc_any_amount"]["vault_deposits"].as_object().or_else(|| b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object()) {
         for (op, v) in deps {
-            if v["status"].as_str() == Some("Free") {
+            let is_free_or_ours = v["status"].as_str() == Some("Free")
+                || v["status"]["Reserved"]["note_id"].as_str() == Some(req.note_id.as_str());
+            if is_free_or_ours {
                 let amount_sats = v["amount_sats"].as_u64().unwrap_or(0);
                 let spk = v["script_pubkey_hex"].as_str().unwrap_or("").to_string();
                 let ledger_salt = v["salt_hex"].as_str().unwrap_or("").trim().to_ascii_lowercase();

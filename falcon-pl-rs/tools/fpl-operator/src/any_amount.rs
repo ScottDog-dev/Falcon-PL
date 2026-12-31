@@ -458,7 +458,8 @@ mod tests {
         // Ledger body JSON matches OperatorClaimPlan schema.
         let body = claim_plan_ledger_body(&req1, false);
         assert_eq!(body["kind"], "operator_claim_plan");
-        assert_eq!(body["claim_value_sats"], 31_200);
+        assert_eq!(body["claim_value_sats"], req1.claim_value_sats);
+        assert_eq!(req1.change_sats, 73_500 - 31_200);
         assert_eq!(body["change_amount_sats"], req1.change_sats);
 
         // Step 2: Change deposit becomes a Free vault deposit and serves next odd withdraw (15,777 sats)!

@@ -539,7 +539,11 @@ impl RailState {
     /// Fresh testnet4 rail anchored at the hard-coded checkpoint.
     pub fn new_btc4() -> Self {
         let mut r = RailState::new(RAIL_BTC4);
-        r.btc_checkpoint = Some((BTC4_CHECKPOINT_HEIGHT, BTC4_CHECKPOINT_HASH.to_string()));
+        let dev_ckpt = std::env::var("FPL_DEV_BTC4_CHECKPOINT_HEIGHT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .zip(std::env::var("FPL_DEV_BTC4_CHECKPOINT_HASH").ok().map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() == 64));
+        r.btc_checkpoint = Some(dev_ckpt.unwrap_or_else(|| (BTC4_CHECKPOINT_HEIGHT, BTC4_CHECKPOINT_HASH.to_string())));
         r
     }
 
