@@ -3085,6 +3085,9 @@ pub struct BridgeState {
     /// Ethereum Sepolia PQ bridge: resolved deposit_id -> mint or refund.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub eth_pq_deposits: BTreeMap<String, BaseDepositResolution>,
+    /// Set once when pre-split Base balances have been converted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub separate_evm_migrated: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -3862,6 +3865,14 @@ impl BridgeState {
         separate_active: bool,
         view: &V3CreditView<'_>,
     ) -> Result<V3Outcome, String> {
+        // The authorized Base watcher only observes the Base vault. Accept its
+        // pre-split asset names after activation so deposits already queued when
+        // the upgrade activates are not lost, but always credit the Base-only asset.
+        let asset = match (separate_active, asset) {
+            (true, RAIL_ETH) => RAIL_BASE_ETH,
+            (true, RAIL_USDC) => RAIL_BASE_USDC,
+            _ => asset,
+        };
         let valid_asset = if separate_active {
             asset == RAIL_BASE_ETH || asset == RAIL_BASE_USDC
         } else {
@@ -4071,6 +4082,54 @@ impl BridgeState {
             refund_to: sender_hex,
             note_id: note,
         })
+    }
+
+    /// One-time activation migration. Each account's outstanding legacy Base
+    /// credit is its Base mints in ETH/USDC less its Base withdrawals in that
+    /// asset. Convert that amount to the separate Base asset, capped by the
+    /// account's current balance. Refunds never minted and are not subtracted.
+    /// Existing Base claims remain unchanged and claimable.
+    pub fn migrate_separate_evm_balances(&mut self, defi: &mut crate::defi::DefiState) {
+        if self.separate_evm_migrated {
+            return;
+        }
+        let mut net: BTreeMap<(String, String), i128> = BTreeMap::new();
+        for d in self.base_deposits.values() {
+            if let BaseDepositResolution::Mint { asset, amount, credit_to, .. } = d {
+                if asset == RAIL_ETH || asset == RAIL_USDC {
+                    *net.entry((credit_to.clone(), asset.clone())).or_default() += *amount as i128;
+                }
+            }
+        }
+        for c in self.base_claims.values() {
+            if !c.is_refund && (c.asset == RAIL_ETH || c.asset == RAIL_USDC) {
+                if let Some(n) = net.get_mut(&(c.from.clone(), c.asset.clone())) {
+                    *n -= c.amount as i128;
+                }
+            }
+        }
+        for ((account, asset), n) in net {
+            if n <= 0 {
+                continue;
+            }
+            let target = if asset == RAIL_ETH { RAIL_BASE_ETH } else { RAIL_BASE_USDC };
+            let amount = (n.min(u64::MAX as i128) as u64)
+                .min(defi.asset_bal(&account, &asset))
+                .min(u64::MAX - defi.asset_bal(&account, target));
+            if amount == 0 || defi.debit_asset(&account, &asset, amount).is_err() {
+                continue;
+            }
+            defi.credit_asset(&account, target, amount);
+            if let Some(old) = self.rails.get_mut(&asset) {
+                old.total_minted = old.total_minted.saturating_sub(amount);
+            }
+            let new = self
+                .rails
+                .entry(target.to_string())
+                .or_insert_with(|| RailState::new(target));
+            new.total_minted = new.total_minted.saturating_add(amount);
+        }
+        self.separate_evm_migrated = true;
     }
 
     pub fn rail_mut(&mut self, asset: &str) -> Result<&mut RailState, String> {

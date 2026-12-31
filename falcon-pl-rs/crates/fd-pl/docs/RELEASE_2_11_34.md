@@ -16,5 +16,16 @@ Separates Ethereum Sepolia and Base Sepolia bridge assets on Falcon so both post
 - `falcon-pl-ctl`: `submit-eth-pq-withdraw`, `submit-eth-pq-deposit`.
 - Watcher: `scripts/pl-eth-pq-auto-mint.py`.
 
-## Existing Base Test fETH Handling
-Only 2 Base deposits were ever minted prior to separation (`alice`: 2 x 0.0005 ETH = 0.0010 ETH), and `alice` already withdrew 0.0007 ETH back to Base, leaving a residual 0.0003 fETH in `alice`. Pre-activation `base-wd-v1|` claims stay valid and claimable on Base; no state migration is required.
+## Existing Base Balances
+At the start of the activation block, before its transactions, each account's outstanding pre-split Base balance is converted once: Base deposits minted as ETH/USDC, minus that account's pre-split Base withdrawals in the same asset, capped at its current balance. alice's remaining 0.0003 ETH from Base becomes 0.0003 BASE_ETH (fETH.b). Pre-activation Base claims remain claimable on Base.
+Before activation, Falcon does not record the origin of individual tokens. If a user transferred Base-origin tokens to another Falcon account or locked them in lending or a pool, the portion no longer held by the original recipient is not converted automatically.
+
+After activation, Base deposits are minted only as BASE_ETH / BASE_USDC. The updated Base watcher submits those assets. A Base deposit submitted with the old ETH/USDC asset name (for example one queued across activation) is also mapped to the corresponding Base-only asset.
+
+## Daily Ethereum Checkpoints
+Daily checkpoints start only after activation, every 20 epochs. The first daily checkpoint is signed by the committee drawn at the deployed Ethereum bridge's anchor, epoch 1316. Each later daily checkpoint is signed by the committee drawn at the previous daily checkpoint.
+
+## Rollout Requirements
+- Apply RELEASE_2_11_34_gateway.patch to the public wallet gateway (/usr/local/lib/falcon-pl/pl-walletd-gateway.py) so Ethereum claims and withdrawal proofs are reachable.
+- Run the Ethereum Sepolia PQ deposit watcher as the node's authorized watcher (watcher-eth on falcon1), not watcher-eth-lc.
+- Install the updated Base auto-mint script and the updated relayer.

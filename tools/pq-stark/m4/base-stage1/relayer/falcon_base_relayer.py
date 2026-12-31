@@ -204,7 +204,9 @@ def export_prover_dir(cp: dict, out: Path) -> None:
 def prove(args, hdr_dir: Path, work: Path, epoch: int) -> Path:
     work.mkdir(parents=True, exist_ok=True)
     inner = work / f"inner_epoch{epoch}.txt"
-    proof = STAGE1 / "proofs" / f"relayer_epoch{epoch}.json"
+    # Daily Ethereum and hourly Base proofs for the same epoch have different signers.
+    prefix = "eth_daily_relayer_epoch" if args.daily_stride > 1 else "relayer_epoch"
+    proof = STAGE1 / "proofs" / f"{prefix}{epoch}.json"
     if args.reuse_proof and proof.exists():
         log(f"reusing existing proof {proof}")
         return proof
@@ -325,6 +327,14 @@ def one_pass(args, state: dict) -> bool:
             cp = fetch_checkpoint(args.node, nxt_daily, daily=True)
         except Exception:
             cp = {}
+        # Before activation no daily checkpoints exist. Start at the first one the
+        # node created after activation, without ever switching to hourly checkpoints.
+        later = cp.get("next_daily_epoch")
+        if not cp.get("found") and later is not None and int(later) > nxt_daily:
+            later = int(later)
+            if later % args.daily_stride == 0:
+                nxt_daily = later
+                cp = fetch_checkpoint(args.node, nxt_daily, daily=True)
         if cp.get("found"):
             nxt = nxt_daily
         else:
@@ -343,6 +353,13 @@ def one_pass(args, state: dict) -> bool:
         log(f"epoch {nxt}: {cp.get('signature_count')} signatures, waiting for 4-of-6")
         return False
     log(f"epoch {nxt} h={cp['height']} sigs={cp['signature_count']} committee_root={cp['committee_root']}")
+    if args.daily_stride > 1:
+        raw_cp = cast("call", args.bridge, "checkpoint(uint256)((uint64,uint64,uint64,bytes32,bytes32,bytes32,uint64,bool,bool))", str(latest["index"]), rpc=args.rpc)
+        expected = raw_cp.replace("(", "").replace(")", "").split(",")[5].strip().lower()
+        actual = "0x" + str(cp["committee_root"]).lower().removeprefix("0x")
+        if actual != expected:
+            log(f"daily epoch {nxt}: committee root {actual} does not match bridge {expected}; not proving")
+            return did_work
     hdr = Path(args.work) / f"epoch{nxt}" / f"h{cp['height']}"
     export_prover_dir(cp, hdr)
     proof = prove(args, hdr, Path(args.work) / "proofs", nxt)

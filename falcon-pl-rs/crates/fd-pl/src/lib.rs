@@ -5199,6 +5199,17 @@ impl Node {
         self.header_mmr_at(self.tip_height.saturating_add(1))
     }
 
+    fn separate_evm_ledger_hook(
+        &self,
+        bridge: &mut crate::bridge::BridgeState,
+        defi: &mut DefiState,
+        height: u64,
+    ) {
+        if self.separate_evm_bridges_at(height) {
+            bridge.migrate_separate_evm_balances(defi);
+        }
+    }
+
     pub fn separate_evm_bridges_at(&self, h: u64) -> bool {
         h >= crate::params_v2::separate_evm_bridges_from_height(self.cfg.network_id)
     }
@@ -14160,7 +14171,9 @@ impl Node {
                 let asset = asset.trim().to_ascii_uppercase();
                 let btc4_ok = asset == "BTC4"
                     && self.tip_height.saturating_add(1) >= network_asset_pay_btc4_from_height(self.cfg.network_id);
-                if !(matches!(asset.as_str(), "BTC" | "ETH" | "USDC") || btc4_ok) {
+                let base_ok = matches!(asset.as_str(), "BASE_ETH" | "BASE_USDC")
+                    && self.separate_evm_bridges_open();
+                if !(matches!(asset.as_str(), "BTC" | "ETH" | "USDC") || btc4_ok || base_ok) {
                     return Err("asset pay: only BTC, ETH, USDC (BTC4 after activation)".into());
                 }
                 if tx.destination.is_empty() || tx.destination == tx.account {
@@ -15098,6 +15111,7 @@ impl Node {
         // so the activation block prunes even when it carries no ETH tx.
         let t_hook = std::time::Instant::now();
         self.prune_eth_exec_for_ledger(&mut draft.bridge, height);
+        self.separate_evm_ledger_hook(&mut draft.bridge, &mut draft.defi, height);
         let hook_us = t_hook.elapsed().as_micros() as u64;
         let t_apply = std::time::Instant::now();
         let r0 = self.rv2_round0(height);
@@ -16406,6 +16420,7 @@ impl Node {
         let mut draft_claim = self.claimable.clone();
         let mut draft_work = self.epoch_work.clone();
         self.prune_eth_exec_for_ledger(&mut draft_bridge, ledger.height);
+        self.separate_evm_ledger_hook(&mut draft_bridge, &mut draft_defi, ledger.height);
         let r0 = self.rv2_round0(ledger.height);
         let voters = ledger
             .parent_cert
@@ -16776,6 +16791,7 @@ impl Node {
         let mut draft_claim = self.claimable.clone();
         let mut draft_work = self.epoch_work.clone();
         self.prune_eth_exec_for_ledger(&mut draft_bridge, ledger.height);
+        self.separate_evm_ledger_hook(&mut draft_bridge, &mut draft_defi, ledger.height);
         let r0 = self.rv2_round0(ledger.height);
         let voters = ledger
             .parent_cert

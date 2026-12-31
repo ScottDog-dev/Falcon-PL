@@ -10976,6 +10976,13 @@ async fn checkpoint_http_serve(shared: Arc<Shared>, listen: String) {
                 let epoch = qparam("epoch").and_then(|s| s.parse::<u64>().ok());
                 let cp_index = qparam("cp_index").and_then(|s| s.parse::<u64>().ok());
                 (200, shared.node.lock().eth_withdrawal_proof(rest, epoch, cp_index))
+            } else if path == "/separate-evm-bridges" {
+                let n = shared.node.lock();
+                (200, serde_json::json!({
+                    "from_height": fd_pl::params_v2::separate_evm_bridges_from_height(n.cfg.network_id),
+                    "active": n.separate_evm_bridges_open(),
+                    "tip_height": n.tip_height,
+                }))
             } else if path == "/base-claims" {
                 let acct = qparam("account");
                 (200, shared.node.lock().base_claims_query(acct.as_deref()))
