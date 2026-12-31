@@ -1230,7 +1230,9 @@ class H(BaseHTTPRequestHandler):
         if self.seat_mode:
             return self.seat_get(p)
         if p == "/v1/info":
-            return self.send(200, {"network": NET, "seats": SEATS.split(","), "peg_in_fee": PEG_IN_FEE, "min_sats": MIN_SATS,
+            any_active, _ = btc_any_amount_info()
+            info_min = VAULT_MIN_SATS if any_active else MIN_SATS
+            return self.send(200, {"network": NET, "seats": SEATS.split(","), "peg_in_fee": PEG_IN_FEE, "min_sats": info_min,
                                    "max_sats": MAX_SATS, "testnet_design_test": True})
         if p == "/v1/vault-deposits":
             return self.send(200, vault_deposits_feed())
