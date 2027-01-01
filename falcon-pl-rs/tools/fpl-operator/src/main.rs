@@ -1080,6 +1080,8 @@ struct Node {
     registry: Vec<gossip::Peer>,
     store: Mutex<Store>,
     health: Mutex<Health>,
+    /// Serializes pending claim-plan co-signature file updates.
+    cosign_lock: Mutex<()>,
 }
 
 impl Node {
@@ -1765,7 +1767,15 @@ fn try_any_amount_claim(
 
     // 1. Propose OperatorClaimPlan on Falcon (atomically reserves inputs).
     let plan_body = any_amount::claim_plan_ledger_body(&req, false);
-    ctl_operator(&n.cfg, &plan_body, 0)?;
+    if let Err(e) = ctl_operator(&n.cfg, &plan_body, 0) {
+        // A retry after an earlier attempt may find the plan already proposed.
+        // Keep going and let the visibility wait decide.
+        log(&format!("claim plan for {}: proposal submission returned: {e}", lc.note_id));
+    }
+    // Peers can only co-sign a plan that is already on the ledger. A co-sign
+    // submitted earlier is dropped ("no pending plan"), which used to leave the
+    // plan unbound and the attestation stuck.
+    wait_for_proposed_claim_plan(&n.cfg, &plan_body, &lc.note_id)?;
 
     // 2. Collect our own signature + all peer signatures over POST /any-amount/sign.
     let secret = read_secret(&n.cfg)?;
@@ -1897,13 +1907,216 @@ fn handle_any_amount_sign(n: &Node, body: &str) -> Result<String, String> {
     }
     let secret = read_secret(&n.cfg)?;
     let resp = any_amount::verify_and_sign_request(&req, &claim_view, &free_map, &secret)?;
-    // Co-sign the ClaimPlan on the Falcon ledger when live.
+    // Co-sign the ClaimPlan on the Falcon ledger when live. The co-sign worker
+    // waits until the plan is visible, retries with backoff, and logs failures.
     if n.cfg.live() {
         let plan_body = any_amount::claim_plan_ledger_body(&req, true);
-        let _ = ctl_operator(&n.cfg, &plan_body, 0);
+        if let Err(e) = queue_claim_plan_cosign(n, plan_body) {
+            log(&format!("claim plan co-sign for {}: could not queue: {e}", req.note_id));
+            return Err(format!("claim plan co-sign for {} could not be queued: {e}", req.note_id));
+        }
     }
     serde_json::to_string(&resp).map_err(|e| e.to_string())
 }
+
+fn pending_cosigns_path(cfg: &Config) -> PathBuf {
+    cfg.home.join("state").join("pending-claim-plan-cosigns.json")
+}
+
+fn load_pending_cosigns(path: &Path) -> Result<BTreeMap<String, any_amount::PendingCosign>, String> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn save_pending_cosigns(path: &Path, pending: &BTreeMap<String, any_amount::PendingCosign>) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let raw = serde_json::to_vec_pretty(pending).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, raw).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn plan_view_for_body(status: &serde_json::Value, body: &serde_json::Value) -> any_amount::ClaimPlanView {
+    let note = body["note_id"].as_str().unwrap_or("");
+    let inputs = any_amount::claim_plan_inputs(body);
+    let claim = body["claim_txid"].as_str().unwrap_or("");
+    let vout = body["change_vout"].as_u64().unwrap_or(0);
+    any_amount::claim_plan_view(status, note, &inputs, claim, vout)
+}
+
+/// Peer side: remember our ledger co-signature for this plan. The co-sign
+/// worker submits it once the plan is visible on Falcon and keeps retrying
+/// until the plan is final.
+fn queue_claim_plan_cosign(n: &Node, body: serde_json::Value) -> Result<(), String> {
+    let note = body["note_id"].as_str().unwrap_or("").to_string();
+    if note.is_empty() {
+        return Err("claim plan co-sign: missing note_id".into());
+    }
+    let _guard = n.cosign_lock.lock().map_err(|_| "claim plan co-sign lock poisoned".to_string())?;
+    let path = pending_cosigns_path(&n.cfg);
+    let mut pending = load_pending_cosigns(&path)?;
+    if pending.contains_key(&note) {
+        return Ok(());
+    }
+    pending.insert(
+        note.clone(),
+        any_amount::PendingCosign {
+            note_id: note.clone(),
+            body,
+            created: now(),
+            attempts: 0,
+            next_attempt: 0,
+            last_error: String::new(),
+        },
+    );
+    save_pending_cosigns(&path, &pending)?;
+    log(&format!("claim plan co-sign for {note}: queued until the plan is on Falcon"));
+    Ok(())
+}
+
+fn run_pending_cosigns(n: &Node) {
+    let _guard = match n.cosign_lock.lock() {
+        Ok(g) => g,
+        Err(_) => return log("claim plan co-sign lock poisoned"),
+    };
+    let path = pending_cosigns_path(&n.cfg);
+    let mut pending = match load_pending_cosigns(&path) {
+        Ok(p) => p,
+        Err(e) => return log(&format!("claim plan co-sign: cannot read pending co-signatures: {e}")),
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let t = now();
+    if !pending.values().any(|p| t >= p.next_attempt) {
+        return;
+    }
+    let status = match falcon_status(&n.cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            log(&format!("claim plan co-sign: cannot read Falcon status, will retry: {e}"));
+            for p in pending.values_mut().filter(|p| t >= p.next_attempt) {
+                p.next_attempt = t + 30;
+            }
+            if let Err(e) = save_pending_cosigns(&path, &pending) {
+                log(&format!("claim plan co-sign: cannot save pending co-signatures: {e}"));
+            }
+            return;
+        }
+    };
+    let mut changed = false;
+    let mut done = Vec::new();
+    for (note, p) in pending.iter_mut() {
+        if t < p.next_attempt {
+            continue;
+        }
+        changed = true;
+        match plan_view_for_body(&status, &p.body) {
+            any_amount::ClaimPlanView::Final => {
+                log(&format!(
+                    "claim plan co-sign for {note}: plan is final or closed after {} submission(s); stopping",
+                    p.attempts
+                ));
+                done.push(note.clone());
+            }
+            any_amount::ClaimPlanView::NotVisible => {
+                if t.saturating_sub(p.created) > any_amount::COSIGN_MAX_AGE_SECS {
+                    log(&format!("claim plan co-sign for {note}: plan never appeared on Falcon within 48h; giving up"));
+                    done.push(note.clone());
+                    continue;
+                }
+                if p.last_error != "not visible" {
+                    log(&format!("claim plan co-sign for {note}: plan not on Falcon yet; waiting"));
+                }
+                p.last_error = "not visible".into();
+                p.next_attempt = t + 10;
+            }
+            any_amount::ClaimPlanView::Visible => {
+                p.attempts += 1;
+                match ctl_operator(&n.cfg, &p.body, 0) {
+                    Ok(_) => {
+                        p.last_error.clear();
+                        log(&format!(
+                            "claim plan co-sign for {note}: submitted (attempt {}); will re-check until the plan is final",
+                            p.attempts
+                        ));
+                    }
+                    Err(e) => {
+                        p.last_error = e.clone();
+                        log(&format!("claim plan co-sign for {note}: submission failed (attempt {}): {e}", p.attempts));
+                    }
+                }
+                p.next_attempt = t + any_amount::cosign_backoff_secs(p.attempts);
+            }
+        }
+    }
+    for note in done {
+        pending.remove(&note);
+    }
+    if changed {
+        if let Err(e) = save_pending_cosigns(&path, &pending) {
+            log(&format!("claim plan co-sign: cannot save pending co-signatures: {e}"));
+        }
+    }
+}
+
+fn spawn_cosign_worker(n: Arc<Node>) {
+    if !n.cfg.live() {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        run_pending_cosigns(&n);
+        std::thread::sleep(Duration::from_secs(5));
+    });
+}
+
+/// Proposer side: wait until the proposed claim plan is on Falcon before
+/// asking peers to co-sign. Re-submits the proposal if it still is not visible
+/// after about 45 seconds (a proposal for a plan that already exists is refused
+/// by the ledger, so a duplicate is harmless). Fails after about 3 minutes so
+/// nothing is paid out against a plan that never landed.
+fn wait_for_proposed_claim_plan(cfg: &Config, body: &serde_json::Value, note: &str) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let mut last_submit = std::time::Instant::now();
+    let mut resubmits = 0;
+    loop {
+        match falcon_status(cfg) {
+            Ok(status) => match plan_view_for_body(&status, body) {
+                any_amount::ClaimPlanView::NotVisible => {}
+                view => {
+                    log(&format!(
+                        "claim plan for {note}: {:?} on Falcon after {}s",
+                        view,
+                        start.elapsed().as_secs()
+                    ));
+                    return Ok(());
+                }
+            },
+            Err(e) => log(&format!("claim plan for {note}: cannot read Falcon status while waiting: {e}")),
+        }
+        if start.elapsed() >= Duration::from_secs(180) {
+            return Err(format!(
+                "claim plan for {note} not visible on Falcon after {}s; not asking peers to co-sign or paying out",
+                start.elapsed().as_secs()
+            ));
+        }
+        if last_submit.elapsed() >= Duration::from_secs(45) && resubmits < 3 {
+            resubmits += 1;
+            match ctl_operator(cfg, body, 0) {
+                Ok(_) => log(&format!("claim plan for {note}: proposal re-submitted ({resubmits})")),
+                Err(e) => log(&format!("claim plan for {note}: proposal re-submit failed ({resubmits}): {e}")),
+            }
+            last_submit = std::time::Instant::now();
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
 
 /// Public p2p server: POST /gossip, GET /gossip?since=, GET /feed. No secrets here.
 fn serve_p2p(n: Arc<Node>) {
@@ -2228,10 +2441,12 @@ fn run(home: PathBuf) {
         signer,
         registry,
         store: Mutex::new(store),
+        cosign_lock: Mutex::new(()),
     });
     let resume = Arc::new(Mutex::new(false));
     serve_local(node.clone(), resume.clone());
     serve_p2p(node.clone());
+    spawn_cosign_worker(node.clone());
     let sp = home.join("state.json");
     let mut st = State::load(&sp);
     let mut pregen: Option<std::process::Child> = None;
