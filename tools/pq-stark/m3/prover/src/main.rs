@@ -11,6 +11,7 @@ mod falcon;
 mod keccak;
 mod poseidon;
 mod wire;
+mod edge_tests;
 const QI: i64 = 12289; const NN: usize = 512; const L2: i64 = 34_034_726;
 fn fi(x: i64) -> F { if x >= 0 { fe(x as u64) } else { F::default().sub(fe(x.unsigned_abs())) } }
 /// challenge k from transcript state h. Poseidon mode: the canonical hash2(h, k) output itself (no top-bit mask), so the
@@ -387,6 +388,7 @@ fn main() {
             let bi = keccak::NA + keccak::NC + 64 * 7 + 3; let mut cc = cols.clone(); cc[bi][300] = one().sub(cc[bi][300]); let b4 = keccak::check(&cc, &inp, NN); t(&format!("flipped B bit: violations={b4}"), b4 > 0);
             println!("tests_failed={fails}"); if fails > 0 { std::process::exit(1); } return; }
         let lb: u32 = args[3].parse().unwrap(); let (cols, _) = keccak::trace(&input, NN, 0); println!("{}", keccak::bench(cols, &inp, NN, lb)); return; }
+    if args[1] == "edge" { let f = edge_tests::run_edge_tests(&sigs0, &v); println!("edge_tests_failed={f}"); if f > 0 { std::process::exit(1); } return; }
     if args[1] == "test" { let mut fails = 0; let mut t = |name: String, ok: bool| { if !ok { fails += 1; } println!("{} {name}", if ok { "PASS" } else { "FAIL" }); };
         let mut m2 = msg.clone(); m2[30] ^= 1; let wrong = to_sig(&v[0].0, &v[0].1, &m2);
         for (i, (pk, s)) in v.iter().enumerate() { t(format!("native verify sig {i}"), falcon::verify_detached(pk, s, &msg)); } t("native rejects wrong message".into(), !falcon::verify_detached(&v[0].0, &v[0].1, &m2));

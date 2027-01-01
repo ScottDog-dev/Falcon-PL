@@ -250,6 +250,9 @@ pub fn decode_sig(sig: &[u8]) -> Result<([u8; NONCE_LEN], [i16; N]), String> {
     if sig.len() < 1 + NONCE_LEN + 1 {
         return Err("sig short".into());
     }
+    if sig.len() > SIG_MAX_LEN {
+        return Err(format!("sig long {} max {SIG_MAX_LEN}", sig.len()));
+    }
     if sig[0] != SIG_HEADER {
         return Err(format!("sig header 0x{:02x}", sig[0]));
     }
