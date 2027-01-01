@@ -8983,6 +8983,11 @@ impl Node {
                 .rail(crate::bridge::RAIL_BTC4)
                 .map(|r| serde_json::to_value(&r.vault_deposit_binds).unwrap_or_default())
                 .unwrap_or_else(|_| serde_json::json!({})),
+            "claim_plans": self
+                .bridge
+                .rail(crate::bridge::RAIL_BTC4)
+                .map(|r| serde_json::to_value(&r.claim_plans).unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!({})),
         })
     }
 
@@ -14998,6 +15003,19 @@ impl Node {
             // transient left them at v10's pool head so it packed
             // nothing and view-changed.
             || err.contains("duplicate withdraw note")
+            // Claim-plan errors that cannot become valid at a later height:
+            // holding them in mempool jams the operator account's sequence.
+            // Transient ones ("no pending plan", "not yet co-signed", "is not Free")
+            // remain deferred.
+            || err.contains("claim plan: a plan already exists for this note_id")
+            || err.contains("claim plan: withdrawal claim is not AwaitingPegout")
+            || err.contains("claim plan: claim_txid or payout_txid already used by another plan")
+            || err.contains("claim plan: change_spk_hex violates single-use deposit address rule")
+            || err.contains("claim plan cosign: operator already signed this plan")
+            || err.contains("claim plan cosign: plan is already completed")
+            || err.contains("claim plan cosign: fields do not match proposed plan")
+            || err.contains("claim plan attest: plan already completed")
+            || err.contains("claim plan attest: attestation claim_txid_hex does not match bound ClaimPlan")
             || err.contains(KEY_BIND_REFUSED)
     }
 
@@ -19050,6 +19068,24 @@ mod tests {
         assert!(Node::is_permanent_tx_failure("duplicate withdraw note"));
         assert!(Node::is_permanent_tx_failure(KEY_BIND_REFUSED));
         assert!(!Node::is_permanent_tx_failure("no headers"));
+    }
+
+    #[test]
+    fn claim_plan_permanent_failures_and_status_exposure() {
+        assert!(Node::is_permanent_tx_failure("claim plan: a plan already exists for this note_id"));
+        assert!(Node::is_permanent_tx_failure("claim plan cosign: operator already signed this plan"));
+        assert!(Node::is_permanent_tx_failure("claim plan cosign: plan is already completed"));
+        assert!(Node::is_permanent_tx_failure("claim plan cosign: fields do not match proposed plan"));
+        assert!(Node::is_permanent_tx_failure("claim plan: withdrawal claim is not AwaitingPegout"));
+        assert!(Node::is_permanent_tx_failure("claim plan attest: plan already completed"));
+        // Transient claim-plan errors must stay deferred, not dropped:
+        assert!(!Node::is_permanent_tx_failure("claim plan cosign: no pending plan for this note_id"));
+        assert!(!Node::is_permanent_tx_failure("claim plan attest: plan is not yet co-signed by all active operators"));
+        assert!(!Node::is_permanent_tx_failure("claim plan: vault deposit aa:0 is not Free"));
+
+        let net = Network::bootstrap(&["v1"], 1000, &users(), ChainConfig::default());
+        let st = net.nodes["v1"].btc_any_amount_status();
+        assert!(st.get("claim_plans").and_then(|v| v.as_object()).is_some());
     }
 
     #[test]

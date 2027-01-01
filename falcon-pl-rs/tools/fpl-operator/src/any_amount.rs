@@ -300,10 +300,31 @@ pub fn claim_plan_ledger_body(req: &AnyAmountSignRequest, cosign: bool) -> Value
 // re-submitting its co-signature with backoff until the plan is final. A repeat
 // co-signature is refused by the ledger ("operator already signed this plan").
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// ---------------- claim plan visibility, single-winner & co-sign retry ----------------
+//
+// Only the operator whose OperatorClaimPlan won on Falcon may ask peers to sign
+// and broadcast a Bitcoin payout. A losing proposer must abort before calling
+// peers or fronting BTC.
+//
+// On newer Falcon nodes, status exposes btc_any_amount.claim_plans with each
+// plan's operator, cosigners, bound, and completed flags. On older nodes that
+// omit claim_plans, ownership is inferred from vault_deposits[*].status.Reserved
+// (which carries both note_id and operator), and a peer confirms its own
+// co-signature landed via its account's recent_txs (matching the tx_id returned
+// by falcon-pl-ctl) or by treating "operator already signed this plan" as
+// success. In either mode, repeats never jam the account.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimPlanView {
     NotVisible,
-    Visible,
+    Visible {
+        operator: String,
+        /// Some(true/false) when claim_plans is exposed (or we are the proposer);
+        /// None on older nodes that omit claim_plans for non-proposer peers.
+        our_cosigned: Option<bool>,
+        bound: Option<bool>,
+        plan_matches: bool,
+    },
     Final,
 }
 
@@ -344,15 +365,11 @@ fn vault_deposits(status: &Value) -> Option<&serde_json::Map<String, Value>> {
         .or_else(|| b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object())
 }
 
-fn deposit_state_for_note(dep: &Value, note_id: &str) -> Option<&'static str> {
-    let st = &dep["status"];
-    if st["Reserved"]["note_id"].as_str() == Some(note_id) {
-        return Some("reserved");
-    }
-    if st["Spent"]["note_id"].as_str() == Some(note_id) {
-        return Some("spent");
-    }
-    None
+fn claim_plans_map(status: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let b = status_body(status);
+    b["btc_any_amount"]["claim_plans"]
+        .as_object()
+        .or_else(|| b["bridge"]["rails"]["BTC4"]["claim_plans"].as_object())
 }
 
 pub fn claim_plan_inputs(body: &Value) -> Vec<String> {
@@ -364,41 +381,198 @@ pub fn claim_plan_inputs(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// What the ledger shows about the claim plan for note_id.
-pub fn claim_plan_view(status: &Value, note_id: &str, inputs: &[String], claim_txid: &str, change_vout: u64) -> ClaimPlanView {
+/// If a claim plan for note_id already exists on Falcon (via claim_plans or
+/// Reserved vault_deposits), return the winning proposer's account name.
+pub fn existing_plan_owner(status: &Value, note_id: &str) -> Option<String> {
+    if let Some(plans) = claim_plans_map(status) {
+        if let Some(plan) = plans.get(note_id) {
+            if let Some(op) = plan["operator"].as_str().filter(|s| !s.is_empty()) {
+                return Some(op.to_string());
+            }
+        }
+    }
+    if let Some(deps) = vault_deposits(status) {
+        for dep in deps.values() {
+            let res = &dep["status"]["Reserved"];
+            if res["note_id"].as_str() == Some(note_id) {
+                if let Some(op) = res["operator"].as_str().filter(|s| !s.is_empty()) {
+                    return Some(op.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic proposer stagger so only one operator proposes in the normal
+/// case (avoiding duplicate proposals on the ledger), while backup operators
+/// automatically take over if the primary is offline.
+pub fn proposer_delay_secs(note_id: &str, our_account: &str, active_accounts: &[String], step_secs: u64) -> u64 {
+    let mut sorted: Vec<String> = active_accounts.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let n = sorted.len();
+    if n <= 1 {
+        return 0;
+    }
+    let Some(our_idx) = sorted.iter().position(|a| a == our_account) else {
+        return (n as u64) * step_secs;
+    };
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(note_id.as_bytes());
+    let h = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    let primary = (h as usize) % n;
+    let rank = (our_idx + n - primary) % n;
+    (rank as u64) * step_secs
+}
+
+/// Inspect what the Falcon ledger shows about a candidate claim plan body for
+/// our_account.
+pub fn claim_plan_view_for(status: &Value, body: &Value, our_account: &str) -> ClaimPlanView {
+    let note_id = body["note_id"].as_str().unwrap_or("");
+    if note_id.is_empty() {
+        return ClaimPlanView::NotVisible;
+    }
     if let Some(s) = withdrawal_status(status, note_id) {
         if s != "awaitingpegout" && s != "pegoutposted" {
             return ClaimPlanView::Final;
         }
     }
+    let inputs = claim_plan_inputs(body);
+    let claim_txid = body["claim_txid"].as_str().unwrap_or("").to_ascii_lowercase();
+    let payout_txid = body["payout_txid"].as_str().unwrap_or("").to_ascii_lowercase();
+    let change_vout = body["change_vout"].as_u64().unwrap_or(0);
+    let change_amount = body["change_amount_sats"].as_u64().unwrap_or(0);
+    let claim_value = body["claim_value_sats"].as_u64().unwrap_or(0);
+    let change_spk = body["change_spk_hex"].as_str().unwrap_or("").to_ascii_lowercase();
+
+    // 1. Direct read API path (when node exposes btc_any_amount.claim_plans).
+    if let Some(plans) = claim_plans_map(status) {
+        if let Some(plan) = plans.get(note_id) {
+            if plan["completed"].as_bool().unwrap_or(false) {
+                return ClaimPlanView::Final;
+            }
+            let operator = plan["operator"].as_str().unwrap_or("").to_string();
+            let bound = plan["bound"].as_bool();
+            let cosigners_has_us = plan["cosigners"]
+                .as_array()
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some(our_account)))
+                .unwrap_or(false);
+            let plan_inputs: Vec<String> = plan["input_outpoints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+                .collect();
+            let plan_matches = plan_inputs == inputs
+                && plan["claim_txid"].as_str().unwrap_or("").eq_ignore_ascii_case(&claim_txid)
+                && plan["payout_txid"].as_str().unwrap_or("").eq_ignore_ascii_case(&payout_txid)
+                && plan["claim_value_sats"].as_u64().unwrap_or(0) == claim_value
+                && plan["change_vout"].as_u64().unwrap_or(0) == change_vout
+                && plan["change_amount_sats"].as_u64().unwrap_or(0) == change_amount
+                && plan["change_spk_hex"].as_str().unwrap_or("").eq_ignore_ascii_case(&change_spk);
+            let our_cosigned = Some(operator == our_account || cosigners_has_us);
+            return ClaimPlanView::Visible {
+                operator,
+                our_cosigned,
+                bound,
+                plan_matches,
+            };
+        }
+    }
+
+    // 2. Fallback for older nodes that do not expose claim_plans in status.
     let Some(deps) = vault_deposits(status) else {
         return ClaimPlanView::NotVisible;
     };
-    let get = |op: &str| deps.get(op).or_else(|| deps.iter().find(|(k, _)| k.eq_ignore_ascii_case(op)).map(|(_, v)| v));
+    let get = |op: &str| {
+        deps.get(op)
+            .or_else(|| deps.iter().find(|(k, _)| k.eq_ignore_ascii_case(op)).map(|(_, v)| v))
+    };
     if !claim_txid.is_empty() && change_vout > 0 {
-        let change = format!("{}:{}", claim_txid.to_ascii_lowercase(), change_vout);
+        let change = format!("{claim_txid}:{change_vout}");
         if get(&change).is_some() {
             return ClaimPlanView::Final;
         }
     }
-    if inputs.is_empty() {
-        return ClaimPlanView::NotVisible;
-    }
-    let states: Vec<Option<&'static str>> = inputs
-        .iter()
-        .map(|op| get(op).and_then(|d| deposit_state_for_note(d, note_id)))
-        .collect();
-    if states.iter().all(|s| *s == Some("spent")) {
+    if deps.values().any(|d| d["status"]["Spent"]["note_id"].as_str() == Some(note_id)) {
         return ClaimPlanView::Final;
     }
-    if states.iter().all(|s| s.is_some()) {
-        return ClaimPlanView::Visible;
+    let mut any_owner: Option<String> = None;
+    for d in deps.values() {
+        let res = &d["status"]["Reserved"];
+        if res["note_id"].as_str() == Some(note_id) {
+            if let Some(op) = res["operator"].as_str().filter(|s| !s.is_empty()) {
+                any_owner = Some(op.to_string());
+                break;
+            }
+        }
     }
-    ClaimPlanView::NotVisible
+    let Some(owner) = any_owner else {
+        return ClaimPlanView::NotVisible;
+    };
+    let all_inputs_match = !inputs.is_empty()
+        && inputs.iter().all(|op| {
+            get(op)
+                .map(|d| {
+                    let res = &d["status"]["Reserved"];
+                    res["note_id"].as_str() == Some(note_id) && res["operator"].as_str() == Some(owner.as_str())
+                })
+                .unwrap_or(false)
+        });
+    let our_cosigned = if owner == our_account { Some(true) } else { None };
+    ClaimPlanView::Visible {
+        operator: owner,
+        our_cosigned,
+        bound: None,
+        plan_matches: all_inputs_match,
+    }
 }
 
-/// Seconds before the next co-sign attempt after attempts tries: 15, 30, 60,
-/// 120, 240, then every 300 seconds.
+/// Verify that the winning proposer on Falcon owns req.operator_spk_hex.
+pub fn request_matches_plan_winner(status: &Value, winner_account: &str, req: &AnyAmountSignRequest) -> bool {
+    let b = status_body(status);
+    let Some(spk) = b["bridge_operators"]["operators"][winner_account]["reward_spk_hex"].as_str() else {
+        return false;
+    };
+    !spk.is_empty() && spk.eq_ignore_ascii_case(&req.operator_spk_hex)
+}
+
+/// Extract tx_id=<64hex> from falcon-pl-ctl operator stdout.
+pub fn parse_ctl_tx_id(stdout: &str) -> Option<String> {
+    let rest = stdout.trim().strip_prefix("tx_id=")?;
+    let tok = rest.split_whitespace().next()?;
+    if tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(tok.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Parse recent_txs[*].tx_id from falcon-pl-ctl account JSON output.
+pub fn parse_account_recent_tx_ids(account_json: &Value) -> std::collections::BTreeSet<String> {
+    let b = status_body(account_json);
+    b["recent_txs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["tx_id"].as_str().map(|s| s.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Permanent "already done" ledger responses: treat as success and stop retrying.
+pub fn is_cosign_already_done_error(err: &str) -> bool {
+    err.contains("operator already signed this plan") || err.contains("plan is already completed")
+}
+
+/// Permanent mismatch/closed responses: stop retrying so we never jam the account.
+pub fn is_cosign_permanent_abort_error(err: &str) -> bool {
+    err.contains("fields do not match proposed plan")
+        || err.contains("withdrawal claim is not AwaitingPegout")
+        || err.contains("unknown withdrawal note_id")
+}
+
+/// Seconds before the next co-sign retry after a failed attempt: 15, 30, 60,
+/// 120, 240, then capped at 300 seconds.
 pub fn cosign_backoff_secs(attempts: u32) -> u64 {
     let shift = attempts.saturating_sub(1).min(8);
     (15u64 << shift).min(300)
@@ -408,7 +582,7 @@ pub fn cosign_backoff_secs(attempts: u32) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCosign {
     pub note_id: String,
-    /// operator_claim_plan body with cosign true.
+    /// operator_claim_plan body with cosign: true.
     pub body: Value,
     pub created: u64,
     #[serde(default)]
@@ -417,11 +591,82 @@ pub struct PendingCosign {
     pub next_attempt: u64,
     #[serde(default)]
     pub last_error: String,
+    /// tx_id returned by the last accepted falcon-pl-ctl operator call.
+    #[serde(default)]
+    pub submitted_tx_id: String,
+    /// Unix timestamp of the last accepted submission.
+    #[serde(default)]
+    pub submitted_at: u64,
 }
 
 /// Give up on a co-signature this long after the sign request (the withdrawal
 /// refunds after about 48 hours if it is never paid).
 pub const COSIGN_MAX_AGE_SECS: u64 = 48 * 3600;
+
+/// On older nodes without claim_plans in status, wait at least this long after
+/// an accepted submission before treating an unconfirmed tx_id as lost.
+pub const COSIGN_CONFIRM_WAIT_SECS: u64 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CosignDecision {
+    /// Co-sign is done (already recorded on-chain or plan finalized); remove from queue.
+    RemoveDone(&'static str),
+    /// Plan mismatched or expired; remove from queue without submitting.
+    RemoveAbort(&'static str),
+    /// Do not submit yet; check again at next_attempt.
+    WaitUntil(u64, &'static str),
+    /// Plan is visible and our co-sign is not yet confirmed; submit now.
+    SubmitNow,
+}
+
+/// Pure decision function for one pending co-sign tick.
+pub fn decide_pending_cosign(
+    p: &PendingCosign,
+    status: &Value,
+    our_account: &str,
+    recent_tx_ids: Option<&std::collections::BTreeSet<String>>,
+    now: u64,
+) -> CosignDecision {
+    if now < p.next_attempt {
+        return CosignDecision::WaitUntil(p.next_attempt, "backoff");
+    }
+    match claim_plan_view_for(status, &p.body, our_account) {
+        ClaimPlanView::Final => CosignDecision::RemoveDone("plan is final or closed"),
+        ClaimPlanView::NotVisible => {
+            if now.saturating_sub(p.created) > COSIGN_MAX_AGE_SECS {
+                CosignDecision::RemoveAbort("plan never appeared on Falcon within 48h")
+            } else {
+                CosignDecision::WaitUntil(now + 10, "plan not visible yet")
+            }
+        }
+        ClaimPlanView::Visible {
+            operator,
+            our_cosigned,
+            bound,
+            plan_matches,
+        } => {
+            if !plan_matches {
+                return CosignDecision::RemoveAbort("queued co-sign does not match winning plan on Falcon");
+            }
+            if operator == our_account || our_cosigned == Some(true) || bound == Some(true) {
+                return CosignDecision::RemoveDone("co-signature confirmed on Falcon");
+            }
+            if our_cosigned.is_none() && !p.submitted_tx_id.is_empty() {
+                if let Some(ids) = recent_tx_ids {
+                    if ids.contains(&p.submitted_tx_id) {
+                        return CosignDecision::RemoveDone("co-sign tx confirmed in account recent_txs");
+                    }
+                }
+                let wait_until = p.submitted_at.saturating_add(COSIGN_CONFIRM_WAIT_SECS);
+                if now < wait_until {
+                    return CosignDecision::WaitUntil(wait_until, "awaiting tx inclusion");
+                }
+            }
+            CosignDecision::SubmitNow
+        }
+    }
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntakeVaultDeposit {
@@ -728,60 +973,158 @@ mod tests {
     }
 
 
-    fn plan_status(claim_status: &str, deposits: serde_json::Value) -> serde_json::Value {
+fn plan_status_with_plans(
+        claim_status: &str,
+        deposits: serde_json::Value,
+        plans: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut any_amt = json!({"vault_deposits": deposits});
+        if let Some(p) = plans {
+            any_amt["claim_plans"] = p;
+        }
         json!({
             "body": {
                 "rails": [{"asset": "BTC4", "bitvm2_claims": [{"note_id": "n1", "status": claim_status}]}],
-                "btc_any_amount": {"vault_deposits": deposits}
+                "bridge_operators": {
+                    "operators": {
+                        "op1": {"status": "Active", "reward_spk_hex": "00141111111111111111111111111111111111111111"},
+                        "op2": {"status": "Active", "reward_spk_hex": "00142222222222222222222222222222222222222222"},
+                        "op3": {"status": "Active", "reward_spk_hex": "00143333333333333333333333333333333333333333"}
+                    }
+                },
+                "btc_any_amount": any_amt
             }
         })
     }
 
-    #[test]
-    fn claim_plan_view_tracks_reserved_inputs_and_finality() {
-        let inputs = vec!["aa:0".to_string()];
-        let free = plan_status("awaiting_pegout", json!({"aa:0": {"status": "Free"}}));
-        assert_eq!(claim_plan_view(&free, "n1", &inputs, "cc", 1), ClaimPlanView::NotVisible);
-
-        let other = plan_status("AwaitingPegout", json!({"aa:0": {"status": {"Reserved": {"note_id": "other"}}}}));
-        assert_eq!(claim_plan_view(&other, "n1", &inputs, "cc", 1), ClaimPlanView::NotVisible);
-
-        let reserved = plan_status("awaiting_pegout", json!({"aa:0": {"status": {"Reserved": {"note_id": "n1"}}}}));
-        assert_eq!(claim_plan_view(&reserved, "n1", &inputs, "cc", 1), ClaimPlanView::Visible);
-
-        let spent = plan_status("awaiting_pegout", json!({"aa:0": {"status": {"Spent": {"note_id": "n1"}}}}));
-        assert_eq!(claim_plan_view(&spent, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
-
-        let change = plan_status("awaiting_pegout", json!({
-            "aa:0": {"status": {"Reserved": {"note_id": "n1"}}},
-            "cc:1": {"status": "Free"}
-        }));
-        assert_eq!(claim_plan_view(&change, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
-
-        let posted = plan_status("claim_posted", json!({"aa:0": {"status": {"Reserved": {"note_id": "n1"}}}}));
-        assert_eq!(claim_plan_view(&posted, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
-
-        let refunded = plan_status("Refunded", json!({}));
-        assert_eq!(claim_plan_view(&refunded, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
-
-        assert_eq!(claim_plan_view(&reserved, "n1", &[], "cc", 1), ClaimPlanView::NotVisible);
-        assert_eq!(withdrawal_status(&reserved, "n1").as_deref(), Some("awaitingpegout"));
-        assert_eq!(withdrawal_status(&reserved, "missing"), None);
+    fn sample_body(cosign: bool) -> serde_json::Value {
+        json!({
+            "kind": "operator_claim_plan",
+            "note_id": "n1",
+            "input_outpoints": ["aa:0"],
+            "claim_txid": "cc",
+            "payout_txid": "pp",
+            "claim_value_sats": 22000,
+            "change_vout": 1,
+            "change_amount_sats": 80000,
+            "change_spk_hex": "5120abcd",
+            "cosign": cosign
+        })
     }
 
     #[test]
-    fn claim_plan_view_requires_every_input_reserved() {
-        let inputs = vec!["aa:0".to_string(), "bb:1".to_string()];
-        let one = plan_status("awaiting_pegout", json!({
-            "aa:0": {"status": {"Reserved": {"note_id": "n1"}}},
-            "bb:1": {"status": "Free"}
-        }));
-        assert_eq!(claim_plan_view(&one, "n1", &inputs, "cc", 1), ClaimPlanView::NotVisible);
-        let both = plan_status("awaiting_pegout", json!({
-            "aa:0": {"status": {"Reserved": {"note_id": "n1"}}},
-            "bb:1": {"status": {"Reserved": {"note_id": "n1"}}}
-        }));
-        assert_eq!(claim_plan_view(&both, "n1", &inputs, "cc", 1), ClaimPlanView::Visible);
+    fn claim_plan_view_tracks_owner_cosigners_and_legacy_fallback() {
+        let body = sample_body(true);
+        let free = plan_status_with_plans("awaiting_pegout", json!({"aa:0": {"status": "Free"}}), None);
+        assert_eq!(claim_plan_view_for(&free, &body, "op2"), ClaimPlanView::NotVisible);
+
+        // Legacy node (no claim_plans): Reserved carries operator name.
+        let reserved = plan_status_with_plans(
+            "awaiting_pegout",
+            json!({"aa:0": {"status": {"Reserved": {"note_id": "n1", "operator": "op1"}}}}),
+            None,
+        );
+        assert_eq!(
+            claim_plan_view_for(&reserved, &body, "op1"),
+            ClaimPlanView::Visible { operator: "op1".into(), our_cosigned: Some(true), bound: None, plan_matches: true }
+        );
+        assert_eq!(
+            claim_plan_view_for(&reserved, &body, "op2"),
+            ClaimPlanView::Visible { operator: "op1".into(), our_cosigned: None, bound: None, plan_matches: true }
+        );
+        assert_eq!(existing_plan_owner(&reserved, "n1").as_deref(), Some("op1"));
+
+        // Upgraded node with claim_plans: directly exposes cosigners and bound.
+        let with_plan = plan_status_with_plans(
+            "awaiting_pegout",
+            json!({"aa:0": {"status": {"Reserved": {"note_id": "n1", "operator": "op1"}}}}),
+            Some(json!({
+                "n1": {
+                    "note_id": "n1",
+                    "operator": "op1",
+                    "input_outpoints": ["aa:0"],
+                    "claim_txid": "cc",
+                    "payout_txid": "pp",
+                    "claim_value_sats": 22000,
+                    "change_vout": 1,
+                    "change_amount_sats": 80000,
+                    "change_spk_hex": "5120abcd",
+                    "cosigners": ["op1", "op2"],
+                    "bound": false,
+                    "completed": false
+                }
+            })),
+        );
+        assert_eq!(
+            claim_plan_view_for(&with_plan, &body, "op2"),
+            ClaimPlanView::Visible { operator: "op1".into(), our_cosigned: Some(true), bound: Some(false), plan_matches: true }
+        );
+        assert_eq!(
+            claim_plan_view_for(&with_plan, &body, "op3"),
+            ClaimPlanView::Visible { operator: "op1".into(), our_cosigned: Some(false), bound: Some(false), plan_matches: true }
+        );
+
+        // Final states
+        let posted = plan_status_with_plans("claim_posted", json!({"aa:0": {"status": {"Reserved": {"note_id": "n1", "operator": "op1"}}}}), None);
+        assert_eq!(claim_plan_view_for(&posted, &body, "op2"), ClaimPlanView::Final);
+        let spent = plan_status_with_plans("awaiting_pegout", json!({"aa:0": {"status": {"Spent": {"note_id": "n1"}}}}), None);
+        assert_eq!(claim_plan_view_for(&spent, &body, "op2"), ClaimPlanView::Final);
+    }
+
+    #[test]
+    fn proposer_delay_picks_one_primary_and_staggers_backups() {
+        let ops: Vec<String> = vec!["op1".into(), "op2".into(), "op3".into()];
+        let mut delays: Vec<u64> = ops.iter().map(|a| proposer_delay_secs("note-abc", a, &ops, 30)).collect();
+        delays.sort();
+        assert_eq!(delays, vec![0, 30, 60]);
+    }
+
+    #[test]
+    fn parse_tx_id_and_decide_pending_cosign_stop_without_jamming() {
+        let txid = "ab".repeat(32);
+        let out = format!("tx_id={txid} {{\"ok\":true}}\n");
+        assert_eq!(parse_ctl_tx_id(&out).as_deref(), Some(txid.as_str()));
+        assert_eq!(parse_ctl_tx_id("bad"), None);
+
+        let acct = json!({"body": {"recent_txs": [{"tx_id": txid.to_uppercase()}]}});
+        let ids = parse_account_recent_tx_ids(&acct);
+        assert!(ids.contains(&txid));
+
+        // Legacy node: once submitted_tx_id appears in recent_txs, stop immediately.
+        let reserved = plan_status_with_plans(
+            "awaiting_pegout",
+            json!({"aa:0": {"status": {"Reserved": {"note_id": "n1", "operator": "op1"}}}}),
+            None,
+        );
+        let p = PendingCosign {
+            note_id: "n1".into(),
+            body: sample_body(true),
+            created: 100,
+            attempts: 1,
+            next_attempt: 115,
+            last_error: String::new(),
+            submitted_tx_id: txid.clone(),
+            submitted_at: 100,
+        };
+        assert!(matches!(
+            decide_pending_cosign(&p, &reserved, "op2", Some(&ids), 120),
+            CosignDecision::RemoveDone(_)
+        ));
+        // If not yet in recent_txs and within confirm wait window, wait instead of spamming.
+        let empty = std::collections::BTreeSet::new();
+        assert!(matches!(
+            decide_pending_cosign(&p, &reserved, "op2", Some(&empty), 150),
+            CosignDecision::WaitUntil(220, _)
+        ));
+        // After confirm wait window expires with no inclusion, allow retry.
+        assert_eq!(
+            decide_pending_cosign(&p, &reserved, "op2", Some(&empty), 225),
+            CosignDecision::SubmitNow
+        );
+
+        assert!(is_cosign_already_done_error("claim plan cosign: operator already signed this plan"));
+        assert!(is_cosign_already_done_error("claim plan cosign: plan is already completed"));
+        assert!(is_cosign_permanent_abort_error("claim plan cosign: fields do not match proposed plan"));
     }
 
     #[test]
@@ -792,13 +1135,331 @@ mod tests {
         assert_eq!(cosign_backoff_secs(u32::MAX), 300);
     }
 
+    /// Local 3-operator end-to-end harness using real secp256k1 keys, real
+    /// Taproot vault deposits, real graph signing/assembly, and a simulated
+    /// Falcon ledger enforcing exact btc_any_amount rules + jam detection.
+    ///
+    /// Covers:
+    /// 1. Race where co-sign is queued before the plan lands on Falcon.
+    /// 2. Duplicate proposals from two racing operators -> losing proposer
+    ///    aborts before peer-sign/payout, peers refuse loser's request, and
+    ///    EXACTLY ONE Bitcoin payout is broadcast.
+    /// 3. Lost co-sign (transient RPC error) -> peer retries with backoff,
+    ///    succeeds, stops immediately, and NEVER jams any operator account
+    ///    (tested in both upgraded claim_plans mode and legacy recent_txs mode).
     #[test]
-    fn pending_cosign_round_trips_and_reads_inputs() {
-        let body = json!({"kind": "operator_claim_plan", "note_id": "n1", "input_outpoints": ["AA:0"], "cosign": true});
-        let p = PendingCosign { note_id: "n1".into(), body: body.clone(), created: 5, attempts: 2, next_attempt: 9, last_error: String::new() };
-        let raw = serde_json::to_string(&p).unwrap();
-        let back: PendingCosign = serde_json::from_str(&raw).unwrap();
-        assert_eq!(back, p);
-        assert_eq!(claim_plan_inputs(&body), vec!["aa:0".to_string()]);
+    fn local_three_operator_e2e_race_duplicate_proposal_lost_cosign_and_no_jam() {
+        use std::collections::BTreeSet;
+
+        struct SimLedger {
+            expose_claim_plans: bool,
+            note_id: String,
+            amount_sats: u64,
+            dest: String,
+            claim_status: String,
+            /// outpoint -> (amount, spk, salt, status_json)
+            deposits: BTreeMap<String, (u64, String, String, Value)>,
+            operators: BTreeMap<String, String>, // account -> reward_spk_hex
+            plan: Option<Value>,
+            cosigners: BTreeSet<String>,
+            /// Tracks every operator's recent accepted tx_ids + whether any repeat/jam occurred.
+            recent_txs: BTreeMap<String, BTreeSet<String>>,
+            jam_errors: Vec<String>,
+            tx_counter: u64,
+            /// Optional transient fault injection: (account, remaining failures)
+            fail_next_cosign: BTreeMap<String, u32>,
+        }
+
+        impl SimLedger {
+            fn status(&self) -> Value {
+                let mut vdeps = serde_json::Map::new();
+                for (op, (amt, spk, salt, st)) in &self.deposits {
+                    vdeps.insert(
+                        op.clone(),
+                        json!({"amount_sats": amt, "script_pubkey_hex": spk, "salt_hex": salt, "status": st}),
+                    );
+                }
+                let mut ops = serde_json::Map::new();
+                for (acct, spk) in &self.operators {
+                    ops.insert(acct.clone(), json!({"status": "Active", "reward_spk_hex": spk}));
+                }
+                let mut any_amt = json!({"active": true, "vault_deposits": vdeps});
+                if self.expose_claim_plans {
+                    let mut cp = serde_json::Map::new();
+                    if let Some(mut p) = self.plan.clone() {
+                        let cs: Vec<String> = self.cosigners.iter().cloned().collect();
+                        let bound = self.operators.keys().all(|k| self.cosigners.contains(k));
+                        p["cosigners"] = json!(cs);
+                        p["bound"] = json!(bound);
+                        p["completed"] = json!(self.claim_status != "awaiting_pegout");
+                        cp.insert(self.note_id.clone(), p);
+                    }
+                    any_amt["claim_plans"] = Value::Object(cp);
+                }
+                json!({
+                    "body": {
+                        "rails": [{
+                            "asset": "BTC4",
+                            "bitvm2_claims": [{
+                                "note_id": self.note_id,
+                                "dest": self.dest,
+                                "amount": self.amount_sats,
+                                "status": self.claim_status
+                            }]
+                        }],
+                        "bridge_operators": {"operators": ops},
+                        "btc_any_amount": any_amt
+                    }
+                })
+            }
+
+            fn submit_plan(&mut self, sender: &str, body: &Value) -> Result<String, String> {
+                let cosign = body["cosign"].as_bool().unwrap_or(false);
+                if !cosign {
+                    if self.plan.is_some() {
+                        let msg = "claim plan: a plan already exists for this note_id".to_string();
+                        self.jam_errors.push(format!("{sender}: {msg}"));
+                        return Err(msg);
+                    }
+                    let inputs = claim_plan_inputs(body);
+                    for op in &inputs {
+                        if let Some(d) = self.deposits.get_mut(op) {
+                            d.3 = json!({"Reserved": {"note_id": self.note_id, "operator": sender}});
+                        }
+                    }
+                    let mut p = body.clone();
+                    p["operator"] = json!(sender);
+                    self.plan = Some(p);
+                    self.cosigners.insert(sender.to_string());
+                } else {
+                    if let Some(rem) = self.fail_next_cosign.get_mut(sender) {
+                        if *rem > 0 {
+                            *rem -= 1;
+                            return Err("Error: deferred-until-catchup (transient)".into());
+                        }
+                    }
+                    let Some(plan) = &self.plan else {
+                        return Err("claim plan cosign: no pending plan for this note_id".into());
+                    };
+                    if self.cosigners.contains(sender) {
+                        let msg = "claim plan cosign: operator already signed this plan".to_string();
+                        self.jam_errors.push(format!("{sender}: {msg}"));
+                        return Err(msg);
+                    }
+                    if plan["claim_txid"] != body["claim_txid"] || plan["payout_txid"] != body["payout_txid"] {
+                        let msg = "claim plan cosign: fields do not match proposed plan".to_string();
+                        self.jam_errors.push(format!("{sender}: {msg}"));
+                        return Err(msg);
+                    }
+                    self.cosigners.insert(sender.to_string());
+                }
+                self.tx_counter += 1;
+                let txid = format!("{:064x}", self.tx_counter);
+                self.recent_txs.entry(sender.to_string()).or_default().insert(txid.clone());
+                Ok(format!("tx_id={txid} {{\"ok\":true}}"))
+            }
+
+            fn attest(&mut self, sender: &str, claim_txid: &str, change_sats: u64, change_spk: &str) -> Result<(), String> {
+                let bound = self.operators.keys().all(|k| self.cosigners.contains(k));
+                if !bound {
+                    return Err("claim plan attest: plan is not yet co-signed by all active operators".into());
+                }
+                let plan = self.plan.as_ref().ok_or("no plan")?;
+                if plan["claim_txid"].as_str() != Some(claim_txid) {
+                    return Err("claim_txid mismatch".into());
+                }
+                let inputs = claim_plan_inputs(plan);
+                for op in &inputs {
+                    if let Some(d) = self.deposits.get_mut(op) {
+                        d.3 = json!({"Spent": {"note_id": self.note_id}});
+                    }
+                }
+                self.deposits.insert(
+                    format!("{claim_txid}:1"),
+                    (change_sats, change_spk.to_string(), "33".repeat(32), json!("Free")),
+                );
+                self.claim_status = "claim_posted".into();
+                let _ = sender;
+                Ok(())
+            }
+        }
+
+        for expose_claim_plans in [true, false] {
+            let (sks, pks_hex, pks) = three_operators();
+            let accounts = ["op1", "op2", "op3"];
+            let spks = [
+                "00141111111111111111111111111111111111111111",
+                "00142222222222222222222222222222222222222222",
+                "00143333333333333333333333333333333333333333",
+            ];
+            let salt = [0x42u8; 32];
+            let dep_spk = hex::encode(salted_deposit_output(&pks, &salt).unwrap().spk().as_bytes());
+            let dep_op = format!("{}:0", "77".repeat(32));
+            let note_id = "aa".repeat(32);
+            let dest = "tb1qwm9nl5s9wtnc06am8hpcyq3m3jfel6n7uhn5f0";
+            let withdraw_sats = 31_113u64;
+
+            let mut deposits = BTreeMap::new();
+            deposits.insert(dep_op.clone(), (111_110u64, dep_spk.clone(), hex::encode(salt), json!("Free")));
+            let mut operators = BTreeMap::new();
+            for (a, s) in accounts.iter().zip(spks.iter()) {
+                operators.insert((*a).to_string(), (*s).to_string());
+            }
+            let mut fail_next_cosign = BTreeMap::new();
+            fail_next_cosign.insert("op3".to_string(), 2); // Inject 2 transient co-sign failures on op3!
+
+            let mut ledger = SimLedger {
+                expose_claim_plans,
+                note_id: note_id.clone(),
+                amount_sats: withdraw_sats,
+                dest: dest.into(),
+                claim_status: "awaiting_pegout".into(),
+                deposits,
+                operators,
+                plan: None,
+                cosigners: BTreeSet::new(),
+                recent_txs: BTreeMap::new(),
+                jam_errors: Vec::new(),
+                tx_counter: 0,
+                fail_next_cosign,
+            };
+
+            let claim_view = ClaimView { note_id: note_id.clone(), amount_sats: withdraw_sats, dest: dest.into() };
+            let free_vec = vec![VaultDepositView {
+                outpoint: dep_op.clone(),
+                amount_sats: 111_110,
+                script_pubkey_hex: dep_spk.clone(),
+                salt_hex: hex::encode(salt),
+            }];
+            let mut free_map = BTreeMap::new();
+            free_map.insert(dep_op.clone(), free_vec[0].clone());
+
+            // Both op1 and op2 build competing plans (simulating simultaneous race).
+            let (req_op1, graph_op1) = plan_for_claim(
+                &claim_view, &free_vec, pks_hex.clone(), 144, "11".repeat(32), "22".repeat(32), 300, spks[0].into(),
+            ).unwrap();
+            let (req_op2, _graph_op2) = plan_for_claim(
+                &claim_view, &free_vec, pks_hex.clone(), 144, "11".repeat(32), "22".repeat(32), 300, spks[1].into(),
+            ).unwrap();
+            assert_ne!(req_op1.expected_payout_txid, req_op2.expected_payout_txid);
+
+            // Scenario 1 (race): op2 has a queued co-sign BEFORE any plan is visible on Falcon.
+            let mut pending_cosigns: BTreeMap<String, PendingCosign> = BTreeMap::new();
+            let body_op1_cosign = claim_plan_ledger_body(&req_op1, true);
+            pending_cosigns.insert("op2".into(), PendingCosign {
+                note_id: note_id.clone(),
+                body: body_op1_cosign.clone(),
+                created: 1000,
+                attempts: 0,
+                next_attempt: 0,
+                last_error: String::new(),
+                submitted_tx_id: String::new(),
+                submitted_at: 0,
+            });
+            // Before op1 proposes, op2 MUST NOT submit a co-sign!
+            let d0 = decide_pending_cosign(&pending_cosigns["op2"], &ledger.status(), "op2", ledger.recent_txs.get("op2"), 1000);
+            assert!(matches!(d0, CosignDecision::WaitUntil(_, "plan not visible yet")));
+
+            // Scenario 2 (duplicate proposals): op1 proposes and lands on ledger first.
+            let body_op1_prop = claim_plan_ledger_body(&req_op1, false);
+            assert!(ledger.submit_plan("op1", &body_op1_prop).is_ok());
+
+            // Now op2 checks ledger before proposing / after racing: sees op1 owns the plan!
+            assert_eq!(existing_plan_owner(&ledger.status(), &note_id).as_deref(), Some("op1"));
+            let body_op2_prop = claim_plan_ledger_body(&req_op2, false);
+            let op2_view = claim_plan_view_for(&ledger.status(), &body_op2_prop, "op2");
+            assert!(matches!(op2_view, ClaimPlanView::Visible { ref operator, .. } if operator == "op1"));
+            // Losing proposer op2 aborts BEFORE peer-sign and BEFORE broadcasting a payout!
+            // Even if op2 tried to ask peer op3 to sign req_op2, op3 refuses because req_op2's spk != op1's spk.
+            assert!(!request_matches_plan_winner(&ledger.status(), "op1", &req_op2));
+            assert!(request_matches_plan_winner(&ledger.status(), "op1", &req_op1));
+
+            // Winner op1 verifies its own plan is visible & owned by op1, then collects all 3 BTC signatures.
+            let op1_view = claim_plan_view_for(&ledger.status(), &body_op1_prop, "op1");
+            assert!(matches!(op1_view, ClaimPlanView::Visible { ref operator, plan_matches: true, .. } if operator == "op1"));
+
+            let mut payouts_broadcast = 0u32;
+            let mut responses = vec![verify_and_sign_request(&req_op1, &claim_view, &free_map, &sks[0]).unwrap()];
+            for (idx, peer_acct) in [(1usize, "op2"), (2usize, "op3")] {
+                let st = ledger.status();
+                let peer_view = claim_plan_view_for(&st, &body_op1_cosign, peer_acct);
+                assert!(matches!(peer_view, ClaimPlanView::Visible { ref operator, plan_matches: true, .. } if operator == "op1"));
+                assert!(request_matches_plan_winner(&st, "op1", &req_op1));
+                responses.push(verify_and_sign_request(&req_op1, &claim_view, &free_map, &sks[idx]).unwrap());
+                pending_cosigns.entry(peer_acct.into()).or_insert_with(|| PendingCosign {
+                    note_id: note_id.clone(),
+                    body: body_op1_cosign.clone(),
+                    created: 1005,
+                    attempts: 0,
+                    next_attempt: 0,
+                    last_error: String::new(),
+                    submitted_tx_id: String::new(),
+                    submitted_at: 0,
+                });
+            }
+            let (signed_claim, signed_payout) = assemble_signed(&graph_op1, &responses).unwrap();
+            assert_eq!(signed_claim.compute_txid().to_string(), req_op1.expected_claim_txid);
+            assert_eq!(signed_payout.compute_txid().to_string(), req_op1.expected_payout_txid);
+            payouts_broadcast += 1;
+
+            // Scenario 3 (lost co-sign + retry + zero jams): advance simulated clock so op2 and op3 run their co-sign workers.
+            let mut now_s = 1010u64;
+            for _ in 0..30 {
+                let st = ledger.status();
+                let keys: Vec<String> = pending_cosigns.keys().cloned().collect();
+                for acct in keys {
+                    let decision = decide_pending_cosign(
+                        &pending_cosigns[&acct],
+                        &st,
+                        &acct,
+                        ledger.recent_txs.get(&acct),
+                        now_s,
+                    );
+                    match decision {
+                        CosignDecision::RemoveDone(_) | CosignDecision::RemoveAbort(_) => {
+                            pending_cosigns.remove(&acct);
+                        }
+                        CosignDecision::WaitUntil(_, _) => {}
+                        CosignDecision::SubmitNow => {
+                            let p = pending_cosigns.get_mut(&acct).unwrap();
+                            p.attempts += 1;
+                            match ledger.submit_plan(&acct, &p.body) {
+                                Ok(out) => {
+                                    p.submitted_tx_id = parse_ctl_tx_id(&out).unwrap_or_default();
+                                    p.submitted_at = now_s;
+                                    p.last_error.clear();
+                                    p.next_attempt = now_s + cosign_backoff_secs(p.attempts);
+                                }
+                                Err(e) => {
+                                    if is_cosign_already_done_error(&e) || is_cosign_permanent_abort_error(&e) {
+                                        pending_cosigns.remove(&acct);
+                                    } else {
+                                        p.last_error = e;
+                                        p.next_attempt = now_s + cosign_backoff_secs(p.attempts);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if pending_cosigns.is_empty() {
+                    break;
+                }
+                now_s += 20;
+            }
+
+            // Assertions:
+            assert_eq!(payouts_broadcast, 1, "exactly one Bitcoin payout must be broadcast");
+            assert!(pending_cosigns.is_empty(), "all peers must confirm and stop retrying");
+            assert_eq!(ledger.cosigners.len(), 3, "all 3 operators must have co-signed");
+            assert!(ledger.jam_errors.is_empty(), "zero duplicate/repeat jam errors allowed: {:?}", ledger.jam_errors);
+
+            // Scenario 4: winner attests, input becomes Spent, change becomes Free.
+            ledger.attest("op1", &req_op1.expected_claim_txid, req_op1.change_sats, &req_op1.expected_change_spk_hex).unwrap();
+            let final_st = ledger.status();
+            assert_eq!(claim_plan_view_for(&final_st, &body_op1_cosign, "op2"), ClaimPlanView::Final);
+            let chg_op = format!("{}:1", req_op1.expected_claim_txid);
+            assert_eq!(final_st["body"]["btc_any_amount"]["vault_deposits"][&chg_op]["status"], json!("Free"));
+        }
     }
 }

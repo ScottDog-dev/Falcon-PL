@@ -1683,6 +1683,50 @@ fn try_any_amount_claim(
     let ops = b["bridge_operators"]["operators"]
         .as_object()
         .ok_or("no operator registry in status")?;
+    // If another operator already has a ClaimPlan on Falcon for this note, do NOT propose or pay out.
+    if let Some(owner) = any_amount::existing_plan_owner(status, &lc.note_id) {
+        if owner != n.cfg.falcon_account {
+            return Err(format!(
+                "claim plan for {} already owned by {}; standing down",
+                lc.note_id, owner
+            ));
+        }
+    }
+    // Never double-pay if a prior run already persisted a pegout txid on disk.
+    let existing_out_dir = n.cfg.graphs().join(format!("any-amount-{}", lc.note_id));
+    if existing_out_dir.join("peg_out.txid").exists() {
+        return Err(format!(
+            "peg_out.txid already exists on disk for {}; refusing duplicate payout",
+            lc.note_id
+        ));
+    }
+
+    let mut active_accounts: Vec<String> = ops
+        .iter()
+        .filter(|(_, v)| v["status"].as_str() == Some("Active"))
+        .map(|(k, _)| k.clone())
+        .collect();
+    active_accounts.sort();
+    active_accounts.dedup();
+
+    // Deterministic proposer stagger so one operator proposes first and others
+    // only step in as backups if the primary hasn't proposed yet.
+    if n.cfg.live() && any_amount::existing_plan_owner(status, &lc.note_id).is_none() {
+        let delay = any_amount::proposer_delay_secs(&lc.note_id, &n.cfg.falcon_account, &active_accounts, 25);
+        if delay > 0 {
+            let first_seen = st.claims.get(&lc.note_id).map(|e| e.updated).unwrap_or(0);
+            let elapsed = now().saturating_sub(first_seen);
+            if first_seen > 0 && elapsed < delay {
+                return Err(format!(
+                    "waiting {}s before backup proposal for {} (stagger {}s)",
+                    delay - elapsed,
+                    lc.note_id,
+                    delay
+                ));
+            }
+        }
+    }
+
     let mut active_keys: Vec<String> = ops
         .values()
         .filter(|v| v["status"].as_str() == Some("Active"))
@@ -1768,8 +1812,10 @@ fn try_any_amount_claim(
     // 1. Propose OperatorClaimPlan on Falcon (atomically reserves inputs).
     let plan_body = any_amount::claim_plan_ledger_body(&req, false);
     if let Err(e) = ctl_operator(&n.cfg, &plan_body, 0) {
-        // A retry after an earlier attempt may find the plan already proposed.
-        // Keep going and let the visibility wait decide.
+        if e.contains("a plan already exists for this note_id") {
+            return Err(format!("lost claim plan race for {}: {e}", lc.note_id));
+        }
+        // Transient RPC/network error: let the visibility wait verify whether we won.
         log(&format!("claim plan for {}: proposal submission returned: {e}", lc.note_id));
     }
     // Peers can only co-sign a plan that is already on the ledger. A co-sign
@@ -1905,18 +1951,74 @@ fn handle_any_amount_sign(n: &Node, body: &str) -> Result<String, String> {
             }
         }
     }
+    let cosign_body = any_amount::claim_plan_ledger_body(&req, true);
+    let mut need_cosign = false;
+    if n.cfg.live() {
+        // Only sign and co-sign a plan that is already visible on Falcon AND
+        // whose operator_spk_hex matches the winning proposer on Falcon.
+        match any_amount::claim_plan_view_for(&status, &cosign_body, &n.cfg.falcon_account) {
+            any_amount::ClaimPlanView::Visible {
+                operator,
+                our_cosigned,
+                bound,
+                plan_matches,
+            } => {
+                if !plan_matches {
+                    return Err(format!(
+                        "claim plan for {} on Falcon does not match peer signing request; refusing to sign",
+                        req.note_id
+                    ));
+                }
+                if !any_amount::request_matches_plan_winner(&status, &operator, &req) {
+                    return Err(format!(
+                        "peer signing request for {} does not match winning operator {} reward_spk; refusing to sign",
+                        req.note_id, operator
+                    ));
+                }
+                need_cosign = operator != n.cfg.falcon_account
+                    && our_cosigned != Some(true)
+                    && bound != Some(true);
+            }
+            any_amount::ClaimPlanView::NotVisible => {
+                return Err(format!(
+                    "claim plan for {} is not yet visible on Falcon; refusing to sign until proposed on-chain",
+                    req.note_id
+                ));
+            }
+            any_amount::ClaimPlanView::Final => {
+                return Err(format!(
+                    "claim plan for {} is already final on Falcon; refusing to sign",
+                    req.note_id
+                ));
+            }
+        }
+    }
     let secret = read_secret(&n.cfg)?;
     let resp = any_amount::verify_and_sign_request(&req, &claim_view, &free_map, &secret)?;
-    // Co-sign the ClaimPlan on the Falcon ledger when live. The co-sign worker
-    // waits until the plan is visible, retries with backoff, and logs failures.
-    if n.cfg.live() {
-        let plan_body = any_amount::claim_plan_ledger_body(&req, true);
-        if let Err(e) = queue_claim_plan_cosign(n, plan_body) {
+    if need_cosign {
+        if let Err(e) = queue_claim_plan_cosign(n, cosign_body) {
             log(&format!("claim plan co-sign for {}: could not queue: {e}", req.note_id));
             return Err(format!("claim plan co-sign for {} could not be queued: {e}", req.note_id));
         }
     }
     serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+fn falcon_account_recent_tx_ids(cfg: &Config) -> Option<BTreeSet<String>> {
+    let out = run_cmd(
+        &cfg.falcon_ctl,
+        &[
+            "--addr".into(),
+            cfg.falcon_rpc.clone(),
+            "account".into(),
+            "--account".into(),
+            cfg.falcon_account.clone(),
+        ],
+        &[],
+    )
+    .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    Some(any_amount::parse_account_recent_tx_ids(&v))
 }
 
 fn pending_cosigns_path(cfg: &Config) -> PathBuf {
@@ -1941,17 +2043,10 @@ fn save_pending_cosigns(path: &Path, pending: &BTreeMap<String, any_amount::Pend
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn plan_view_for_body(status: &serde_json::Value, body: &serde_json::Value) -> any_amount::ClaimPlanView {
-    let note = body["note_id"].as_str().unwrap_or("");
-    let inputs = any_amount::claim_plan_inputs(body);
-    let claim = body["claim_txid"].as_str().unwrap_or("");
-    let vout = body["change_vout"].as_u64().unwrap_or(0);
-    any_amount::claim_plan_view(status, note, &inputs, claim, vout)
-}
-
 /// Peer side: remember our ledger co-signature for this plan. The co-sign
-/// worker submits it once the plan is visible on Falcon and keeps retrying
-/// until the plan is final.
+/// worker submits it only once the plan is visible on Falcon, retries transient
+/// failures with backoff, and stops as soon as the ledger confirms our
+/// co-signature (never spamming repeats that could jam the account).
 fn queue_claim_plan_cosign(n: &Node, body: serde_json::Value) -> Result<(), String> {
     let note = body["note_id"].as_str().unwrap_or("").to_string();
     if note.is_empty() {
@@ -1972,10 +2067,12 @@ fn queue_claim_plan_cosign(n: &Node, body: serde_json::Value) -> Result<(), Stri
             attempts: 0,
             next_attempt: 0,
             last_error: String::new(),
+            submitted_tx_id: String::new(),
+            submitted_at: 0,
         },
     );
     save_pending_cosigns(&path, &pending)?;
-    log(&format!("claim plan co-sign for {note}: queued until the plan is on Falcon"));
+    log(&format!("claim plan co-sign for {note}: queued until confirmed on Falcon"));
     Ok(())
 }
 
@@ -2009,6 +2106,13 @@ fn run_pending_cosigns(n: &Node) {
             return;
         }
     };
+    // Only query account recent_txs if at least one pending entry has a submitted_tx_id.
+    let recent_tx_ids = if pending.values().any(|p| !p.submitted_tx_id.is_empty()) {
+        falcon_account_recent_tx_ids(&n.cfg)
+    } else {
+        None
+    };
+
     let mut changed = false;
     let mut done = Vec::new();
     for (note, p) in pending.iter_mut() {
@@ -2016,42 +2120,50 @@ fn run_pending_cosigns(n: &Node) {
             continue;
         }
         changed = true;
-        match plan_view_for_body(&status, &p.body) {
-            any_amount::ClaimPlanView::Final => {
-                log(&format!(
-                    "claim plan co-sign for {note}: plan is final or closed after {} submission(s); stopping",
-                    p.attempts
-                ));
+        match any_amount::decide_pending_cosign(p, &status, &n.cfg.falcon_account, recent_tx_ids.as_ref(), t) {
+            any_amount::CosignDecision::RemoveDone(why) => {
+                log(&format!("claim plan co-sign for {note}: done ({why}) after {} submission(s); stopping", p.attempts));
                 done.push(note.clone());
             }
-            any_amount::ClaimPlanView::NotVisible => {
-                if t.saturating_sub(p.created) > any_amount::COSIGN_MAX_AGE_SECS {
-                    log(&format!("claim plan co-sign for {note}: plan never appeared on Falcon within 48h; giving up"));
-                    done.push(note.clone());
-                    continue;
-                }
-                if p.last_error != "not visible" {
-                    log(&format!("claim plan co-sign for {note}: plan not on Falcon yet; waiting"));
-                }
-                p.last_error = "not visible".into();
-                p.next_attempt = t + 10;
+            any_amount::CosignDecision::RemoveAbort(why) => {
+                log(&format!("claim plan co-sign for {note}: aborting ({why})"));
+                done.push(note.clone());
             }
-            any_amount::ClaimPlanView::Visible => {
+            any_amount::CosignDecision::WaitUntil(next, why) => {
+                if p.last_error != why {
+                    log(&format!("claim plan co-sign for {note}: {why}; waiting"));
+                    p.last_error = why.into();
+                }
+                p.next_attempt = next;
+            }
+            any_amount::CosignDecision::SubmitNow => {
                 p.attempts += 1;
                 match ctl_operator(&n.cfg, &p.body, 0) {
-                    Ok(_) => {
+                    Ok(out) => {
+                        p.submitted_tx_id = any_amount::parse_ctl_tx_id(&out).unwrap_or_default();
+                        p.submitted_at = t;
                         p.last_error.clear();
                         log(&format!(
-                            "claim plan co-sign for {note}: submitted (attempt {}); will re-check until the plan is final",
+                            "claim plan co-sign for {note}: submitted tx={} (attempt {})",
+                            if p.submitted_tx_id.is_empty() { "<unknown>" } else { &p.submitted_tx_id },
                             p.attempts
                         ));
+                        p.next_attempt = t + any_amount::cosign_backoff_secs(p.attempts);
                     }
                     Err(e) => {
-                        p.last_error = e.clone();
-                        log(&format!("claim plan co-sign for {note}: submission failed (attempt {}): {e}", p.attempts));
+                        if any_amount::is_cosign_already_done_error(&e) {
+                            log(&format!("claim plan co-sign for {note}: already recorded on Falcon ({e}); stopping"));
+                            done.push(note.clone());
+                        } else if any_amount::is_cosign_permanent_abort_error(&e) {
+                            log(&format!("claim plan co-sign for {note}: permanent refusal ({e}); stopping"));
+                            done.push(note.clone());
+                        } else {
+                            p.last_error = e.clone();
+                            p.next_attempt = t + any_amount::cosign_backoff_secs(p.attempts);
+                            log(&format!("claim plan co-sign for {note}: submission failed (attempt {}): {e}", p.attempts));
+                        }
                     }
                 }
-                p.next_attempt = t + any_amount::cosign_backoff_secs(p.attempts);
             }
         }
     }
@@ -2075,26 +2187,44 @@ fn spawn_cosign_worker(n: Arc<Node>) {
     });
 }
 
-/// Proposer side: wait until the proposed claim plan is on Falcon before
-/// asking peers to co-sign. Re-submits the proposal if it still is not visible
-/// after about 45 seconds (a proposal for a plan that already exists is refused
-/// by the ledger, so a duplicate is harmless). Fails after about 3 minutes so
-/// nothing is paid out against a plan that never landed.
-fn wait_for_proposed_claim_plan(cfg: &Config, body: &serde_json::Value, note: &str) -> Result<(), String> {
+/// Proposer side: wait until OUR proposed claim plan is visible on Falcon
+/// before asking peers to sign and paying out. If another operator's plan
+/// won on Falcon, abort immediately before peer-sign and before fronting BTC.
+fn wait_for_proposed_claim_plan(
+    cfg: &Config,
+    body: &serde_json::Value,
+    note: &str,
+) -> Result<(), String> {
     let start = std::time::Instant::now();
     let mut last_submit = std::time::Instant::now();
     let mut resubmits = 0;
     loop {
         match falcon_status(cfg) {
-            Ok(status) => match plan_view_for_body(&status, body) {
+            Ok(status) => match any_amount::claim_plan_view_for(&status, body, &cfg.falcon_account) {
                 any_amount::ClaimPlanView::NotVisible => {}
-                view => {
+                any_amount::ClaimPlanView::Visible {
+                    operator,
+                    plan_matches,
+                    ..
+                } => {
+                    if operator != cfg.falcon_account {
+                        return Err(format!(
+                            "lost claim plan race for {note} to {operator}; aborting before peer sign and payout"
+                        ));
+                    }
+                    if !plan_matches {
+                        return Err(format!(
+                            "claim plan for {note} on Falcon does not match our candidate plan; aborting"
+                        ));
+                    }
                     log(&format!(
-                        "claim plan for {note}: {:?} on Falcon after {}s",
-                        view,
+                        "claim plan for {note}: won and visible on Falcon after {}s",
                         start.elapsed().as_secs()
                     ));
                     return Ok(());
+                }
+                any_amount::ClaimPlanView::Final => {
+                    return Err(format!("claim plan for {note} is already final on Falcon; aborting"));
                 }
             },
             Err(e) => log(&format!("claim plan for {note}: cannot read Falcon status while waiting: {e}")),
@@ -2109,7 +2239,12 @@ fn wait_for_proposed_claim_plan(cfg: &Config, body: &serde_json::Value, note: &s
             resubmits += 1;
             match ctl_operator(cfg, body, 0) {
                 Ok(_) => log(&format!("claim plan for {note}: proposal re-submitted ({resubmits})")),
-                Err(e) => log(&format!("claim plan for {note}: proposal re-submit failed ({resubmits}): {e}")),
+                Err(e) => {
+                    if e.contains("a plan already exists for this note_id") {
+                        return Err(format!("lost claim plan race for {note}: {e}"));
+                    }
+                    log(&format!("claim plan for {note}: proposal re-submit failed ({resubmits}): {e}"));
+                }
             }
             last_submit = std::time::Instant::now();
         }
