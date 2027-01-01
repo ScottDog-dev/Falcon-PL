@@ -287,6 +287,142 @@ pub fn claim_plan_ledger_body(req: &AnyAmountSignRequest, cosign: bool) -> Value
 }
 
 
+
+// ---------------- claim plan visibility and co-sign retry ----------------
+//
+// Falcon's status does not publish claim plans or their co-signers, so an
+// operator infers a plan from the vault deposits it reserved:
+// - every input Reserved for this note: the plan is on the ledger;
+// - an input Spent for this note, the change output indexed, or the withdrawal
+//   no longer AwaitingPegout/PegoutPosted: the plan is completed or gone (final);
+// - otherwise the plan is not visible yet.
+// A peer's own co-signature cannot be observed directly, so a peer keeps
+// re-submitting its co-signature with backoff until the plan is final. A repeat
+// co-signature is refused by the ledger ("operator already signed this plan").
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimPlanView {
+    NotVisible,
+    Visible,
+    Final,
+}
+
+fn status_body(status: &Value) -> &Value {
+    if status["body"].is_object() {
+        &status["body"]
+    } else {
+        status
+    }
+}
+
+fn norm_status(s: &str) -> String {
+    s.chars().filter(|c| *c != '_').flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Ledger status of withdrawal note_id on the BTC4 rail (BTC before BTC4 exists).
+pub fn withdrawal_status(status: &Value, note_id: &str) -> Option<String> {
+    let b = status_body(status);
+    let rails: Vec<&Value> = b["rails"].as_array().into_iter().flatten().collect();
+    let want = if rails.iter().any(|r| r["asset"].as_str() == Some("BTC4")) { "BTC4" } else { "BTC" };
+    for r in rails {
+        if !r["asset"].as_str().unwrap_or("").eq_ignore_ascii_case(want) {
+            continue;
+        }
+        for c in r["bitvm2_claims"].as_array().into_iter().flatten() {
+            if c["note_id"].as_str() == Some(note_id) {
+                return c["status"].as_str().map(norm_status);
+            }
+        }
+    }
+    None
+}
+
+fn vault_deposits(status: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let b = status_body(status);
+    b["btc_any_amount"]["vault_deposits"]
+        .as_object()
+        .or_else(|| b["bridge"]["rails"]["BTC4"]["vault_deposits"].as_object())
+}
+
+fn deposit_state_for_note(dep: &Value, note_id: &str) -> Option<&'static str> {
+    let st = &dep["status"];
+    if st["Reserved"]["note_id"].as_str() == Some(note_id) {
+        return Some("reserved");
+    }
+    if st["Spent"]["note_id"].as_str() == Some(note_id) {
+        return Some("spent");
+    }
+    None
+}
+
+pub fn claim_plan_inputs(body: &Value) -> Vec<String> {
+    body["input_outpoints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+        .collect()
+}
+
+/// What the ledger shows about the claim plan for note_id.
+pub fn claim_plan_view(status: &Value, note_id: &str, inputs: &[String], claim_txid: &str, change_vout: u64) -> ClaimPlanView {
+    if let Some(s) = withdrawal_status(status, note_id) {
+        if s != "awaitingpegout" && s != "pegoutposted" {
+            return ClaimPlanView::Final;
+        }
+    }
+    let Some(deps) = vault_deposits(status) else {
+        return ClaimPlanView::NotVisible;
+    };
+    let get = |op: &str| deps.get(op).or_else(|| deps.iter().find(|(k, _)| k.eq_ignore_ascii_case(op)).map(|(_, v)| v));
+    if !claim_txid.is_empty() && change_vout > 0 {
+        let change = format!("{}:{}", claim_txid.to_ascii_lowercase(), change_vout);
+        if get(&change).is_some() {
+            return ClaimPlanView::Final;
+        }
+    }
+    if inputs.is_empty() {
+        return ClaimPlanView::NotVisible;
+    }
+    let states: Vec<Option<&'static str>> = inputs
+        .iter()
+        .map(|op| get(op).and_then(|d| deposit_state_for_note(d, note_id)))
+        .collect();
+    if states.iter().all(|s| *s == Some("spent")) {
+        return ClaimPlanView::Final;
+    }
+    if states.iter().all(|s| s.is_some()) {
+        return ClaimPlanView::Visible;
+    }
+    ClaimPlanView::NotVisible
+}
+
+/// Seconds before the next co-sign attempt after attempts tries: 15, 30, 60,
+/// 120, 240, then every 300 seconds.
+pub fn cosign_backoff_secs(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(8);
+    (15u64 << shift).min(300)
+}
+
+/// A peer's outstanding ledger co-signature for one claim plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCosign {
+    pub note_id: String,
+    /// operator_claim_plan body with cosign true.
+    pub body: Value,
+    pub created: u64,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub next_attempt: u64,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+/// Give up on a co-signature this long after the sign request (the withdrawal
+/// refunds after about 48 hours if it is never paid).
+pub const COSIGN_MAX_AGE_SECS: u64 = 48 * 3600;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntakeVaultDeposit {
     pub id: String,
@@ -591,4 +727,78 @@ mod tests {
         assert_eq!(ready, vec![tx_ok]);
     }
 
+
+    fn plan_status(claim_status: &str, deposits: serde_json::Value) -> serde_json::Value {
+        json!({
+            "body": {
+                "rails": [{"asset": "BTC4", "bitvm2_claims": [{"note_id": "n1", "status": claim_status}]}],
+                "btc_any_amount": {"vault_deposits": deposits}
+            }
+        })
+    }
+
+    #[test]
+    fn claim_plan_view_tracks_reserved_inputs_and_finality() {
+        let inputs = vec!["aa:0".to_string()];
+        let free = plan_status("awaiting_pegout", json!({"aa:0": {"status": "Free"}}));
+        assert_eq!(claim_plan_view(&free, "n1", &inputs, "cc", 1), ClaimPlanView::NotVisible);
+
+        let other = plan_status("AwaitingPegout", json!({"aa:0": {"status": {"Reserved": {"note_id": "other"}}}}));
+        assert_eq!(claim_plan_view(&other, "n1", &inputs, "cc", 1), ClaimPlanView::NotVisible);
+
+        let reserved = plan_status("awaiting_pegout", json!({"aa:0": {"status": {"Reserved": {"note_id": "n1"}}}}));
+        assert_eq!(claim_plan_view(&reserved, "n1", &inputs, "cc", 1), ClaimPlanView::Visible);
+
+        let spent = plan_status("awaiting_pegout", json!({"aa:0": {"status": {"Spent": {"note_id": "n1"}}}}));
+        assert_eq!(claim_plan_view(&spent, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
+
+        let change = plan_status("awaiting_pegout", json!({
+            "aa:0": {"status": {"Reserved": {"note_id": "n1"}}},
+            "cc:1": {"status": "Free"}
+        }));
+        assert_eq!(claim_plan_view(&change, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
+
+        let posted = plan_status("claim_posted", json!({"aa:0": {"status": {"Reserved": {"note_id": "n1"}}}}));
+        assert_eq!(claim_plan_view(&posted, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
+
+        let refunded = plan_status("Refunded", json!({}));
+        assert_eq!(claim_plan_view(&refunded, "n1", &inputs, "cc", 1), ClaimPlanView::Final);
+
+        assert_eq!(claim_plan_view(&reserved, "n1", &[], "cc", 1), ClaimPlanView::NotVisible);
+        assert_eq!(withdrawal_status(&reserved, "n1").as_deref(), Some("awaitingpegout"));
+        assert_eq!(withdrawal_status(&reserved, "missing"), None);
+    }
+
+    #[test]
+    fn claim_plan_view_requires_every_input_reserved() {
+        let inputs = vec!["aa:0".to_string(), "bb:1".to_string()];
+        let one = plan_status("awaiting_pegout", json!({
+            "aa:0": {"status": {"Reserved": {"note_id": "n1"}}},
+            "bb:1": {"status": "Free"}
+        }));
+        assert_eq!(claim_plan_view(&one, "n1", &inputs, "cc", 1), ClaimPlanView::NotVisible);
+        let both = plan_status("awaiting_pegout", json!({
+            "aa:0": {"status": {"Reserved": {"note_id": "n1"}}},
+            "bb:1": {"status": {"Reserved": {"note_id": "n1"}}}
+        }));
+        assert_eq!(claim_plan_view(&both, "n1", &inputs, "cc", 1), ClaimPlanView::Visible);
+    }
+
+    #[test]
+    fn cosign_backoff_grows_and_caps_at_five_minutes() {
+        let got: Vec<u64> = (1..=8).map(cosign_backoff_secs).collect();
+        assert_eq!(got, vec![15, 30, 60, 120, 240, 300, 300, 300]);
+        assert_eq!(cosign_backoff_secs(0), 15);
+        assert_eq!(cosign_backoff_secs(u32::MAX), 300);
+    }
+
+    #[test]
+    fn pending_cosign_round_trips_and_reads_inputs() {
+        let body = json!({"kind": "operator_claim_plan", "note_id": "n1", "input_outpoints": ["AA:0"], "cosign": true});
+        let p = PendingCosign { note_id: "n1".into(), body: body.clone(), created: 5, attempts: 2, next_attempt: 9, last_error: String::new() };
+        let raw = serde_json::to_string(&p).unwrap();
+        let back: PendingCosign = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(claim_plan_inputs(&body), vec!["aa:0".to_string()]);
+    }
 }
