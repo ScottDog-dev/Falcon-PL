@@ -37,6 +37,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pl_watcher_submit as pws  # noqa: E402
+
 BASE_SEPOLIA_CHAIN_ID = int(os.environ.get("FPL_BASE_CHAIN_ID", "84532"))
 # keccak256("Deposit(bytes32,address,bytes20,address,uint256,uint64)")
 DEPOSIT_TOPIC0 = "0xe7783c72791736d4d8af95660d4367bed2f98d8331a095422373e557a4318728"
@@ -56,6 +59,10 @@ STATE_FILE = Path(os.environ.get("BASE_MINT_STATE", str(ROOT / "run/base-mint-st
 POLL_SEC = int(os.environ.get("BASE_POLL_SEC", "8"))
 LOG_CHUNK = int(os.environ.get("BASE_LOG_CHUNK", "2000"))
 MIN_CONFS = int(os.environ.get("BASE_MIN_CONFS", "2"))
+# Accepted-but-never-applied submits are retried with backoff, then parked in
+# state["stuck"] for an operator instead of being marked done.
+MAX_UNCONFIRMED = int(os.environ.get("BASE_MAX_UNCONFIRMED", "12"))
+RETRY_MAX_SECS = int(os.environ.get("BASE_RETRY_MAX_SECS", "600"))
 
 GENESIS_ACCOUNTS = (
     "alice", "bob", "carol", "dave", "sally", "faucet", "treasury", "watcher-browser", "watcher-eth"
@@ -211,11 +218,12 @@ def base_mint_asset(asset: str, checkpoint_http: str) -> str:
 
 def submit_base_deposit(
     dep: dict, credit_to: str, dry_run: bool = False, checkpoint_http: str = CHECKPOINT_HTTP
-) -> tuple[bool, str]:
+) -> tuple[str, str]:
+    """Submit one BaseDeposit and confirm it landed. Returns (pws status, output)."""
     try:
         asset = base_mint_asset(dep["asset"], checkpoint_http or CHECKPOINT_HTTP)
     except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
-        return False, f"could not read bridge activation status: {e}"
+        return pws.REJECTED, f"could not read bridge activation status: {e}"
     cmd = [
         str(CTL),
         "--addr", RPC,
@@ -235,12 +243,11 @@ def submit_base_deposit(
         "--network-id", NETWORK_ID,
     ]
     if dry_run:
-        return True, "DRY_RUN: " + " ".join(cmd)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    out = (proc.stdout + "\n" + proc.stderr).strip()
-    if proc.returncode == 0 or "already resolved" in out.lower():
-        return True, out
-    return False, out
+        return "dry-run", "DRY_RUN: " + " ".join(cmd)
+    # The mempool answer alone is not enough: another watcher-eth daemon can
+    # replace this tx at the same sequence before it seals (31 Dec 2026: three
+    # Base deposits marked done but never minted). Serialize and confirm.
+    return pws.submit_confirmed(cmd, ctl=CTL, rpc=RPC, account=WATCHER, root=ROOT)
 
 
 def load_state() -> dict:
@@ -251,6 +258,7 @@ def load_state() -> dict:
                 st.setdefault("last_block", 0)
                 st.setdefault("done", {})
                 st.setdefault("pending", {})
+                st.setdefault("stuck", {})
                 return st
         except Exception:
             pass
@@ -296,20 +304,32 @@ def process_deposit(
             return True
         return False
 
-    ok, msg = submit_base_deposit(dep, credit_to, dry_run=dry_run, checkpoint_http=checkpoint_http)
+    if int(dep.get("next_try", 0)) > now:
+        return False
+    status, msg = submit_base_deposit(dep, credit_to, dry_run=dry_run, checkpoint_http=checkpoint_http)
+    ok = status in (pws.APPLIED, pws.RESOLVED)
     print(
-        f"[base-mint] id={dep_id[:12]} asset={dep['asset']} amt={dep['amount']} "
-        f"to={credit_to or 'REFUND'} ok={ok} {msg}",
+        f"[base-mint] {time.strftime('%Y-%m-%d %H:%M:%S')} id={dep_id[:12]} asset={dep['asset']} "
+        f"amt={dep['amount']} to={credit_to or 'REFUND'} status={status} {msg}",
         flush=True,
     )
-    if ok and not dry_run:
-        st["done"][dep_id] = {"asset": dep["asset"], "amount": dep["amount"], "credit_to": credit_to}
+    if dry_run:
+        return False
+    if ok:
+        st["done"][dep_id] = {
+            "asset": dep["asset"], "amount": dep["amount"], "credit_to": credit_to, "status": status,
+        }
         st["pending"].pop(dep_id, None)
         return True
-    if not ok and not dry_run and dep_id not in st["pending"]:
-        st["pending"][dep_id] = dep
+    tries = int(dep.get("tries", 0)) + 1
+    dep = dict(dep, tries=tries, next_try=now + min(RETRY_MAX_SECS, 15 * (2 ** min(tries, 10))))
+    if status == pws.UNCONFIRMED and tries >= MAX_UNCONFIRMED:
+        st.setdefault("stuck", {})[dep_id] = dict(dep, last_output=msg[-400:])
+        st["pending"].pop(dep_id, None)
+        print(f"[base-mint] id={dep_id[:12]} NEEDS OPERATOR: accepted {tries}x but never applied", flush=True)
         return True
-    return False
+    st["pending"][dep_id] = dep
+    return True
 
 
 def main() -> int:
@@ -342,6 +362,7 @@ def main() -> int:
         names = load_name_map(extra)
         now = int(time.time())
         matched = 0
+        failed = 0
         for lg in rc.get("logs") or []:
             if (lg.get("address") or "").lower() != vault:
                 continue
@@ -353,12 +374,14 @@ def main() -> int:
             if not credit_to and now <= dep["timestamp"] + DEPOSIT_EXPIRY_SECS:
                 print(f"Deposit {dep['deposit_id']}: dest20 {dep['dest20']} unknown and not expired", file=sys.stderr)
                 continue
-            ok, msg = submit_base_deposit(dep, credit_to, dry_run=args.dry_run)
-            print(f"deposit={dep['deposit_id']} ok={ok} {msg}")
+            status, msg = submit_base_deposit(dep, credit_to, dry_run=args.dry_run)
+            print(f"deposit={dep['deposit_id']} status={status} {msg}")
+            if status not in (pws.APPLIED, pws.RESOLVED, "dry-run"):
+                failed += 1
         if matched == 0:
             print("No FalconBaseVault Deposit logs found in receipt", file=sys.stderr)
             return 1
-        return 0
+        return 1 if failed else 0
 
     st = load_state()
     if args.from_block > 0 and st.get("last_block", 0) < args.from_block:

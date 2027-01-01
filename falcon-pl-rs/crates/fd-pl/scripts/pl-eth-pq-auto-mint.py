@@ -24,6 +24,9 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pl_watcher_submit as pws  # noqa: E402
+
 ETH_SEPOLIA_CHAIN_ID = 11155111
 DEPOSIT_TOPIC0 = "0xe7783c72791736d4d8af95660d4367bed2f98d8331a095422373e557a4318728"
 DEPOSIT_EXPIRY_SECS = 3 * 86_400
@@ -41,6 +44,8 @@ STATE_FILE = Path(os.environ.get("ETH_PQ_MINT_STATE", str(ROOT / "run/eth-pq-min
 POLL_SEC = int(os.environ.get("ETH_POLL_SEC", "15"))
 LOG_CHUNK = int(os.environ.get("ETH_LOG_CHUNK", "2000"))
 MIN_CONFS = int(os.environ.get("ETH_MIN_CONFS", "2"))
+MAX_UNCONFIRMED = int(os.environ.get("ETH_MAX_UNCONFIRMED", "12"))
+RETRY_MAX_SECS = int(os.environ.get("ETH_RETRY_MAX_SECS", "600"))
 
 GENESIS_ACCOUNTS = (
     "alice", "bob", "carol", "dave", "sally", "faucet", "treasury", "watcher-browser", "watcher-eth"
@@ -131,7 +136,7 @@ def parse_deposit_log(entry: dict, usdc_addr: str) -> dict | None:
     }
 
 
-def submit_eth_pq_deposit(dep: dict, credit_to: str) -> tuple[bool, str]:
+def submit_eth_pq_deposit(dep: dict, credit_to: str) -> tuple[str, str]:
     cmd = [
         str(CTL), "--addr", RPC, "submit-eth-pq-deposit",
         "--account", WATCHER,
@@ -148,13 +153,12 @@ def submit_eth_pq_deposit(dep: dict, credit_to: str) -> tuple[bool, str]:
         "--keys-dir", KEYS,
         "--network-id", NETWORK_ID,
     ]
-    p = subprocess.run(cmd, text=True, capture_output=True)
-    out = (p.stdout + p.stderr).strip()
-    if p.returncode == 0 and ('"accepted": true' in out or '"ok": true' in out or "already resolved" in out.lower()):
-        return True, out
-    if "already resolved" in out.lower():
-        return True, out
-    return False, out[-400:]
+    # Serialize with the Base watcher (same watcher-eth account) and only
+    # count the deposit done once it is applied on chain. The old check looked
+    # for '"accepted": true', which the current ctl never prints
+    # ({"type": "ok", "msg": "accepted"}), so already-minted deposits were
+    # resubmitted every poll and kept evicting Base deposits at the same sequence.
+    return pws.submit_confirmed(cmd, ctl=CTL, rpc=RPC, account=WATCHER, root=ROOT)
 
 
 def main() -> int:
@@ -200,13 +204,23 @@ def main() -> int:
                 expired = now_s > dep["timestamp"] + DEPOSIT_EXPIRY_SECS
                 if not credit_to and not expired:
                     continue
-                ok, msg = submit_eth_pq_deposit(dep, "" if expired else credit_to)
-                if ok:
-                    state["done"][did] = {"asset": dep["asset"], "amount": dep["amount"], "credit_to": "" if expired else credit_to}
+                if int(dep.get("next_try", 0)) > now_s:
+                    continue
+                status, msg = submit_eth_pq_deposit(dep, "" if expired else credit_to)
+                if status in (pws.APPLIED, pws.RESOLVED):
+                    state["done"][did] = {"asset": dep["asset"], "amount": dep["amount"], "credit_to": "" if expired else credit_to, "status": status}
                     state["pending"].pop(did, None)
-                    log(f"resolved deposit {did[:12]} credit_to={credit_to or 'REFUND'}")
+                    log(f"resolved deposit {did[:12]} credit_to={credit_to or 'REFUND'} status={status}")
                 else:
-                    log(f"deferring deposit {did[:12]}: {msg}")
+                    tries = int(dep.get("tries", 0)) + 1
+                    dep["tries"] = tries
+                    dep["next_try"] = now_s + min(RETRY_MAX_SECS, 15 * (2 ** min(tries, 10)))
+                    if status == pws.UNCONFIRMED and tries >= MAX_UNCONFIRMED:
+                        state.setdefault("stuck", {})[did] = dict(dep, last_output=msg[-400:])
+                        state["pending"].pop(did, None)
+                        log(f"deposit {did[:12]} NEEDS OPERATOR: accepted {tries}x but never applied")
+                    else:
+                        log(f"deferring deposit {did[:12]} ({status}, try {tries}): {msg[-300:]}")
 
             STATE_FILE.write_text(json.dumps(state, indent=2))
         except Exception as e:
