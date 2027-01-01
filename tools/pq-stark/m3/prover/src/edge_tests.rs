@@ -65,22 +65,48 @@ pub fn run_edge_tests(base_sigs: &[Sig], raw_v: &[(Vec<u8>, Vec<u8>)]) -> usize 
     {
         // Boundary: 61,444 accepted as 12,288; 61,445 rejected; 65,535 rejected.
         let mut raw = vec![61445u16, 65535u16, 61444u16];
-        raw.extend(std::iter::repeat(1u16).take(600));
+        raw.extend(std::iter::repeat(1u16).take(800));
         let (c_got, draws) = h2p_from_raw(&raw);
-        let ok_b = c_got.len() == NN && c_got[0] == 12288 && c_got[1] == 1 && draws == 514;
+        let mut it = raw.iter();
+        let (c_native, _) = falcon::hash_to_point_from(|| *it.next().expect("sample stream exhausted"));
+        let ok_b = c_got.len() == NN && c_got[0] == 12288 && c_got[1] == 1 && draws == 514
+            && c_native.as_slice() == c_got.as_slice();
         report("h2p_boundary_61445_reject_61444_accept", ok_b,
             &format!("c[0]={} c[1]={} draws={}", c_got[0], c_got[1], draws));
 
-        // Draw cap completeness edge case: falcon::H2P_SAMPLES = 717 (512 + 205).
-        // Stream with 206 rejections (>= 61445) in first 717 draws cannot finish in 717 draws,
-        // whereas unbounded squeeze (like on-chain StarkW2Hdr) finishes at draw 718.
+        // More rejections than the former 717-draw limit allowed: native must keep squeezing.
         let mut raw_cap = vec![61445u16; 206];
-        raw_cap.extend(std::iter::repeat(7u16).take(600));
-        let (c_717, _) = h2p_from_raw(&raw_cap[..falcon::H2P_SAMPLES]);
-        let (c_unb, draws_unb) = h2p_from_raw(&raw_cap);
-        report("h2p_draw_cap_717_completeness_gap_documented",
-            c_717.len() == 511 && c_unb.len() == 512 && draws_unb == 718,
-            &format!("717_draws_got={} unbounded_got={} at_draw={}", c_717.len(), c_unb.len(), draws_unb));
+        raw_cap.extend((0..600).map(|i| (12289 * (i % 5) + (3 * i + 7) % 12289) as u16));
+        // Interleave further rejections beyond the old limit as well.
+        let mut raw_long = raw_cap[..206].to_vec();
+        for i in 0..1200 {
+            raw_long.push(if i % 3 == 0 { 65535 } else { raw_cap[206 + i % 600] });
+        }
+        let mut draws = 0usize;
+        let mut it = raw_cap.iter();
+        let (c_native, samples) = falcon::hash_to_point_from(|| { draws += 1; *it.next().expect("sample stream exhausted") });
+        let (c_ref, _) = h2p_from_raw(&raw_cap);
+        let mut it_long = raw_long.iter();
+        let (c_long, _) = falcon::hash_to_point_from(|| *it_long.next().expect("sample stream exhausted"));
+        let (c_long_ref, _) = h2p_from_raw(&raw_long);
+
+        // Real SHAKE256 stream: compare with an independent reference that doubles the squeezed length.
+        let nonce = [7u8; 40];
+        let msg = b"fpl-falcon-qc-v2 h2p reference";
+        let (c_real, _) = falcon::hash_to_point_ct(&nonce, msg);
+        let input = [nonce.as_slice(), msg.as_slice()].concat();
+        let bytes = falcon::shake256(&input, 2 * 1434);
+        let real_raw: Vec<u16> = bytes.chunks(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+        let (c_real_ref, _) = h2p_from_raw(&real_raw);
+
+        let ok = c_ref.len() == 512 && c_native.as_slice() == c_ref.as_slice() && draws == 718
+            && samples[..206].iter().all(|&x| x == falcon::REJECT)
+            && c_long_ref.len() == 512 && c_long.as_slice() == c_long_ref.as_slice()
+            && c_real_ref.len() == 512 && c_real.as_slice() == c_real_ref.as_slice();
+        report("h2p_206_rejections_native_squeezes_to_512", ok,
+            &format!("native={} draws={} matches_reference={} interleaved_matches={} shake256_matches={}",
+                c_native.len(), draws, c_native.as_slice() == c_ref.as_slice(),
+                c_long.as_slice() == c_long_ref.as_slice(), c_real.as_slice() == c_real_ref.as_slice()));
     }
 
     // ------------------------------------------------------------------

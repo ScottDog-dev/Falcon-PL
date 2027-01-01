@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 // Copied from fd-pl-snark/src/falcon/native.rs (verify path only, no arkworks)
 // Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
+// SPDX-License-Identifier: LicenseRef-All-Rights-Reserved
 //! Native Falcon-512 verify matching PQClean (pqcrypto-falcon 0.3).
 //!
 //! Witness extraction only: decompress pk/sig, SHAKE256 HashToPoint-CT,
@@ -17,7 +18,7 @@ pub const PK_LEN: usize = 897;
 pub const SIG_MAX_LEN: usize = 666;
 pub const L2BOUND: u64 = 34_034_726;
 pub const H2P_OVER: usize = 205;
-pub const H2P_SAMPLES: usize = N + H2P_OVER; // 717
+pub const H2P_SAMPLES: usize = N + H2P_OVER; // 717; initial/returned sample count, not a draw limit
 pub const H2P_BYTES: usize = H2P_SAMPLES * 2; // 1434
 pub const PK_HEADER: u8 = 0x00 + LOGN as u8; // 0x09
 pub const SIG_HEADER: u8 = 0x30 + LOGN as u8; // 0x39
@@ -94,38 +95,46 @@ pub fn shake256(input: &[u8], out_len: usize) -> Vec<u8> {
     out
 }
 
-/// PQClean `hash_to_point_ct` for logn=9. Returns (c[512], raw 717 samples).
+/// Falcon-512 hash-to-point. Like on-chain StarkW2Hdr, keep squeezing SHAKE256 until
+/// 512 coefficients are accepted (no draw cap). Returns (c[512], first 717 samples).
+/// The STARK AIR takes c as a public input, so its trace layout does not depend on the draw count.
 pub fn hash_to_point_ct(nonce: &[u8], message: &[u8]) -> ([u16; N], [u16; H2P_SAMPLES]) {
     let mut input = Vec::with_capacity(nonce.len() + message.len());
     input.extend_from_slice(nonce);
     input.extend_from_slice(message);
-    let stream = shake256(&input, H2P_BYTES);
+    let mut h = Shake256::default();
+    h.update(&input);
+    let mut r = h.finalize_xof();
+    hash_to_point_from(|| {
+        let mut b = [0u8; 2];
+        r.read(&mut b);
+        u16::from_be_bytes(b)
+    })
+}
+
+pub fn hash_to_point_from(mut next: impl FnMut() -> u16) -> ([u16; N], [u16; H2P_SAMPLES]) {
+    let mut out = [0u16; N];
     let mut samples = [0u16; H2P_SAMPLES];
-    for u in 0..H2P_SAMPLES {
-        let w = u32::from(stream[2 * u]) << 8 | u32::from(stream[2 * u + 1]);
-        samples[u] = if w >= FIVE_Q {
+    let mut k = 0usize;
+    let mut u = 0usize;
+    // Keep returning the first 717 samples for compatibility, and continue beyond them if needed.
+    while k < N || u < H2P_SAMPLES {
+        let w = u32::from(next());
+        let sv = if w >= FIVE_Q {
             REJECT
         } else {
             (w % Q) as u16
         };
-    }
-    let first_valid = first_valid_512(&samples);
-    (first_valid, samples)
-}
-
-fn first_valid_512(samples: &[u16; H2P_SAMPLES]) -> [u16; N] {
-    let mut out = [0u16; N];
-    let mut k = 0usize;
-    for &sv in samples {
-        if sv != REJECT {
-            if k < N {
-                out[k] = sv;
-            }
+        if u < H2P_SAMPLES {
+            samples[u] = sv;
+        }
+        if sv != REJECT && k < N {
+            out[k] = sv;
             k += 1;
         }
+        u += 1;
     }
-    assert!(k >= N, "HashToPoint undersampled (should be ~2^-256)");
-    out
+    (out, samples)
 }
 
 /// PQClean logarithmic compact. Kept to prove it equals first-valid.
