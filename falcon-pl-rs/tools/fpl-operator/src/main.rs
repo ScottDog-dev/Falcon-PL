@@ -101,7 +101,7 @@ struct Config {
     proof_dir: String,
     disprove_vk_sha256: String,
     withdraw_vk_sha256: String,
-    /// Optional bridge intake base URL (FPL_OP_INTAKE_URL) for post-activation vault deposit auto-bind.
+    /// Optional HTTP(S) bridge intake base URL (FPL_OP_INTAKE_URL), optionally with a path prefix, for post-activation vault deposit auto-bind.
     intake_url: String,
 }
 
@@ -363,6 +363,93 @@ fn ctl_operator(cfg: &Config, body: &serde_json::Value, amount: u64) -> Result<S
     run_cmd(&cfg.falcon_ctl, &args, &[])
 }
 
+// Validate the optional intake base URL without putting it in error messages,
+// since a misconfigured URL may contain credentials.
+fn split_intake_url(base: &str) -> Result<(bool, &str, &str), String> {
+    let base = base.trim();
+    let (secure, rest) = if let Some(r) = base.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = base.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("invalid FPL_OP_INTAKE_URL: expected an http:// or https:// base URL".into());
+    };
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\')) {
+        return Err("invalid FPL_OP_INTAKE_URL: whitespace, control characters, queries and fragments are not supported".into());
+    }
+    let (host, prefix) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    if host.is_empty() || host.contains('@') {
+        return Err("invalid FPL_OP_INTAKE_URL: a host is required and embedded credentials are not supported".into());
+    }
+    let port = if host.starts_with('[') {
+        let end = host.find(']').ok_or("invalid FPL_OP_INTAKE_URL: invalid IPv6 host")?;
+        host[1..end].parse::<std::net::Ipv6Addr>().map_err(|_| "invalid FPL_OP_INTAKE_URL: invalid IPv6 host")?;
+        let tail = &host[end + 1..];
+        if tail.is_empty() { None } else {
+            Some(tail.strip_prefix(':').ok_or("invalid FPL_OP_INTAKE_URL: invalid host")?)
+        }
+    } else {
+        match host.split_once(':') {
+            Some((h, p)) => {
+                if h.is_empty() { return Err("invalid FPL_OP_INTAKE_URL: a host is required".into()); }
+                Some(p)
+            }
+            None => None,
+        }
+    };
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || !p.parse::<u16>().map(|n| n > 0).unwrap_or(false) {
+            return Err("invalid FPL_OP_INTAKE_URL: invalid port".into());
+        }
+    }
+    Ok((secure, host, prefix))
+}
+
+fn validate_intake_url(base: &str) -> Result<(), String> {
+    if base.trim().is_empty() {
+        return Ok(());
+    }
+    split_intake_url(base).map(|_| ())
+}
+
+fn fetch_vault_deposits(base: &str) -> Result<Vec<any_amount::IntakeVaultDeposit>, String> {
+    let (secure, host, prefix) = split_intake_url(base).map_err(|e| format!("failed to fetch vault deposits: {e}"))?;
+    let raw = if secure {
+        let url = format!("{}/v1/vault-deposits", base.trim().trim_end_matches('/'));
+        // curl is already used for HTTPS Bitcoin lookups. Keep certificate verification
+        // enabled and do not follow redirects. -q must be first to ignore .curlrc.
+        let args: Vec<String> = [
+            "-q", "--silent", "--show-error", "--fail", "--proto", "=https",
+            "--connect-timeout", "10", "--max-time", "20", "--globoff",
+            "--write-out", "\n%{http_code}", "--url", &url,
+        ].iter().map(|s| s.to_string()).collect();
+        let out = run_cmd("curl", &args, &[])
+            .map_err(|e| format!("failed to fetch vault deposits over HTTPS: {e}"))?;
+        let (body, code) = out.rsplit_once('\n')
+            .ok_or("failed to fetch vault deposits over HTTPS: missing status")?;
+        if !code.parse::<u16>().map(|c| (200..300).contains(&c)).unwrap_or(false) {
+            return Err(format!("failed to fetch vault deposits over HTTPS: HTTP {code}"));
+        }
+        body.to_string()
+    } else {
+        let has_port = if host.starts_with('[') {
+            host.rsplit_once(']').map(|(_, tail)| tail.starts_with(':')).unwrap_or(false)
+        } else {
+            host.contains(':')
+        };
+        let address = if has_port { format!("http://{host}") } else { format!("http://{host}:80") };
+        http("GET", &address, &format!("{prefix}/v1/vault-deposits"), None)
+            .map_err(|e| format!("failed to fetch vault deposits over HTTP: {e}"))?
+    };
+    serde_json::from_str(&raw).map_err(|e| {
+        // Do not log serde's message verbatim: it can contain values from the feed.
+        format!("invalid vault deposits response at line {}, column {} ({:?})", e.line(), e.column(), e.classify())
+    })
+}
+
 /// BRIDGE: ledger duties once the node reports the bridge height active.
 fn ledger_duties(n: &Node, st: &mut State, status: &serde_json::Value, cap: u64) {
     let cfg = &n.cfg;
@@ -522,13 +609,12 @@ fn vault_deposit_bind_duty(n: &Node, st: &mut State, status: &serde_json::Value)
     if active_keys.is_empty() {
         return;
     }
-    let raw = match http("GET", cfg.intake_url.trim_end_matches('/'), "/v1/vault-deposits", None) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let items: Vec<any_amount::IntakeVaultDeposit> = match serde_json::from_str(&raw) {
+    let items = match fetch_vault_deposits(&cfg.intake_url) {
         Ok(v) => v,
-        Err(_) => return,
+        Err(e) => {
+            log(&format!("vault-bind: {e}; will retry on the next poll"));
+            return;
+        }
     };
     let salts_path = cfg.graphs().join("vault-salts.json");
     let mut salts: BTreeMap<String, String> = std::fs::read_to_string(&salts_path)
@@ -562,13 +648,19 @@ fn vault_deposit_bind_duty(n: &Node, st: &mut State, status: &serde_json::Value)
         let body = any_amount::vault_deposit_bind_ledger_body(item);
         match ctl_operator(cfg, &body, 0) {
             Ok(_) => log(&format!("vault-bind: submitted operator_vault_deposit_bind for {}", item.deposit_txid)),
-            Err(e) => st.ledger_last_error = format!("vault-bind {}: {}", item.deposit_txid, e.chars().take(160).collect::<String>()),
+            Err(e) => {
+                let msg = format!("vault-bind {}: {}", item.deposit_txid, e.chars().take(160).collect::<String>());
+                log(&msg);
+                st.ledger_last_error = msg;
+            }
         }
     }
     if salts_dirty {
         let _ = std::fs::create_dir_all(cfg.graphs());
         if let Ok(json_str) = serde_json::to_string_pretty(&salts) {
-            let _ = std::fs::write(&salts_path, json_str);
+            if let Err(e) = std::fs::write(&salts_path, json_str) {
+                log(&format!("vault-bind: failed to save {}: {e}", salts_path.display()));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2104,8 +2196,18 @@ fn main() {
 }
 
 fn run(home: PathBuf) {
-    ensure_dirs(&home);
     let cfg = Config::load(&home);
+    if let Err(e) = validate_intake_url(&cfg.intake_url) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    if cfg.intake_url.trim().starts_with("https://") {
+        if let Err(e) = Command::new("curl").arg("--disable").arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
+            eprintln!("FPL_OP_INTAKE_URL uses https://, which requires curl to be installed and executable: {e}");
+            std::process::exit(2);
+        }
+    }
+    ensure_dirs(&home);
     if cfg.network == "mainnet" && cfg.live() {
         eprintln!("mainnet live mode is disabled until the bridge activates");
         std::process::exit(2);
@@ -2389,5 +2491,107 @@ mod pq_attestation_tests {
             assert!(cfg.attest_ready_for(&st(400)).is_err());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod vault_intake_fetch_tests {
+    use super::*;
+
+    fn serve(status: &'static str, body: &'static str, expected_path: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+            }
+            write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            assert_eq!(first, format!("GET {expected_path} HTTP/1.1\r\n"));
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn fetches_with_and_without_base_path() {
+        for suffix in ["", "/", "/tn4-intake", "/tn4-intake/"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}{suffix}", listener.local_addr().unwrap());
+            let expected = if suffix.contains("tn4-intake") { "/tn4-intake/v1/vault-deposits" } else { "/v1/vault-deposits" };
+            let h = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").unwrap();
+                first
+            });
+            assert!(fetch_vault_deposits(&base).unwrap().is_empty());
+            assert_eq!(h.join().unwrap(), format!("GET {expected} HTTP/1.1\r\n"));
+        }
+    }
+
+    #[test]
+    fn reports_http_and_invalid_json_errors() {
+        let (base, h) = serve("503 Service Unavailable", "", "/tn4-intake/v1/vault-deposits");
+        let e = fetch_vault_deposits(&format!("{base}/tn4-intake")).err().unwrap();
+        h.join().unwrap();
+        assert!(e.contains("failed to fetch vault deposits") && e.contains("503"), "{e}");
+
+        let (base, h) = serve("200 OK", "[{\"id\":\"private-value\"}]", "/v1/vault-deposits");
+        let e = fetch_vault_deposits(&base).err().unwrap();
+        h.join().unwrap();
+        assert!(e.contains("invalid vault deposits response"), "{e}");
+        assert!(!e.contains("private-value"));
+
+        let (base, h) = serve("200 OK", "\"private-value\"", "/v1/vault-deposits");
+        let e = fetch_vault_deposits(&base).err().unwrap();
+        h.join().unwrap();
+        assert!(e.contains("invalid vault deposits response") && !e.contains("private-value"), "{e}");
+    }
+
+    #[test]
+    fn validates_optional_http_and_https_urls() {
+        for ok in ["", "  ", "http://127.0.0.1:8790", "http://100.95.77.59:8790/tn4-intake/", "https://falcon-fpl.com/api/bridge/tn4", "http://[::1]:8790"] {
+            assert!(validate_intake_url(ok).is_ok(), "{ok}");
+        }
+        for bad in ["ftp://example.com", "https://", "http://:80", "http://example.com:bad", "http://user:secret@example.com", "http://example.com?x=1", "http://example.com/\r\nX: y"] {
+            let e = validate_intake_url(bad).unwrap_err();
+            assert!(e.contains("FPL_OP_INTAKE_URL"));
+            assert!(!e.contains("secret"));
+        }
+        assert_eq!(split_intake_url("https://falcon-fpl.com/api/bridge/tn4/").unwrap(), (true, "falcon-fpl.com", "/api/bridge/tn4"));
+    }
+
+    #[test]
+    fn https_failure_is_reported_without_falling_back_to_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("https://{}/api/bridge/tn4", listener.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut first = [0u8; 1];
+            let _ = s.read(&mut first);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]");
+            first[0]
+        });
+        let e = fetch_vault_deposits(&base).err().unwrap();
+        assert_eq!(h.join().unwrap(), 0x16, "expected a TLS handshake");
+        assert!(e.contains("failed to fetch vault deposits over HTTPS"), "{e}");
+    }
+
+    #[test]
+    #[ignore = "requires public testnet access"]
+    fn live_https_vault_deposits() {
+        let items = fetch_vault_deposits("https://falcon-fpl.com/api/bridge/tn4").unwrap();
+        assert!(items.iter().any(|i| i.deposit_txid == "9c4936691a72d263ab85e0be4ce90b2cf9c798a1c353700ea9caacfa90c338ce"));
     }
 }
