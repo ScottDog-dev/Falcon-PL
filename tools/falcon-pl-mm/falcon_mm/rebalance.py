@@ -31,6 +31,40 @@ class AmmSwap:
     reason: str
 
 
+def plan_wallet_transfers_ex(
+    bals: dict[str, WalletBal],
+    gaps: list[Gap],
+    *,
+    treasuries: list[str] | tuple[str, ...] = (),
+    floors: dict[str, int] | None = None,
+    low_pct: int = 100,
+    keep_pct: int = 100,
+    fee_buffer_fpl: int = 2,
+    max_run: dict[str, int] | None = None,
+    donors: list[str] | None = None,
+    busy: tuple[str, ...] | set[str] = (),
+) -> tuple[list[Transfer], dict[str, int], dict[str, int]]:
+    """Wallet-to-wallet top-ups: (transfers, unmet, capped). Delegates to topup.plan_topups.
+
+    A wallet below low_pct of target is filled to target from donor wallets above keep_pct of target,
+    then from treasury wallets above their per-asset floor. Defaults (100/100, no treasury) are the
+    original behaviour: donors give down to exactly their target.
+    """
+    from topup import plan_topups
+
+    targets: dict[str, int] = {}
+    for g in gaps:
+        targets.setdefault(g.asset, g.target)
+    wallets = sorted({g.wallet for g in gaps})
+    have = {w: {**b.assets, "FPL": b.fpl} for w, b in bals.items()}
+    plans, unmet, capped = plan_topups(
+        have, wallets, wallets if donors is None else list(donors), targets,
+        treasuries=list(treasuries), floors=floors, low_pct=low_pct, keep_pct=keep_pct,
+        fee_reserve_fpl=fee_buffer_fpl, max_run=max_run, busy=busy,
+    )
+    return [Transfer(src=s, dest=d, asset=a, amount=n, reason=f"wallet rebalance {why}") for s, d, a, n, why in plans], unmet, capped
+
+
 def plan_wallet_transfers(
     bals: dict[str, WalletBal],
     gaps: list[Gap],
@@ -39,8 +73,18 @@ def plan_wallet_transfers(
 ) -> list[Transfer]:
     """Move surplus from our wallets to ones below target, never going below the donor's target.
 
-    FPL transfers leave fee_buffer_fpl on the donor. No treasury or external wallets.
+    FPL transfers leave fee_buffer_fpl on the donor. No treasury (see plan_wallet_transfers_ex).
     """
+    return plan_wallet_transfers_ex(bals, gaps, fee_buffer_fpl=fee_buffer_fpl)[0]
+
+
+def _plan_wallet_transfers_legacy(
+    bals: dict[str, WalletBal],
+    gaps: list[Gap],
+    *,
+    fee_buffer_fpl: int = 2,
+) -> list[Transfer]:
+    """Original planner, kept for reference and equivalence tests."""
     plans: list[Transfer] = []
     remaining = {g.wallet: dict() for g in gaps}
     # working copy of balances

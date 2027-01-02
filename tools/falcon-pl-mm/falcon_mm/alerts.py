@@ -67,6 +67,9 @@ class AlertGate:
     def __init__(self, min_interval_s: int = 900):
         self.min_interval_s = min_interval_s
         self._last: dict[str, float] = {}
+        self._day: dict[str, str] = {}
+        self._cond: dict[str, dict] = {}
+        self.last_recovered_after_s = 0.0
 
     def allow(self, key: str, now: float | None = None) -> bool:
         t = time.time() if now is None else now
@@ -76,12 +79,49 @@ class AlertGate:
         self._last[key] = t
         return True
 
+    def allow_daily(self, key: str, day: str) -> bool:
+        """True only the first time for this key on this day (day is a London date string)."""
+        if self._day.get(key) == day:
+            return False
+        self._day[key] = day
+        return True
+
+    def observe(self, key: str, bad: bool, now: float | None = None, *, confirm: int = 1, repeat_s: float = 6 * 3600) -> str | None:
+        """Condition alerting with dedupe. Returns "fire", "remind", "recover" or None.
+
+        A condition must be bad for `confirm` consecutive observations before it fires. While it
+        stays bad it is silent, apart from one reminder every `repeat_s`. When it clears after having
+        fired, "recover" is returned once. State persists, so a restart does not re-fire.
+        """
+        t = time.time() if now is None else now
+        c = self._cond.setdefault(key, {"bad": 0, "active": False, "since": 0.0, "last": 0.0})
+        if bad:
+            c["bad"] = int(c.get("bad", 0)) + 1
+            if not c.get("active"):
+                if c["bad"] >= max(1, int(confirm)):
+                    c.update(active=True, since=t, last=t)
+                    return "fire"
+                return None
+            if repeat_s > 0 and t - float(c.get("last", 0)) >= repeat_s:
+                c["last"] = t
+                return "remind"
+            return None
+        was = bool(c.get("active"))
+        since = float(c.get("since", 0))
+        c.update(bad=0, active=False)
+        self.last_recovered_after_s = (t - since) if was else 0.0
+        return "recover" if was else None
+
     def to_dict(self) -> dict:
-        return {"last": self._last}
+        return {"last": self._last, "day": self._day, "cond": self._cond}
 
     @classmethod
     def from_dict(cls, raw: dict | None, min_interval_s: int = 900) -> "AlertGate":
         g = cls(min_interval_s)
         if raw and isinstance(raw.get("last"), dict):
             g._last = {str(k): float(v) for k, v in raw["last"].items()}
+        if raw and isinstance(raw.get("day"), dict):
+            g._day = {str(k): str(v) for k, v in raw["day"].items()}
+        if raw and isinstance(raw.get("cond"), dict):
+            g._cond = {str(k): dict(v) for k, v in raw["cond"].items() if isinstance(v, dict)}
         return g

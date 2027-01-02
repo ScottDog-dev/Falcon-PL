@@ -16,6 +16,9 @@
   "amm_max_pool_frac": "0.02",
   "tick_s": 20,
   "alert_min_interval_s": 900,
+  "book_alert_confirm_ticks": 4,
+  "inv_alert_confirm_ticks": 2,
+  "alert_repeat_s": 21600,
   "treasury_wallets": ["mmtreasury01"],
   "pairs": {
     "ETH-FPL": {
@@ -84,5 +87,14 @@
       "quote_min_fpl": "500",
       "quote_max_fpl": "1000"
     }
+  },
+  "topup": {
+    "low_pct": 80,
+    "keep_pct": 125,
+    "fee_reserve_fpl": 50,
+    "commit_wait_s": 60,
+    "low_runway_days": 3,
+    "treasury_floors": {"ETH": 500000000000000000, "FPL": 500},
+    "max_run": {"ETH": 500000000000000000, "FPL": 20000}
   }
 }
