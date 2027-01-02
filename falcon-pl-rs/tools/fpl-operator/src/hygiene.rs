@@ -16,35 +16,68 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// True if `address` has not been used yet by any bridge/operator role.
-pub fn address_unused(home: &Path, address: &str) -> Result<bool, String> {
-    let reg = SingleUseAddressRegistry::load_or_new(&registry_path(home))?;
-    Ok(!reg.is_used(address))
-}
-
-/// Pick the operator fronting/payout address for one payout.
+/// Validate the fixed funding address required by the legacy BitVM2 PEG_OUT.
 ///
-/// Uses `configured` while it is unused. Once it has been used, asks `fresh` for a new
-/// wallet address (never reused by the wallet) and checks that one too. Fails closed if
-/// no unused address is available, so a bridge-generated payout address is never reused.
-pub fn fresh_operator_address<F>(home: &Path, configured: &str, fresh: F) -> Result<String, String>
-where
-    F: FnOnce() -> Result<String, String>,
-{
-    if configured.trim().is_empty() {
+/// The coordinator signs PEG_OUT only for P2WSH(<operator public key> OP_CHECKSIG).
+/// Substituting an ordinary fresh wallet address creates an output that this
+/// coordinator cannot spend. Each legacy withdrawal still creates its own UTXO.
+pub fn legacy_fronting_address(
+    home: &Path,
+    configured: &str,
+    operator_pubkey: &str,
+    network: &str,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let configured = configured.trim();
+    if configured.is_empty() {
         return Err("custody hygiene: empty configured payout address".into());
     }
-    if address_unused(home, configured)? {
-        return Ok(configured.trim().to_string());
+    let hrp = match network {
+        "regtest" => "bcrt",
+        "testnet4" | "testnet" | "testnet3" | "signet" => "tb",
+        _ => return Err(format!("legacy fronting: unsupported network {network}")),
+    };
+    let (actual_hrp, version, program) = bech32::segwit::decode(configured)
+        .map_err(|e| format!("legacy fronting: payout address must be the operator P2WSH address: {e}"))?;
+    if actual_hrp.as_str() != hrp || version.to_u8() != 0 || program.len() != 32 {
+        return Err("legacy fronting: payout address must be the operator P2WSH address on this network".into());
     }
-    let new_addr = fresh()?.trim().to_string();
-    if new_addr.is_empty() {
-        return Err("custody hygiene: wallet returned an empty fresh address".into());
+    let pk = hex::decode(operator_pubkey.trim())
+        .map_err(|_| "legacy fronting: invalid FPL_OP_BTC_PUBKEY".to_string())?;
+    if pk.len() != 33 || (pk[0] != 2 && pk[0] != 3) {
+        return Err("legacy fronting: FPL_OP_BTC_PUBKEY must be the compressed operator public key".into());
     }
-    if !address_unused(home, &new_addr)? {
-        return Err(format!("custody hygiene: fresh address {new_addr} was already used"));
+    let mut script = vec![33u8];
+    script.extend_from_slice(&pk);
+    script.push(0xac); // OP_CHECKSIG
+    if program.as_slice() != &Sha256::digest(&script)[..] {
+        return Err("legacy fronting: configured payout address does not match the operator key; not sending funds".into());
     }
-    Ok(new_addr)
+    let address = configured.to_ascii_lowercase();
+    let reg = SingleUseAddressRegistry::load_or_new(&registry_path(home))?;
+    if let Some(entry) = reg.used.get(&address) {
+        if entry.role != AddressRole::OperatorFronting {
+            return Err(format!("legacy fronting: configured address was already used for {:?}; not sending funds", entry.role));
+        }
+    }
+    Ok(address)
+}
+
+/// Record the fixed legacy fronting address once, preserving the original entry.
+/// Distinct funding transactions create distinct outpoints at this address.
+pub fn record_legacy_fronting(home: &Path, address: &str, txid: &str) -> Result<(), String> {
+    let p = registry_path(home);
+    let mut reg = SingleUseAddressRegistry::load_or_new(&p)?;
+    let key = address.trim().to_ascii_lowercase();
+    if let Some(entry) = reg.used.get(&key) {
+        return if entry.role == AddressRole::OperatorFronting {
+            Ok(())
+        } else {
+            Err(format!("legacy fronting: address already recorded for {:?}", entry.role))
+        };
+    }
+    reg.record_single_use(AddressRole::OperatorFronting, &key, txid, now_unix())?;
+    reg.save_atomic(&p)
 }
 
 /// Advisory (never blocking) check for a user-chosen peg-out destination.
@@ -91,11 +124,13 @@ mod tests {
         record_operator_address(&dir, AddressRole::Change, "tb1qchg1", "w-1").unwrap();
         assert!(record_operator_address(&dir, AddressRole::Change, "TB1QCHG1", "w-2").is_err());
 
-        // Fresh-address selection: configured while unused, then a wallet-fresh address
-        let pick = fresh_operator_address(&dir, "tb1qpay1", || Ok("tb1qpay2".into())).unwrap();
-        assert_eq!(pick, "tb1qpay2");
-        assert!(fresh_operator_address(&dir, "tb1qpay1", || Ok("TB1QPAY1".into())).is_err());
-        assert_eq!(fresh_operator_address(&dir, "tb1qpay3", || Err("unused".into())).unwrap(), "tb1qpay3");
+        // The legacy exception does not change the registry or relax other roles.
+        record_legacy_fronting(&dir, "tb1qfront1", "w-2").unwrap();
+        let reg = SingleUseAddressRegistry::load_or_new(&registry_path(&dir)).unwrap();
+        assert_eq!(reg.used["tb1qfront1"].ref_id, "w-1");
+        assert!(record_legacy_fronting(&dir, "tb1qchg1", "w-3").is_err());
+        assert!(record_legacy_fronting(&dir, "tb1qpeg1", "w-3").is_err());
+
         assert!(pegout_destination_advisory(&dir, "tb1qpeg1").is_some());
         assert!(pegout_destination_advisory(&dir, "tb1qnever").is_none());
 
