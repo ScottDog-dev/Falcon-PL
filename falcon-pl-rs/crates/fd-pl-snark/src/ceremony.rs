@@ -142,6 +142,25 @@ fn load_ptau(path: &Path) -> Result<Ptau, String> {
 
 /// Radix-2 IFFT on G1 (Cooley–Tukey). `a.len()` must be a power of two.
 fn ifft_g2(a: &mut [G2Projective], omega_inv: Fr, n_inv: Fr) {
+    ifft_par(a, omega_inv, n_inv, par_threads());
+}
+
+/// Worker threads for the ptau setup: FPL_SETUP_THREADS, else all cores.
+fn par_threads() -> usize {
+    std::env::var("FPL_SETUP_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|t| *t > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+}
+
+/// Radix-2 group IFFT (same arithmetic and output as the serial version), butterflies split
+/// across std threads: whole blocks per thread while there are many blocks, then the halves of
+/// each block split into ranges with their own starting twiddle.
+fn ifft_par<T>(a: &mut [T], omega_inv: Fr, n_inv: Fr, threads: usize)
+where
+    T: Copy + Send + Sync + core::ops::Add<Output = T> + core::ops::Sub<Output = T> + core::ops::Mul<Fr, Output = T>,
+{
     let n = a.len();
     debug_assert!(n.is_power_of_two());
     let mut j = 0usize;
@@ -156,59 +175,68 @@ fn ifft_g2(a: &mut [G2Projective], omega_inv: Fr, n_inv: Fr) {
             a.swap(i, j);
         }
     }
+    let threads = threads.max(1);
     let mut len = 2usize;
     while len <= n {
         let w_len = omega_inv.pow([(n / len) as u64]);
-        for i in (0..n).step_by(len) {
-            let mut w = Fr::one();
-            for j in 0..len / 2 {
-                let u = a[i + j];
-                let v = a[i + j + len / 2] * w;
-                a[i + j] = u + v;
-                a[i + j + len / 2] = u - v;
-                w *= w_len;
+        let half = len / 2;
+        let blocks = n / len;
+        if blocks >= threads {
+            let per = (blocks + threads - 1) / threads;
+            std::thread::scope(|s| {
+                for chunk in a.chunks_mut(per * len) {
+                    s.spawn(move || {
+                        for blk in chunk.chunks_mut(len) {
+                            let (lo, hi) = blk.split_at_mut(half);
+                            let mut w = Fr::one();
+                            for k in 0..half {
+                                let u = lo[k];
+                                let v = hi[k] * w;
+                                lo[k] = u + v;
+                                hi[k] = u - v;
+                                w *= w_len;
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for blk in a.chunks_mut(len) {
+                let (lo, hi) = blk.split_at_mut(half);
+                let per = (half + threads - 1) / threads;
+                std::thread::scope(|s| {
+                    for (c, (l, h)) in lo.chunks_mut(per).zip(hi.chunks_mut(per)).enumerate() {
+                        let w0 = w_len.pow([(c * per) as u64]);
+                        s.spawn(move || {
+                            let mut w = w0;
+                            for k in 0..l.len() {
+                                let u = l[k];
+                                let v = h[k] * w;
+                                l[k] = u + v;
+                                h[k] = u - v;
+                                w *= w_len;
+                            }
+                        });
+                    }
+                });
             }
         }
         len <<= 1;
     }
-    for p in a.iter_mut() {
-        *p *= n_inv;
-    }
+    let per = (n + threads - 1) / threads;
+    std::thread::scope(|s| {
+        for chunk in a.chunks_mut(per) {
+            s.spawn(move || {
+                for p in chunk.iter_mut() {
+                    *p = *p * n_inv;
+                }
+            });
+        }
+    });
 }
 
 fn ifft_g1(a: &mut [G1Projective], omega_inv: Fr, n_inv: Fr) {
-    let n = a.len();
-    debug_assert!(n.is_power_of_two());
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            a.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= n {
-        let w_len = omega_inv.pow([(n / len) as u64]);
-        for i in (0..n).step_by(len) {
-            let mut w = Fr::one();
-            for j in 0..len / 2 {
-                let u = a[i + j];
-                let v = a[i + j + len / 2] * w;
-                a[i + j] = u + v;
-                a[i + j + len / 2] = u - v;
-                w *= w_len;
-            }
-        }
-        len <<= 1;
-    }
-    for p in a.iter_mut() {
-        *p *= n_inv;
-    }
+    ifft_par(a, omega_inv, n_inv, par_threads());
 }
 
 fn msm_g1(bases: &[G1Affine], scalars: &[Fr]) -> Result<G1Projective, String> {
@@ -331,31 +359,57 @@ pub fn setup_from_ptau_circuit<C: ConstraintSynthesizer<Fr>>(
     let mut gamma_abc = vec![G1Projective::zero(); n_inst];
     let mut l_query = vec![G1Projective::zero(); n_vars.saturating_sub(n_inst)];
 
-    for j in 0..n_vars {
-        let a_tau = eval_at_tau_g1(n, &a_sp[j], &lagrange);
-        let b_tau = eval_at_tau_g1(n, &b_sp[j], &lagrange);
-        let c_tau = eval_at_tau_g1(n, &c_sp[j], &lagrange);
-        a_query[j] = a_tau.into_affine();
-        b_g1_query[j] = b_tau.into_affine();
-        let mut acc2 = G2Projective::zero();
-        for (i, c) in &b_sp[j] {
-            if (*i as usize) < n && !c.is_zero() {
-                acc2 += lagrange_g2[*i as usize] * c;
+    // Per-variable queries, split over threads by variable index (same values as serial).
+    let mut abc_all = vec![G1Projective::zero(); n_vars];
+    {
+        let threads = par_threads();
+        let per = ((n_vars + threads - 1) / threads).max(1);
+        let (a_sp, b_sp, c_sp) = (&a_sp, &b_sp, &c_sp);
+        let (lagrange, lagrange_alpha, lagrange_beta, lagrange_g2) =
+            (&lagrange, &lagrange_alpha, &lagrange_beta, &lagrange_g2);
+        std::thread::scope(|s| {
+            for (k, (((aq, b1), b2), ab)) in a_query
+                .chunks_mut(per)
+                .zip(b_g1_query.chunks_mut(per))
+                .zip(b_g2_query.chunks_mut(per))
+                .zip(abc_all.chunks_mut(per))
+                .enumerate()
+            {
+                s.spawn(move || {
+                    for o in 0..aq.len() {
+                        let j = k * per + o;
+                        let a_tau = eval_at_tau_g1(n, &a_sp[j], lagrange);
+                        let b_tau = eval_at_tau_g1(n, &b_sp[j], lagrange);
+                        let c_tau = eval_at_tau_g1(n, &c_sp[j], lagrange);
+                        aq[o] = a_tau.into_affine();
+                        b1[o] = b_tau.into_affine();
+                        let mut acc2 = G2Projective::zero();
+                        for (i, c) in &b_sp[j] {
+                            if (*i as usize) < n && !c.is_zero() {
+                                acc2 += lagrange_g2[*i as usize] * c;
+                            }
+                        }
+                        b2[o] = acc2.into_affine();
+                        let beta_a = eval_at_tau_g1(n, &a_sp[j], lagrange_beta);
+                        let alpha_b = eval_at_tau_g1(n, &b_sp[j], lagrange_alpha);
+                        let mut abc = beta_a + alpha_b + c_tau;
+                        if j < n_inst {
+                            // libsnark: instance vars also take Lagrange slot u[n_cons + j] on A.
+                            let extra = n_cons + j;
+                            if extra < n {
+                                aq[o] = (a_tau + lagrange[extra]).into_affine();
+                                abc = abc + lagrange_beta[extra];
+                            }
+                        }
+                        ab[o] = abc;
+                    }
+                });
             }
-        }
-        b_g2_query[j] = acc2.into_affine();
-        let beta_a = eval_at_tau_g1(n, &a_sp[j], &lagrange_beta);
-        let alpha_b = eval_at_tau_g1(n, &b_sp[j], &lagrange_alpha);
-        let abc = beta_a + alpha_b + c_tau;
+        });
+    }
+    for (j, abc) in abc_all.into_iter().enumerate() {
         if j < n_inst {
-            // libsnark: instance vars also take Lagrange slot u[n_cons + j] on A.
-            let extra = n_cons + j;
-            if extra < n {
-                a_query[j] = (a_tau + lagrange[extra]).into_affine();
-                gamma_abc[j] = abc + lagrange_beta[extra];
-            } else {
-                gamma_abc[j] = abc;
-            }
+            gamma_abc[j] = abc;
         } else {
             l_query[j - n_inst] = abc;
         }
@@ -430,6 +484,23 @@ pub fn contribute_beacon(pk: &ProvingKey<Bn254>, beacon: &[u8], tag: &str) -> Re
     apply_delta(pk, x, x_inv, tag)
 }
 
+/// Every point times s, split across std threads (same result as the serial map).
+fn scale_all_g1(pts: &[G1Affine], s: Fr, threads: usize) -> Vec<G1Affine> {
+    let threads = threads.max(1);
+    let per = ((pts.len() + threads - 1) / threads).max(1);
+    let mut out = vec![G1Affine::identity(); pts.len()];
+    std::thread::scope(|sc| {
+        for (src, dst) in pts.chunks(per).zip(out.chunks_mut(per)) {
+            sc.spawn(move || {
+                for (d, p) in dst.iter_mut().zip(src) {
+                    *d = (p.into_group() * s).into_affine();
+                }
+            });
+        }
+    });
+    out
+}
+
 fn apply_delta(
     pk: &ProvingKey<Bn254>,
     x: Fr,
@@ -438,16 +509,8 @@ fn apply_delta(
 ) -> Result<(ProvingKey<Bn254>, String), String> {
     let delta_g1 = (pk.delta_g1.into_group() * x).into_affine();
     let delta_g2 = (pk.vk.delta_g2.into_group() * x).into_affine();
-    let h_query: Vec<G1Affine> = pk
-        .h_query
-        .iter()
-        .map(|p| (p.into_group() * x_inv).into_affine())
-        .collect();
-    let l_query: Vec<G1Affine> = pk
-        .l_query
-        .iter()
-        .map(|p| (p.into_group() * x_inv).into_affine())
-        .collect();
+    let h_query = scale_all_g1(&pk.h_query, x_inv, par_threads());
+    let l_query = scale_all_g1(&pk.l_query, x_inv, par_threads());
     let mut vk = pk.vk.clone();
     vk.delta_g2 = delta_g2;
     let out = ProvingKey {
@@ -512,4 +575,55 @@ mod tests {
         let _ = setup_falcon_open_from_ptau::<1> as fn(&Path) -> _;
         let _ = setup_falcon_from_ptau as fn(&Path) -> _;
     }
+
+    /// Naive inverse DFT: out_k = n^-1 * sum_j a_j * omega_inv^(j*k).
+    fn naive_ifft(a: &[Fr], omega_inv: Fr) -> Vec<Fr> {
+        let n = a.len();
+        let n_inv = Fr::from(n as u64).inverse().unwrap();
+        (0..n)
+            .map(|k| {
+                let mut acc = Fr::zero();
+                for (j, x) in a.iter().enumerate() {
+                    acc += *x * omega_inv.pow([(j * k) as u64]);
+                }
+                acc * n_inv
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ifft_par_matches_naive_for_all_thread_splits() {
+        use ark_poly::{EvaluationDomain, Radix2EvaluationDomain};
+        for log_n in [1u32, 3, 6] {
+            let n = 1usize << log_n;
+            let d = Radix2EvaluationDomain::<Fr>::new(n).unwrap();
+            let a: Vec<Fr> = (0..n).map(|i| Fr::from((i * i + 7 * i + 3) as u64)).collect();
+            let want = naive_ifft(&a, d.group_gen_inv);
+            for threads in [1usize, 2, 3, 4, 7, 64, 200] {
+                let mut got = a.clone();
+                ifft_par(&mut got, d.group_gen_inv, d.size_inv, threads);
+                assert_eq!(got, want, "n={n} threads={threads}");
+            }
+            // Same on G1 points (the type the setup uses).
+            let g = G1Projective::from(G1Affine::generator());
+            let pts: Vec<G1Projective> = a.iter().map(|x| g * x).collect();
+            let mut got = pts.clone();
+            ifft_par(&mut got, d.group_gen_inv, d.size_inv, 3);
+            let want_g: Vec<G1Projective> = want.iter().map(|x| g * x).collect();
+            assert_eq!(got, want_g);
+        }
+    }
+
+    #[test]
+    fn scale_all_g1_matches_serial() {
+        let g = G1Affine::generator();
+        let pts: Vec<G1Affine> = (1..=37u64).map(|i| (g * Fr::from(i)).into_affine()).collect();
+        let s = Fr::from(123456789u64);
+        let want: Vec<G1Affine> = pts.iter().map(|p| (p.into_group() * s).into_affine()).collect();
+        for threads in [1usize, 4, 16, 100] {
+            assert_eq!(scale_all_g1(&pts, s, threads), want);
+        }
+        assert!(scale_all_g1(&[], s, 4).is_empty());
+    }
+
 }

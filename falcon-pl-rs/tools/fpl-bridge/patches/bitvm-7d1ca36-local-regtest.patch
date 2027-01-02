@@ -113,10 +113,10 @@ index e752301..58ec566 100644
 +fpl-tn4-timelocks = []
 diff --git a/bridge/examples/fpl_ceremony_coordinator.rs b/bridge/examples/fpl_ceremony_coordinator.rs
 new file mode 100644
-index 0000000..661cb99
+index 0000000..c1644eb
 --- /dev/null
 +++ b/bridge/examples/fpl_ceremony_coordinator.rs
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,592 @@
 +//! Standalone ceremony coordinator (holds NO verifier key).
 +//!
 +//! Builds the peg-in + peg-out graphs for one deposit using the n-of-n keys
@@ -332,6 +332,61 @@ index 0000000..661cb99
 +    }
 +}
 +
++/// With --falcon-bind-account ACCT (and --falcon-ctl): after the graphs are presigned and
++/// before anything is broadcast, post operator_graph_bind for our unbound graphs as ACCT
++/// (the account that registered our BTC key), then wait until the ledger status shows them
++/// (--falcon-bind-wait-secs, default 120). Signing: --falcon-keys-dir/--falcon-scheme/
++/// --falcon-network-id (passed to falcon-pl-ctl operator). Without the flag: check only.
++fn bind_then_check(
++    a: &[String],
++    data: &bridge::client::client::BitVMClientPublicData,
++    peg_in: &str,
++    st: serde_json::Value,
++) -> Result<bridge::fpl_bindings::Verdict, String> {
++    use bridge::fpl_bindings;
++    let first = fpl_bindings::check_peg_in(data, peg_in, &st);
++    let (Some(acct), Some(ctl)) = (arg(a, "--falcon-bind-account"), arg(a, "--falcon-ctl")) else {
++        return first;
++    };
++    if !matches!(&first, Err(e) if e.contains("has not bound") || e.contains("does not match")) {
++        return first;
++    }
++    let keys = fpl_bindings::graph_keys(data, peg_in)?;
++    let bodies = fpl_bindings::bind_bodies_for(&keys, &st, &acct);
++    if bodies.is_empty() {
++        return first;
++    }
++    let rpc = arg(a, "--falcon-rpc").unwrap_or_default();
++    for body in &bodies {
++        let mut c = std::process::Command::new(&ctl);
++        if !rpc.is_empty() {
++            c.args(["--addr", &rpc]);
++        }
++        c.args(["operator", "--account", &acct, "--body", &body.to_string()]);
++        for (flag, sub) in [("--falcon-keys-dir", "--keys-dir"), ("--falcon-scheme", "--scheme"), ("--falcon-network-id", "--network-id")] {
++            if let Some(v) = arg(a, flag) {
++                c.args([sub, &v]);
++            }
++        }
++        let out = c.output().map_err(|e| format!("REFUSE: {ctl} operator: {e}"))?;
++        let so = String::from_utf8_lossy(&out.stdout);
++        if !out.status.success() || !so.contains("\"ok\"") {
++            return Err(format!("REFUSE: operator_graph_bind not accepted: {} {}", so.trim(), String::from_utf8_lossy(&out.stderr).trim()));
++        }
++        println!("BINDING_BIND posted operator_graph_bind deposit={} kick_off_2={} as {acct}", body["deposit_txid"].as_str().unwrap_or(""), body["kick_off_2_txid"].as_str().unwrap_or(""));
++    }
++    let wait: u64 = arg(a, "--falcon-bind-wait-secs").and_then(|s| s.parse().ok()).unwrap_or(120);
++    let t0 = std::time::Instant::now();
++    loop {
++        std::thread::sleep(Duration::from_secs(2));
++        let st = fpl_bindings::status_from_ctl(&ctl, &rpc)?;
++        let r = fpl_bindings::check_peg_in(data, peg_in, &st);
++        if r.is_ok() || t0.elapsed().as_secs() >= wait {
++            return r;
++        }
++    }
++}
++
 +/// BRIDGE refusal rule gate: exits the process (code 3) instead of broadcasting
 +/// a peg-in whose operator graphs are not all bound on the Falcon ledger.
 +fn binding_gate(a: &[String], network: Network, data: &bridge::client::client::BitVMClientPublicData, peg_in: &str) {
@@ -359,7 +414,7 @@ index 0000000..661cb99
 +            eprintln!("BINDING_CHECK REFUSE: cannot read Falcon status: {e}");
 +            std::process::exit(3);
 +        }
-+        Some(Ok(st)) => match fpl_bindings::check_peg_in(data, peg_in, &st) {
++        Some(Ok(st)) => match bind_then_check(a, data, peg_in, st) {
 +            Ok(fpl_bindings::Verdict::Inactive) => println!("BINDING_CHECK bridge not active on the ledger yet: peg-in {peg_in} not enforced"),
 +            Ok(fpl_bindings::Verdict::Bound(n)) => println!("BINDING_CHECK OK: {n} operator graph(s) bound and matching for peg-in {peg_in}"),
 +            Err(e) => {
@@ -683,10 +738,10 @@ index 0000000..e2a17b0
 +}
 diff --git a/bridge/examples/fpl_challenge.rs b/bridge/examples/fpl_challenge.rs
 new file mode 100644
-index 0000000..7d05e91
+index 0000000..e482db7
 --- /dev/null
 +++ b/bridge/examples/fpl_challenge.rs
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,330 @@
 +//! fpl_challenge: build + broadcast the BitVM2 Challenge for another operator's bad
 +//! kickoff, funded from THIS operator's own bitcoind wallet; optionally follow the
 +//! graph and broadcast Disprove / Disprove-chain (non-standard -> miner channels).
@@ -835,6 +890,14 @@ index 0000000..7d05e91
 +        .unwrap_or_default();
 +    if cfg.standard.is_empty() {
 +        cfg.standard.push(SubmitChannel::Esplora { url: esplora_url.clone() });
++    }
++    if cfg.nonstandard.is_empty() {
++        // A Disprove is ~956k WU (non-standard). With no non-standard channel it used to be
++        // built and never sent ("ok=false []"). Fall back to the configured esplora: a node with
++        // acceptnonstdtxn=1 (regtest, own signet/miner) takes it; a public node refuses it and
++        // the refusal is logged in the DISPROVE line instead of an empty attempt list.
++        eprintln!("WARNING: no non-standard submit channel configured; a Disprove will be sent via esplora {esplora_url} (needs a node with acceptnonstdtxn=1)");
++        cfg.nonstandard.push(SubmitChannel::Esplora { url: esplora_url.clone() });
 +    }
 +
 +    let mut g = match find_graph(&graphs, &confirm, &operator) {
@@ -1818,10 +1881,10 @@ index 0000000..b25b406
 +}
 diff --git a/bridge/src/fpl_bindings.rs b/bridge/src/fpl_bindings.rs
 new file mode 100644
-index 0000000..e241474
+index 0000000..a0d3789
 --- /dev/null
 +++ b/bridge/src/fpl_bindings.rs
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,206 @@
 +//! FPL BRIDGE refusal rule (depositor / coordinator side).
 +//!
 +//! Before the peg-in deposit or peg-in confirm of a deposit is broadcast, EVERY
@@ -1947,6 +2010,28 @@ index 0000000..e241474
 +    serde_json::from_slice(&std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| e.to_string())
 +}
 +
++/// operator_graph_bind TxBody JSONs that account must post so the rule passes: one per
++/// graph whose operator key account registered and that is not bound yet (or bound with
++/// other txids). Graphs of other operators are left to them (empty if none are ours).
++pub fn bind_bodies_for(keys: &[GraphKey], status: &Value, account: &str) -> Vec<Value> {
++    let b = bo(status);
++    let ours = b["operators"][account]["btc_xonly_hex"].as_str().unwrap_or("").to_ascii_lowercase();
++    if ours.is_empty() {
++        return Vec::new();
++    }
++    keys.iter()
++        .filter(|(_, x, _, _)| x.eq_ignore_ascii_case(&ours))
++        .filter(|(dep, x, k2, af)| {
++            let g = &b["graphs"][format!("{dep}:{x}")];
++            let eq = |k: &str, want: &str| g[k].as_str().map(|s| s.eq_ignore_ascii_case(want)) == Some(true);
++            !(g["account"].as_str() == Some(account) && eq("kick_off_2_txid", k2) && eq("assert_final_txid", af))
++        })
++        .map(|(dep, _, k2, af)| {
++            serde_json::json!({"kind": "operator_graph_bind", "deposit_txid": dep, "kick_off_2_txid": k2, "assert_final_txid": af})
++        })
++        .collect()
++}
++
 +/// Status JSON a test/operator would see once these graphs are bound by `accounts[i]`.
 +pub fn bound_status_for(keys: &[GraphKey], accounts: &[&str]) -> Value {
 +    let mut ops = serde_json::Map::new();
@@ -1982,6 +2067,29 @@ index 0000000..e241474
 +        assert!(check_keys(&k, &s).unwrap_err().contains("not active"));
 +        assert!(check_keys(&[], &ok).is_err());
 +    }
++
++    #[test]
++    fn bind_bodies_only_for_our_unbound_graphs() {
++        let k = vec![
++            ("cd".repeat(32), "aa".repeat(32), "2b".repeat(32), "af".repeat(32)),
++            ("cd".repeat(32), "bb".repeat(32), "3b".repeat(32), "bf".repeat(32)),
++        ];
++        let mut s = bound_status_for(&k, &["op1", "op2"]);
++        assert!(bind_bodies_for(&k, &s, "op1").is_empty(), "already bound");
++        s["body"]["bridge_operators"]["graphs"] = serde_json::json!({});
++        let v = bind_bodies_for(&k, &s, "op1");
++        assert_eq!(v.len(), 1);
++        assert_eq!(v[0]["kind"], "operator_graph_bind");
++        assert_eq!(v[0]["deposit_txid"], "cd".repeat(32));
++        assert_eq!(v[0]["kick_off_2_txid"], "2b".repeat(32));
++        assert_eq!(v[0]["assert_final_txid"], "af".repeat(32));
++        assert!(bind_bodies_for(&k, &s, "nobody").is_empty());
++        // A stale binding (other txids) is re-bound.
++        let mut s2 = bound_status_for(&k, &["op1", "op2"]);
++        s2["body"]["bridge_operators"]["graphs"][format!("{}:{}", k[0].0, k[0].1)]["kick_off_2_txid"] = "00".repeat(32).into();
++        assert_eq!(bind_bodies_for(&k, &s2, "op1").len(), 1);
++    }
++
 +}
 diff --git a/bridge/src/fpl_ceremony.rs b/bridge/src/fpl_ceremony.rs
 new file mode 100644
@@ -2466,10 +2574,10 @@ index 0000000..943a550
 +}
 diff --git a/bridge/src/fpl_watcher.rs b/bridge/src/fpl_watcher.rs
 new file mode 100644
-index 0000000..cd35b24
+index 0000000..82beb11
 --- /dev/null
 +++ b/bridge/src/fpl_watcher.rs
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,402 @@
 +//! FPL patch (M3): permissionless challenger / disprover watcher.
 +//!
 +//! Needs no n-of-n key and no operator key: anyone running it with a small
@@ -2619,16 +2727,44 @@ index 0000000..cd35b24
 +    tx.weight().to_wu() <= 400_000
 +}
 +
++/// Channels for a tx, in order: standard-size txs try standard then nonstandard;
++/// oversize txs (e.g. a ~956k WU Disprove) go only to nonstandard.
++pub fn route(cfg: &SubmitConfig, standard_size: bool) -> Vec<&SubmitChannel> {
++    let mut chans: Vec<&SubmitChannel> = vec![];
++    if standard_size {
++        chans.extend(cfg.standard.iter());
++    }
++    chans.extend(cfg.nonstandard.iter());
++    chans
++}
++
++/// The attempt recorded when no configured channel can take the tx.
++pub fn no_channel_attempt(weight_wu: u64, standard_size: bool) -> SubmitAttempt {
++    let detail = if standard_size {
++        format!("NOT SENT: no submit channel configured (tx weight {weight_wu} WU)")
++    } else {
++        format!(
++            "NOT SENT: tx weight {weight_wu} WU is over the 400000 WU standard limit and no non-standard \
++             submit channel is configured; add a miner endpoint or a node with acceptnonstdtxn=1 \
++             under \"nonstandard\" in --submit / submit.json"
++        )
++    };
++    SubmitAttempt { channel: "none".into(), ok: false, detail }
++}
++
 +/// Route a tx: standard-size txs try `standard` then `nonstandard`;
 +/// oversize txs go only to `nonstandard`. Returns all attempts; success if
 +/// any channel accepted.
 +pub async fn submit(cfg: &SubmitConfig, tx: &Transaction) -> (bool, Vec<SubmitAttempt>) {
-+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
-+    let mut chans: Vec<&SubmitChannel> = vec![];
-+    if is_standard_size(tx) {
-+        chans.extend(cfg.standard.iter());
++    let standard = is_standard_size(tx);
++    let chans = route(cfg, standard);
++    if chans.is_empty() {
++        // Never a silent "ok=false []": say why nothing was sent.
++        let a = no_channel_attempt(tx.weight().to_wu(), standard);
++        eprintln!("FPL submit {}: {}", tx.compute_txid(), a.detail);
++        return (false, vec![a]);
 +    }
-+    chans.extend(cfg.nonstandard.iter());
++    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
 +    let mut attempts = vec![];
 +    for c in chans {
 +        let r = c.submit(&http, tx).await;
@@ -2815,6 +2951,33 @@ index 0000000..cd35b24
 +        assert_eq!(rpc_login(e.0, e.1, None, Some(ck.to_str().unwrap())).unwrap(), ("__cookie__".into(), "abc".into()));
 +        assert!(rpc_login(e.0, e.1, None, None).is_err());
 +        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++#[cfg(test)]
++mod fpl_submit_route_tests {
++    use super::{no_channel_attempt, route, SubmitChannel, SubmitConfig};
++    #[test]
++    fn oversize_tx_with_no_nonstandard_channel_is_reported_not_silent() {
++        let mut cfg = SubmitConfig::default();
++        cfg.standard.push(SubmitChannel::Esplora { url: "http://e".into() });
++        // A Disprove (~956k WU) never goes to standard channels.
++        assert!(route(&cfg, false).is_empty());
++        let a = no_channel_attempt(956_190, false);
++        assert!(!a.ok);
++        assert_eq!(a.channel, "none");
++        assert!(a.detail.contains("NOT SENT") && a.detail.contains("956190") && a.detail.contains("nonstandard"));
++        assert!(no_channel_attempt(1_000, true).detail.contains("NOT SENT"));
++    }
++    #[test]
++    fn route_order_standard_then_nonstandard() {
++        let mut cfg = SubmitConfig::default();
++        cfg.standard.push(SubmitChannel::Esplora { url: "http://s".into() });
++        cfg.nonstandard.push(SubmitChannel::Esplora { url: "http://n".into() });
++        let l: Vec<String> = route(&cfg, true).iter().map(|c| c.label()).collect();
++        assert_eq!(l, vec!["esplora:http://s".to_string(), "esplora:http://n".to_string()]);
++        let l: Vec<String> = route(&cfg, false).iter().map(|c| c.label()).collect();
++        assert_eq!(l, vec!["esplora:http://n".to_string()]);
 +    }
 +}
 diff --git a/bridge/src/graphs/base.rs b/bridge/src/graphs/base.rs

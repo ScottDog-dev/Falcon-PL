@@ -146,12 +146,25 @@ enum Cmd {
         parent: String,
         #[arg(long)]
         header: String,
-        #[arg(long)]
+        /// v1 statement only (v2 opens the claim from the header and ignores this).
+        #[arg(long, default_value = "0x0000000000000000000000000000000000000000000000000000000000000000")]
         claim_root: String,
         #[arg(long, default_value_t = 2300)]
         network_id: u32,
+        /// Statement domain: "v1" (fpl-falcon-qc-v1, with claim_root) or "v2"
+        /// (fpl-falcon-qc-v2, what falcon-prove-one --domain v2 and V3 check).
+        #[arg(long, default_value = "v1")]
+        domain: String,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Local/test Falcon-512 committee: writes <out_dir>/<id>.pub.json ({id, pk_hex}) and
+    /// <out_dir>/secret/<id>.json ({id, secret_key}, mode 600) for each id. Never for live seats.
+    FalconGenKeys {
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, value_delimiter = ',', default_value = "v1,v2,v3,v4,v5,v6")]
+        ids: Vec<String>,
     },
     /// MiMC merkle of Falcon-512 pks (`*.pub.json` with `{id, pk_hex}`).
     FalconCommitteeRoot {
@@ -676,9 +689,10 @@ fn main() -> Result<()> {
             header,
             claim_root,
             network_id,
+            domain,
             out,
         } => {
-            use fd_pl_snark::falcon::native::{statement_bytes, FalconSig};
+            use fd_pl_snark::falcon::native::{statement_bytes, statement_bytes_v2, FalconSig};
             use pqcrypto_falcon::falcon512;
             use pqcrypto_traits::sign::{DetachedSignature as _, SecretKey as _};
             let raw: serde_json::Value = load_json(&secret)?;
@@ -698,7 +712,11 @@ fn main() -> Result<()> {
             let p = hex_to_bytes32(&parent).map_err(|e| anyhow::anyhow!(e))?;
             let h = hex_to_bytes32(&header).map_err(|e| anyhow::anyhow!(e))?;
             let c = hex_to_bytes32(&claim_root).map_err(|e| anyhow::anyhow!(e))?;
-            let msg = statement_bytes(height, &p, &h, &c, network_id);
+            let msg = match domain.as_str() {
+                "v1" => statement_bytes(height, &p, &h, &c, network_id),
+                "v2" => statement_bytes_v2(height, &p, &h, network_id),
+                d => bail!("unknown --domain {d} (v1|v2)"),
+            };
             let sig = falcon512::detached_sign(&msg, &sk);
             let out_sig = FalconSig {
                 id: id.clone(),
@@ -706,6 +724,33 @@ fn main() -> Result<()> {
             };
             write_json(&out, &out_sig)?;
             println!("falcon-signed {id} -> {}", out.display());
+        }
+        Cmd::FalconGenKeys { out_dir, ids } => {
+            use pqcrypto_falcon::falcon512;
+            use pqcrypto_traits::sign::{PublicKey as _, SecretKey as _};
+            let sec_dir = out_dir.join("secret");
+            fs::create_dir_all(&sec_dir)?;
+            for id in ids {
+                let (pk, sk) = falcon512::keypair();
+                write_json(
+                    &out_dir.join(format!("{id}.pub.json")),
+                    &serde_json::json!({"id": id, "pk_hex": hex::encode(pk.as_bytes())}),
+                )?;
+                let sp = sec_dir.join(format!("{id}.json"));
+                // Created 600 (never world-readable, not even briefly).
+                let body = serde_json::to_string_pretty(
+                    &serde_json::json!({"id": id, "secret_key": hex::encode(sk.as_bytes())}),
+                )? + "\n";
+                let mut oo = fs::OpenOptions::new();
+                oo.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    oo.mode(0o600);
+                }
+                std::io::Write::write_all(&mut oo.open(&sp)?, body.as_bytes())?;
+                println!("falcon key {id}: {}", out_dir.join(format!("{id}.pub.json")).display());
+            }
         }
         Cmd::FalconCommitteeRoot { keys_dir } => {
             use fd_pl_snark::falcon::native::{committee_key_root, decode_pk, FalconPublic};
