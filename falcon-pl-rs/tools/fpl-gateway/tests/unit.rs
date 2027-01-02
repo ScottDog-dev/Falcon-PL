@@ -150,7 +150,10 @@ fn monthly_quota_enforced_and_resets() {
     for _ in 0..3 {
         lim.admit(&cfg, "k", Tier::Free, 1, false, t0, oct).unwrap();
     }
-    assert_eq!(lim.admit(&cfg, "k", Tier::Free, 1, false, t0, oct), Err(Deny::QuotaExhausted { quota: 3 }));
+    assert_eq!(
+        lim.admit(&cfg, "k", Tier::Free, 1, false, t0, oct),
+        Err(Deny::QuotaExhausted { quota: 3, reset_unix: fpl_gateway::limits::next_month_start(oct) })
+    );
     lim.admit(&cfg, "k", Tier::Free, 1, false, t0, nov).unwrap();
     assert_eq!(lim.usage("k").unwrap().units, 1);
 }

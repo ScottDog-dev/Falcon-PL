@@ -44,3 +44,13 @@ enabled = false
 url = "http://100.96.215.37:9478"
 token_env = "FPL_GATEWAY_MARKET_TOKEN"
 timeout_ms = 5000
+
+# Optional (defaults shown). See README "Quota headers, alerts and grace".
+[quota]
+grace_pct = 0.0
+alert_thresholds_pct = [80, 100]
+alert_webhook_url = ""
+alert_webhook_format = "json"
+alert_webhook_token_env = "FPL_GATEWAY_ALERT_WEBHOOK_TOKEN"
+# alerts_path = "/var/lib/fpl-gateway/quota-alerts.jsonl"
+upgrade_url = "https://falcon-fpl.com/developers/pricing"

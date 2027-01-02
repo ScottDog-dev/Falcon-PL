@@ -44,8 +44,61 @@ One read = 1 unit; `fpl_submitTx` = 5 units. Quotas reset on the 1st of each mon
 | `fpl_submitTx` | `submit_tx` | `tx` (signed tx object) |
 
 Nothing else is reachable: no admin (`WireMsg::is_admin`), mesh, snapshot or ctl
-messages. Params can't set `type`. Errors: -32001 auth, -32005 rate/quota (HTTP 429 +
-`Retry-After`), -32601 method not allowed, -32602 params, -32002 node unavailable (502).
+messages. Params can't set `type`. Errors: -32001 auth, -32005 rate limit (HTTP 429 +
+short `Retry-After`), **-32006 monthly quota exhausted** (HTTP 429 + `Retry-After` = seconds
+until the reset), -32601 method not allowed, -32602 params, -32002 node unavailable (502).
+Every 429 carries `error.data.reason` (`rate_limited`, `tx_rate_limited`, `quota_exhausted`).
+
+## Quota headers, alerts and grace (`[quota]`)
+
+Every authenticated reply (`/v1/rpc`, `/v1/usage`, `/v1/stream`), including errors, carries:
+
+| Header | Meaning |
+|---|---|
+| `X-Quota-Limit` | the key's monthly quota in units (tier quota, grace not included) |
+| `X-Quota-Remaining` | units left this month (never below 0) |
+| `X-Quota-Reset` | next reset, unix seconds (1st of next month, 00:00 UTC) |
+
+CORS exposes these and `Retry-After` to the allowed browser origins.
+
+**Monthly quota exhausted** returns HTTP 429 with
+
+```json
+{"jsonrpc":"2.0","id":1,"error":{"code":-32006,
+ "message":"monthly quota of 300000 units used on the free tier; resets 2027-01-01T00:00:00Z (1st of the month 00:00 UTC). Do not retry before the reset. More units: upgrade at https://falcon-fpl.com/developers/pricing",
+ "data":{"reason":"quota_exhausted","tier":"free","monthly_quota":300000,"reset":"2027-01-01T00:00:00Z",
+         "reset_unix":1798761600,"retry_after_secs":1468800,"upgrade_url":"https://falcon-fpl.com/developers/pricing"}}}
+```
+
+Clients must **stop** until `reset_unix` (or upgrade); retrying cannot succeed. Refused
+requests are never charged, but they are counted. A rate-limit 429 (-32005) is different:
+wait `Retry-After` seconds (usually 1) and retry with backoff. See `docs/CLIENTS.md`.
+
+**Usage**: `GET /v1/usage` returns `units_used`, `units_remaining`, `reset`, `grace_units`,
+`units_by_method`, `rejected_by` (`"method:reason"` counts) and `alerts_sent_pct`. Per-method
+units and rejections are persisted in `usage.json` and exported on `/metrics` as
+`fpl_gateway_key_units_total{key_id}`, `fpl_gateway_key_method_units{key_id,method}` and
+`fpl_gateway_key_rejected{key_id,method,reason}` (public key ids only, current month).
+
+**Alerts**: when a key crosses each threshold (default 80% and 100% of its quota) the
+gateway raises one alert per key per month: always a WARN log line (target
+`fpl_gateway::quota_alert`), plus optionally a JSONL file and a webhook. The gateway had no
+notification channel before this, so the webhook is new and off until configured
+(`alert_webhook_format = "discord"` posts `{"content": "..."}`, so a Discord channel webhook works).
+
+**Grace**: `grace_pct` lets a key run that percent past its quota before the hard stop.
+Default 0 = unchanged behaviour. Grace units are never shown in `X-Quota-Remaining`.
+
+```toml
+[quota]                      # whole section optional; these are the defaults
+grace_pct = 0.0
+alert_thresholds_pct = [80, 100]
+alert_webhook_url = ""       # https:// (or loopback http). Empty = log only
+alert_webhook_format = "json"            # or "discord"
+alert_webhook_token_env = "FPL_GATEWAY_ALERT_WEBHOOK_TOKEN"   # env var NAME (optional bearer)
+# alerts_path = "/var/lib/fpl-gateway/quota-alerts.jsonl"
+upgrade_url = "https://falcon-fpl.com/developers/pricing"
+```
 
 Other routes: `GET /v1/health` (gateway + node probe, no key), `GET /v1/tiers`,
 `GET /v1/usage` (caller's own month-to-date usage), `POST /v1/stream/session`
@@ -95,8 +148,13 @@ type returns 502 "unexpected node reply" instead of being passed through.
 
 ## Keys and metering
 Keys are `fplk_` + 64 hex, shown once by `fpl-gatewayd new-key`, stored only as
-SHA-256 in `keys.json`, reloaded on SIGHUP. Usage per key/month is written atomically
-to `/var/lib/fpl-gateway/usage.json` every 30 s and on shutdown.
+SHA-256 in `keys.json`, reloaded on SIGHUP. Usage per key/month (units, requests,
+rejections, units per method, rejections per method and reason, alerts already sent) is
+written atomically to `/var/lib/fpl-gateway/usage.json` every 30 s and on shutdown.
+Older `usage.json` files without the new fields load unchanged.
+
+Give every service its own key (one per bot / collector / app). A shared key means one
+busy client can use up the quota for all of them, and usage can't be told apart.
 
 ## Portal keys (`[portal]`, off by default)
 

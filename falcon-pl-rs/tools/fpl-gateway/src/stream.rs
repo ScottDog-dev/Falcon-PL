@@ -7,12 +7,12 @@
 use crate::allowlist;
 use crate::auth;
 use crate::config::Tier;
-use crate::limits::{now_unix, Deny};
+use crate::limits::now_unix;
 use crate::market;
 use crate::server::{unauthorized, AppState};
 use crate::upstream;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -168,20 +168,11 @@ pub async fn sse(State(st): State<Arc<AppState>>, headers: HeaderMap, Query(q): 
         }
     };
 
-    if let Err(d) = st.limiter.admit(&st.cfg, &key_id, tier, 1, false, Instant::now(), now_unix()) {
-        let (msg, retry) = match d {
-            Deny::RateLimited { retry_after } => ("rate limit exceeded".to_string(), Some(retry_after)),
-            Deny::TxRateLimited { retry_after } => ("tx submit rate exceeded".to_string(), Some(retry_after)),
-            Deny::QuotaExhausted { quota } => (format!("monthly quota of {quota} units used; resets 1st of the month 00:00 UTC"), None),
-        };
-        let mut r = (
-            StatusCode::TOO_MANY_REQUESTS,
-            axum::Json(json!({"error":{"code":-32005,"message":msg},"id":null,"jsonrpc":"2.0"})),
-        )
-            .into_response();
-        if let Some(s) = retry {
-            r.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from(s));
-        }
+    let admitted = st.limiter.admit_method(&st.cfg, &key_id, tier, "stream", 1, false, Instant::now(), now_unix());
+    crate::server::deliver_alerts(&st);
+    if let Err(d) = admitted {
+        let (_, mut r) = crate::server::deny_response(&st, &Value::Null, tier, d);
+        crate::server::add_quota_headers(&st, &mut r, &key_id, tier);
         return r;
     }
     if !st.streams.try_open(&key_id, tier).await {
@@ -215,7 +206,9 @@ pub async fn sse(State(st): State<Arc<AppState>>, headers: HeaderMap, Query(q): 
             }
             tick = tick.saturating_add(1);
             if tick % 60 == 0 {
-                if st2.limiter.admit(&st2.cfg, &key2, tier, 1, false, Instant::now(), now_unix()).is_err() {
+                let ok = st2.limiter.admit_method(&st2.cfg, &key2, tier, "stream", 1, false, Instant::now(), now_unix()).is_ok();
+                crate::server::deliver_alerts(&st2);
+                if !ok {
                     return;
                 }
             }
@@ -224,9 +217,11 @@ pub async fn sse(State(st): State<Arc<AppState>>, headers: HeaderMap, Query(q): 
     });
 
     let stream = ReceiverStream::new(rx);
-    Sse::new(stream)
+    let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
-        .into_response()
+        .into_response();
+    crate::server::add_quota_headers(&st, &mut resp, &key_id, tier);
+    resp
 }
 
 struct StreamGuard {
