@@ -1481,7 +1481,29 @@ fn watch(n: &Node, st: &mut State, ledger: &[LedgerClaim]) {
         }
         st.challenge_pending.insert(ck, PendingChallenge { note_id: r.note_id.clone(), binding: r.binding.clone(), operator: r.signer.clone(), deposit, reason: why, ..Default::default() });
     }
-    run_challenges(n, st);
+    run_challenges(n, st, ledger);
+}
+
+/// Why a pending challenge is moot: the withdrawal has since been paid.
+/// The ledger says claim_posted / paid, or the peg-out the ledger recorded for it is
+/// confirmed on Bitcoin and pays the user. None = still unpaid, or cannot tell.
+fn paid_since(n: &Node, note_id: &str, ledger: &[LedgerClaim]) -> Option<String> {
+    let lc = ledger.iter().find(|c| c.note_id == note_id)?;
+    if matches!(lc.status.as_str(), "ClaimPosted" | "PaidOptimistic" | "Paid" | "Attested") {
+        return Some(format!("ledger status {}", lc.status));
+    }
+    let txid = lc.pegout_txid_hex.trim().to_ascii_lowercase();
+    if txid.len() != 64 {
+        return None;
+    }
+    let TxLookup::Found(outs, confs) = btc_tx_lookup(&n.cfg, &txid) else { return None };
+    if confs == 0 {
+        return None;
+    }
+    let min = payout::min_payout(lc.amount, n.cfg.max_peer_fee_bps, n.cfg.pegout_fee_allow_sats);
+    payout::payout_ok(&outs, &lc.dest, lc.open_height, &lc.note_id, lc.amount, min, &n.cfg.network)
+        .ok()
+        .map(|_| format!("peg-out {txid} confirmed on Bitcoin and pays the user"))
 }
 
 /// Payout checks for a record whose withdrawal exists in the ledger with the same binding.
@@ -1541,10 +1563,17 @@ fn check_payout(n: &Node, r: &Record, lc: &LedgerClaim, recs: &[Record]) -> Opti
 
 /// Broadcast pending on-chain challenges via the challenge hook (fpl_challenge). Idempotent:
 /// a graph with a known challenge txid is never challenged again; dry-run plans only.
-fn run_challenges(n: &Node, st: &mut State) {
+fn run_challenges(n: &Node, st: &mut State, ledger: &[LedgerClaim]) {
     let keys: Vec<String> = st.challenge_pending.keys().cloned().collect();
     for ck in keys {
         let p = st.challenge_pending[&ck].clone();
+        // The payout may have landed after the challenge was queued (late but valid).
+        // Recheck before every broadcast attempt; a paid withdrawal is never challenged.
+        if let Some(why) = paid_since(n, &p.note_id, ledger) {
+            log(&format!("challenge for {} operator {} dropped: withdrawal paid since it was queued ({why}); was: {}", p.note_id, p.operator, p.reason));
+            st.challenge_pending.remove(&ck);
+            continue;
+        }
         if p.dry_run_done && !n.cfg.live() {
             continue;
         }
@@ -3044,5 +3073,135 @@ else:
         assert_eq!(reg.used.len(), 1);
         assert!(reg.is_used(FIXED));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+
+#[cfg(all(test, unix))]
+mod paid_challenge_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const NOTE: &str = "3457cb19e1eedda6ac26548a8c0023382487387acdf284db58501f1bf7cc0f30";
+    const DEST: &str = "tb1qf6lvq9vcqq3zdfmc6drpyjathlxa8z0m20zrm9";
+    const PEGOUT: &str = "2e2c1fc40d0e6aeda9b6c9d6dcdf45518d67fd1100b2790a7a592285628a45c2";
+    const OP: &str = "82f3b8c5e0c42a00a5fc34de69069c2c0f8b6425b7b043b153dc006ed010f08f";
+    const DEP: &str = "9c7e648d585bc297e6f25bb047f558a5d403256a9670e55dc980e99a288fbe94:0";
+
+    fn setup(tag: &str, confs: u64, pay_sats: u64) -> (PathBuf, Node) {
+        let dir = std::env::temp_dir().join(format!("fpl-op-paid-challenge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        std::fs::write(dir.join("keys/operator.secret"), format!("{:064x}", 4242)).unwrap();
+        // mock bitcoin-cli: the payout tx pays the plain destination
+        let cli = dir.join("mock-bitcoin-cli");
+        let spk = payout::plain_dest_spk(DEST, "testnet4").unwrap();
+        let mock = format!(
+            "#!/usr/bin/env bash\nfor a in \"$@\"; do if [ \"$a\" = getrawtransaction ]; then echo '{{\"confirmations\":{confs},\"vout\":[{{\"value\":{}.{:08},\"scriptPubKey\":{{\"hex\":\"{spk}\"}}}}]}}'; exit 0; fi; done\necho '{{}}'\n",
+            pay_sats / 100_000_000,
+            pay_sats % 100_000_000
+        );
+        std::fs::write(&cli, mock).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // fake challenge hook: records every call, answers NOT_READY like the live one waiting for kick-off 1
+        let hook = dir.join("bin/fpl-operator-challenge.sh");
+        std::fs::write(&hook, "#!/usr/bin/env bash\necho \"note=$FPL_CHALLENGE_NOTE\" >> \"$FPL_OP_HOME/hook.calls\"\necho \"NOT_READY kick-off 1 not confirmed\"\nexit 75\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = Config::load(&dir);
+        cfg.network = "testnet4".into();
+        cfg.mode = "live".into();
+        cfg.bitcoin_cli = cli.to_string_lossy().into();
+        cfg.bitcoin_args.clear();
+        cfg.esplora.clear();
+        cfg.challenge_retry_secs = 0;
+        let signer = Signer_::from_secret_hex(&format!("{:064x}", 4242)).unwrap();
+        let node = Node {
+            store: Mutex::new(Store::open(&dir.join("records.jsonl"))),
+            health: Mutex::new(Health::default()),
+            registry: vec![],
+            cosign_lock: Mutex::new(()),
+            signer,
+            cfg,
+        };
+        (dir, node)
+    }
+
+    fn claim(status: &str, pegout: &str) -> LedgerClaim {
+        LedgerClaim { note_id: NOTE.into(), dest: DEST.into(), amount: 54410, open_height: 1577385, status: status.into(), operator: "fpl-op-falcon1".into(), pegout_txid_hex: pegout.into(), claim_txid_hex: String::new() }
+    }
+
+    fn pending_state() -> State {
+        let mut st = State::default();
+        let ck = format!("chain:{OP}:{DEP}");
+        st.challenge_pending.insert(ck.clone(), PendingChallenge { note_id: NOTE.into(), binding: "047742cd".into(), operator: OP.into(), deposit: DEP.into(), reason: "kickoff without a PEG_OUT past the payout deadline".into(), attempts: 2389, ..Default::default() });
+        st.challenged.insert(format!("Kickoff:{OP}:{NOTE}:{DEP}:"));
+        st
+    }
+
+    fn hook_calls(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("hook.calls")).map(|s| s.lines().count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn late_payout_claim_posted_drops_pending_challenge_without_broadcast() {
+        let (dir, n) = setup("posted", 6, 54410);
+        let mut st = pending_state();
+        run_challenges(&n, &mut st, &[claim("ClaimPosted", PEGOUT)]);
+        assert!(st.challenge_pending.is_empty(), "pending challenge must be dropped once claim_posted");
+        assert_eq!(hook_calls(&dir), 0, "challenge hook must not run for a paid withdrawal");
+        assert!(st.challenge_txids.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paid_optimistic_drops_pending_challenge() {
+        let (dir, n) = setup("optimistic", 6, 54410);
+        let mut st = pending_state();
+        run_challenges(&n, &mut st, &[claim("PaidOptimistic", PEGOUT)]);
+        assert!(st.challenge_pending.is_empty());
+        assert_eq!(hook_calls(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmed_payout_to_user_drops_pending_challenge_before_ledger_posts() {
+        let (dir, n) = setup("confirmed", 3, 54410);
+        let mut st = pending_state();
+        run_challenges(&n, &mut st, &[claim("AwaitingPegout", PEGOUT)]);
+        assert!(st.challenge_pending.is_empty(), "confirmed payout to the user must drop the challenge");
+        assert_eq!(hook_calls(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpaid_withdrawal_still_retries_the_challenge() {
+        // ledger still awaiting and the recorded peg-out is unconfirmed: keep the pending challenge
+        let (dir, n) = setup("unpaid", 0, 54410);
+        let mut st = pending_state();
+        run_challenges(&n, &mut st, &[claim("AwaitingPegout", PEGOUT)]);
+        assert_eq!(st.challenge_pending.len(), 1);
+        assert_eq!(hook_calls(&dir), 1);
+        // no peg-out recorded at all
+        let mut st = pending_state();
+        run_challenges(&n, &mut st, &[claim("AwaitingPegout", "")]);
+        assert_eq!(st.challenge_pending.len(), 1);
+        assert_eq!(hook_calls(&dir), 2);
+        // claim missing from the ledger view: cannot tell, keep it
+        let mut st = pending_state();
+        run_challenges(&n, &mut st, &[]);
+        assert_eq!(st.challenge_pending.len(), 1);
+        assert_eq!(hook_calls(&dir), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmed_tx_that_does_not_pay_the_user_does_not_drop_the_challenge() {
+        let (dir, n) = setup("wrongamount", 6, 1000);
+        let mut st = pending_state();
+        run_challenges(&n, &mut st, &[claim("AwaitingPegout", PEGOUT)]);
+        assert_eq!(st.challenge_pending.len(), 1);
+        assert_eq!(hook_calls(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
