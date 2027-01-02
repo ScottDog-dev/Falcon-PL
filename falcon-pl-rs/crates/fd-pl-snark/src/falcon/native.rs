@@ -1,4 +1,5 @@
 // Copyright (c) 2025-2026 Scott Thomas Reynolds. All rights reserved. See LICENSE.
+// SPDX-License-Identifier: LicenseRef-All-Rights-Reserved
 //! Native Falcon-512 verify matching PQClean (pqcrypto-falcon 0.3).
 //!
 //! Witness extraction only: decompress pk/sig, SHAKE256 HashToPoint-CT,
@@ -252,6 +253,9 @@ pub fn decode_sig(sig: &[u8]) -> Result<([u8; NONCE_LEN], [i16; N]), String> {
     if sig.len() < 1 + NONCE_LEN + 1 {
         return Err("sig short".into());
     }
+    if sig.len() > SIG_MAX_LEN {
+        return Err(format!("sig long {} max {SIG_MAX_LEN}", sig.len()));
+    }
     if sig[0] != SIG_HEADER {
         return Err(format!("sig header 0x{:02x}", sig[0]));
     }
@@ -483,5 +487,68 @@ mod tests {
         assert_eq!(w.h.len(), N);
         assert!(w.c.iter().all(|&x| (x as u32) < Q));
         assert!(is_short(&w.s1, &w.s2));
+    }
+    fn encode_test_sig(s2: &[i16; N]) -> Vec<u8> {
+        let mut bits = Vec::new();
+        for &v in s2 {
+            let m = v.unsigned_abs() as u32;
+            bits.push(v < 0);
+            for i in (0..7).rev() {
+                bits.push((m >> i) & 1 != 0);
+            }
+            for _ in 0..(m / 128) {
+                bits.push(false);
+            }
+            bits.push(true);
+        }
+        let mut out = vec![SIG_HEADER];
+        out.extend_from_slice(&[3u8; NONCE_LEN]);
+        for chunk in bits.chunks(8) {
+            let mut b = 0u8;
+            for (i, &bit) in chunk.iter().enumerate() {
+                if bit {
+                    b |= 0x80 >> i;
+                }
+            }
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn decode_sig_rejects_1577_byte_signature_and_accepts_valid() {
+        let msg = b"fpl-falcon-qc-v2 signature length test";
+        let (pk, sig) = sign_once(msg);
+        assert!(sig.len() <= SIG_MAX_LEN);
+        let (nonce, s2) = decode_sig(&sig).expect("valid PQClean signature decodes");
+        assert_eq!(nonce.as_slice(), &sig[1..1 + NONCE_LEN]);
+        assert_eq!(s2, comp_decode(&sig[1 + NONCE_LEN..]).unwrap());
+        assert!(verify_detached(&pk, &sig, msg));
+
+        let mut over = vec![SIG_HEADER];
+        over.extend_from_slice(&sig[1..1 + NONCE_LEN]);
+        for _ in 0..N {
+            over.extend_from_slice(&[0x00, 0x00, 0x01]); // each coefficient is 1,920, individually valid
+        }
+        assert_eq!(over.len(), 1577);
+        assert!(comp_decode(&over[1 + NONCE_LEN..]).is_ok(), "only the total length is invalid");
+        assert_eq!(decode_sig(&over).unwrap_err(), "sig long 1577 max 666");
+        assert!(!verify_detached(&pk, &over, msg));
+
+        // Exact boundary: 512 coefficients * 9 bits + extra unary bits.
+        let mut boundary = [0i16; N];
+        for v in boundary.iter_mut().take(392) {
+            *v = 128;
+        }
+        let max_sig = encode_test_sig(&boundary);
+        assert_eq!(max_sig.len(), SIG_MAX_LEN);
+        assert_eq!(decode_sig(&max_sig).unwrap().1, boundary);
+        for v in boundary.iter_mut().take(400).skip(392) {
+            *v = 128;
+        }
+        let one_over = encode_test_sig(&boundary);
+        assert_eq!(one_over.len(), SIG_MAX_LEN + 1);
+        assert!(comp_decode(&one_over[1 + NONCE_LEN..]).is_ok());
+        assert_eq!(decode_sig(&one_over).unwrap_err(), "sig long 667 max 666");
     }
 }
